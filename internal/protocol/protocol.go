@@ -52,6 +52,8 @@ const (
 	TypeMetricsSub    = "metrics.subscribe"
 	TypeMetricsUnsub  = "metrics.unsubscribe"
 	TypeTunnelOpen    = "tunnel.open"
+	TypeBackupDelete  = "backup.delete"
+	TypeBackupConfirm = "backup.confirm"
 )
 
 // agent → panel
@@ -68,7 +70,7 @@ func IsAgentCommand(typ string) bool {
 	switch typ {
 	case TypeDeploy, TypePreviewUpdate, TypeStart, TypeStop, TypeRestart, TypeDelete,
 		TypeRestore, TypeSetEnv, TypeSetConfig, TypeLogsSub, TypeLogsUnsub,
-		TypeMetricsSub, TypeMetricsUnsub, TypeTunnelOpen:
+		TypeMetricsSub, TypeMetricsUnsub, TypeTunnelOpen, TypeBackupDelete, TypeBackupConfirm:
 		return true
 	}
 	return false
@@ -146,6 +148,39 @@ type TunnelOpenReq struct {
 	Args     json.RawMessage `json:"args,omitempty"`
 }
 
+// RestoreArgs are the args of a TunnelRestore tunnel. Create restores a bot this machine
+// does not have yet (move / recover elsewhere): Spec and Env are then required, as in a
+// deploy "create". Without Create the bot must exist; a non-nil Spec or Env replaces the
+// bot's unit config or env file.
+type RestoreArgs struct {
+	Create bool              `json:"create"`
+	Spec   *BotSpec          `json:"spec,omitempty"`
+	Env    map[string]string `json:"env,omitempty"`
+}
+
+// StoreArgs are the args of TunnelStorePut / TunnelStoreGet: which stored backup of
+// TunnelOpenReq.BotID to write or read.
+type StoreArgs struct {
+	BackupID string `json:"backupId"`
+}
+
+// BackupDeleteReq removes stored backups of a bot from the machine that holds them:
+// the listed ids, or every backup of the bot when All is set.
+type BackupDeleteReq struct {
+	BotID     string   `json:"botId"`
+	BackupIDs []string `json:"backupIds,omitempty"`
+	All       bool     `json:"all,omitempty"`
+}
+
+// BackupConfirmReq is the commit point of a store-put: the agent waits (up to 60 s) for
+// the put of BackupID to finish and replies {} only if the stored file has exactly Size
+// bytes; otherwise it replies with the put's failure reason.
+type BackupConfirmReq struct {
+	BotID    string `json:"botId"`
+	BackupID string `json:"backupId"`
+	Size     int64  `json:"size"`
+}
+
 type BotRef struct {
 	BotID string `json:"botId"`
 }
@@ -206,6 +241,7 @@ type Metrics struct {
 
 var (
 	tunnelIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	backupIDRe = regexp.MustCompile(`^[0-9a-f]{16}$`)
 	botIDRe    = regexp.MustCompile(`^[a-z0-9]{8}$`)
 	envKeyRe   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
@@ -227,6 +263,18 @@ func NewTunnelID() string {
 
 // ValidTunnelID reports whether id is 32 lowercase hex chars.
 func ValidTunnelID(id string) bool { return tunnelIDRe.MatchString(id) }
+
+// NewBackupID returns 64 random bits as 16 lowercase hex chars.
+func NewBackupID() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+// ValidBackupID reports whether id is 16 lowercase hex chars.
+func ValidBackupID(id string) bool { return backupIDRe.MatchString(id) }
 
 const idAlphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
 

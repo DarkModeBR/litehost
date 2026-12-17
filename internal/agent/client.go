@@ -90,6 +90,9 @@ type Client struct {
 	cur    *session
 	runCtx context.Context
 
+	// Store holds the backups this machine keeps for other machines' bots (ServeBackups).
+	Store *BackupStore
+
 	tunMu   sync.Mutex
 	tunnels map[string]TunnelHandler // kind → handler (HandleTunnel)
 	tunSem  chan struct{}            // bounds concurrent tunnels
@@ -445,8 +448,11 @@ func (s *session) dispatch(env protocol.Envelope) {
 var errBadRequest = errors.New("requisição inválida")
 
 func (c *Client) handle(s *session, env protocol.Envelope) (any, error) {
-	if env.Type == protocol.TypeTunnelOpen { // tunnels don't need Ops
+	switch env.Type { // tunnels and the backup store don't need Ops
+	case protocol.TypeTunnelOpen:
 		return c.openTunnel(env)
+	case protocol.TypeBackupDelete, protocol.TypeBackupConfirm:
+		return c.handleBackupCmd(s.ctx, env)
 	}
 	ctx := s.ctx
 	ops := c.Ops
@@ -543,10 +549,14 @@ func (c *Client) backgroundCtx() context.Context {
 // runBackground runs a prepared deploy or restore and surfaces any failure to the panel:
 // an "Erro:" install line (also written to install.log) and the bot's status (R12, R30).
 func (c *Client) runBackground(ctx context.Context, ops Ops, id string, run func(context.Context) error) {
-	err := run(ctx)
-	if err == nil {
-		return
+	if err := run(ctx); err != nil {
+		c.reportFailure(ops, id, err)
 	}
+}
+
+// reportFailure surfaces a failed background operation to the panel: an "Erro:" install line
+// (also written to install.log) and the bot's status (R12, R30).
+func (c *Client) reportFailure(ops Ops, id string, err error) {
 	slog.Error("operação falhou", "bot", id, "error", err.Error())
 	line := "Erro: " + err.Error()
 	ops.AppendInstallLog(id, line)

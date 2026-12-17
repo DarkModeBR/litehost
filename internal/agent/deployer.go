@@ -47,6 +47,10 @@ type Deployer struct {
 
 	backup func(appDir, prevDir string) error        // test hook; defaults to Backup
 	chmod  func(path string, mode os.FileMode) error // test hook; defaults to os.Chmod
+	// freeBytes reports the free bytes of the filesystem holding a path (test hook;
+	// defaults to statfs on Linux, unlimited elsewhere).
+	freeBytes func(path string) (uint64, error)
+	rename    func(oldpath, newpath string) error // test hook (RestoreFrom's swap); defaults to os.Rename
 }
 
 // initLocked creates the maps; called with d.mu held.

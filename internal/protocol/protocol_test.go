@@ -34,7 +34,7 @@ func TestEnvelopeRoundTrip(t *testing.T) {
 func TestIsAgentCommand(t *testing.T) {
 	for _, s := range []string{TypeDeploy, TypePreviewUpdate, TypeStart, TypeStop, TypeRestart, TypeDelete,
 		TypeRestore, TypeSetEnv, TypeSetConfig, TypeLogsSub, TypeLogsUnsub, TypeMetricsSub, TypeMetricsUnsub,
-		TypeTunnelOpen} {
+		TypeTunnelOpen, TypeBackupDelete, TypeBackupConfirm} {
 		if !IsAgentCommand(s) {
 			t.Errorf("%q should be a command", s)
 		}
@@ -58,6 +58,23 @@ func TestTunnelID(t *testing.T) {
 	for _, s := range []string{"", "abc", strings.Repeat("A", 32), strings.Repeat("a", 31) + "/",
 		strings.Repeat("g", 32), strings.Repeat("a", 33), "../" + strings.Repeat("a", 29)} {
 		if ValidTunnelID(s) {
+			t.Errorf("%q should be invalid", s)
+		}
+	}
+}
+
+func TestBackupID(t *testing.T) {
+	seen := map[string]bool{}
+	for i := 0; i < 1000; i++ {
+		id := NewBackupID()
+		if !ValidBackupID(id) || len(id) != 16 || seen[id] {
+			t.Fatalf("bad backup id %q", id)
+		}
+		seen[id] = true
+	}
+	for _, s := range []string{"", "abc", strings.Repeat("A", 16), strings.Repeat("a", 15) + "/",
+		strings.Repeat("g", 16), strings.Repeat("a", 17), "../" + strings.Repeat("a", 13), strings.Repeat("a", 15) + "\n"} {
+		if ValidBackupID(s) {
 			t.Errorf("%q should be invalid", s)
 		}
 	}

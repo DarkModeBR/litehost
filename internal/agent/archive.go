@@ -1,0 +1,223 @@
+package agent
+
+import (
+	"archive/zip"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"litehost/internal/zipx"
+)
+
+// archiveManifest is where a bot archive carries the bot's manifest (which files are code),
+// so "update by zip" still tells code from data after a restore.
+const archiveManifest = ".litehost/manifest.json"
+
+// archiveMetaDir is the archive's own top-level dir; a bot's app/.litehost is never archived.
+const archiveMetaDir = ".litehost"
+
+// tmpDir is the agent's root-only scratch dir (SQLite snapshots, spooled restores).
+func (d *Deployer) tmpDir() (string, error) {
+	p := filepath.Join(d.Lay.DataRoot, "tmp")
+	if err := os.MkdirAll(p, 0o700); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(p, 0o700); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+// free reports the bytes available on the filesystem holding path (test hook: freeBytes).
+func (d *Deployer) free(path string) (uint64, error) {
+	if d.freeBytes != nil {
+		return d.freeBytes(path)
+	}
+	return diskFree(path)
+}
+
+// isSQLiteSidecar reports whether name is a SQLite journal/WAL/shared-memory file. They are
+// never archived: the database itself is copied as a consistent snapshot.
+func isSQLiteSidecar(name string) bool {
+	return strings.HasSuffix(name, "-wal") || strings.HasSuffix(name, "-shm") || strings.HasSuffix(name, "-journal")
+}
+
+// Archive writes a zip of the bot's app/ to w, streaming: every regular file except the
+// ignored paths (zipx.IsIgnored), SQLite sidecars (-wal, -shm, -journal) and app/.litehost,
+// plus .litehost/manifest.json (the current manifest). SQLite databases (found by their
+// header) are archived as a VACUUM INTO snapshot made in <DataRoot>/tmp, so a bot writing to
+// its database while it runs still yields a consistent copy; if a snapshot fails, the archive
+// fails (never a raw copy). Symlinks and other non-regular files are skipped, never followed.
+// It holds the bot's lock, so no deploy, restore or delete changes app/ meanwhile. On error
+// the zip written so far is incomplete and must be discarded.
+func (d *Deployer) Archive(ctx context.Context, botID string, w io.Writer) error {
+	unlock, err := d.begin(botID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if _, ok := d.State.Get(botID); !ok {
+		return errNoBot
+	}
+	m, err := LoadManifest(d.Lay.ManifestPath(botID))
+	if err != nil {
+		return err
+	}
+	mb, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	app := d.Lay.AppDir(botID)
+	root, err := os.OpenRoot(app)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	realApp, err := filepath.EvalSymlinks(app)
+	if err != nil {
+		return err
+	}
+	a := &archiver{d: d, ctx: ctx, zw: zip.NewWriter(w), root: root, app: app, realApp: realApp}
+	err = filepath.WalkDir(app, func(p string, de fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(app, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		slash := filepath.ToSlash(rel)
+		if zipx.IsIgnored(slash) || slash == archiveMetaDir || strings.HasPrefix(slash, archiveMetaDir+"/") {
+			if de.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !de.Type().IsRegular() || isSQLiteSidecar(de.Name()) {
+			return nil // dirs are implied by their files; links and devices are never archived
+		}
+		return a.add(rel, slash)
+	})
+	if err != nil {
+		return err
+	}
+	zf, err := a.zw.CreateHeader(&zip.FileHeader{Name: archiveManifest, Method: zip.Deflate})
+	if err != nil {
+		return err
+	}
+	if _, err := zf.Write(mb); err != nil {
+		return err
+	}
+	return a.zw.Close()
+}
+
+type archiver struct {
+	d            *Deployer
+	ctx          context.Context
+	zw           *zip.Writer
+	root         *os.Root
+	app, realApp string
+	tmp          string // created on the first SQLite snapshot
+}
+
+// add archives one regular file of app/ (rel: OS path, slash: zip name).
+func (a *archiver) add(rel, slash string) error {
+	f, err := a.root.Open(rel)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil // removed by the bot while walking
+		}
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil
+	}
+	if hasSQLiteHeader(f) {
+		return a.addSQLite(rel, slash, fi)
+	}
+	return a.copyEntry(slash, fi, f)
+}
+
+func (a *archiver) copyEntry(slash string, fi fs.FileInfo, r io.Reader) error {
+	h := &zip.FileHeader{Name: slash, Method: zip.Deflate, Modified: fi.ModTime()}
+	h.SetMode(fi.Mode().Perm())
+	zf, err := a.zw.CreateHeader(h)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(zf, r)
+	return err
+}
+
+// addSQLite archives a snapshot of the database at rel instead of its bytes.
+func (a *archiver) addSQLite(rel, slash string, fi fs.FileInfo) error {
+	if a.tmp == "" {
+		tmp, err := a.d.tmpDir()
+		if err != nil {
+			return err
+		}
+		a.tmp = tmp
+	}
+	size := fi.Size()
+	if wal, err := a.root.Lstat(rel + "-wal"); err == nil && wal.Mode().IsRegular() {
+		size += wal.Size() // the snapshot also holds the commits still in the WAL
+	}
+	free, err := a.d.free(a.tmp)
+	if err != nil || free < uint64(size)+uint64(size)/5 {
+		return fmt.Errorf("Espaço em disco insuficiente para copiar o banco %s.", slash)
+	}
+	// SQLite opens the database by path, not through os.Root: make sure that path is the
+	// file we found (no link anywhere below app/), before and after the copy.
+	full := filepath.Join(a.app, rel)
+	if !a.samePath(full, rel, fi) {
+		return fmt.Errorf("O banco %s não pôde ser copiado com segurança.", slash)
+	}
+	dir, err := os.MkdirTemp(a.tmp, "snap-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	snap := filepath.Join(dir, "db")
+	if err := snapshotSQLite(a.ctx, full, snap); err != nil {
+		if a.ctx.Err() != nil {
+			return a.ctx.Err()
+		}
+		return fmt.Errorf("Falha ao copiar o banco %s: %v", slash, err)
+	}
+	if !a.samePath(full, rel, fi) {
+		return fmt.Errorf("O banco %s mudou durante a cópia; tente de novo.", slash)
+	}
+	sf, err := os.Open(snap)
+	if err != nil {
+		return err
+	}
+	defer sf.Close()
+	return a.copyEntry(slash, fi, sf)
+}
+
+// samePath reports whether full resolves, without leaving app/, to the file fi describes.
+func (a *archiver) samePath(full, rel string, fi fs.FileInfo) bool {
+	real, err := filepath.EvalSymlinks(full)
+	if err != nil || real != filepath.Join(a.realApp, rel) {
+		return false
+	}
+	cur, err := os.Lstat(full)
+	return err == nil && cur.Mode().IsRegular() && os.SameFile(cur, fi)
+}

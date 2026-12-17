@@ -1,0 +1,149 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"syscall"
+
+	"github.com/coder/websocket"
+
+	"litehost/internal/protocol"
+	"litehost/internal/tunnel"
+)
+
+var errPeerClosed = errors.New("o painel encerrou o túnel")
+
+// ServeBackups wires the backup engine into the client: the archive, restore, store-put and
+// store-get tunnel kinds, and the backup.delete / backup.confirm commands. Call it before Run:
+// it also removes what a previous run left half-done (snapshots, spooled zips, partial
+// backups), since nothing can be in flight yet.
+func (c *Client) ServeBackups(d *Deployer, s *BackupStore) {
+	c.Store = s
+	if err := os.RemoveAll(filepath.Join(d.Lay.DataRoot, "tmp")); err != nil {
+		slog.Warn("falha ao limpar a pasta temporária do agente", "error", err.Error())
+	}
+	s.removeParts()
+	c.HandleTunnel(protocol.TunnelArchive, func(ctx context.Context, req protocol.TunnelOpenReq, conn *websocket.Conn) error {
+		ctx = watchPeer(ctx, conn)
+		return peerCause(ctx, d.Archive(ctx, req.BotID, tunnel.NewWriter(ctx, conn)))
+	})
+	c.HandleTunnel(protocol.TunnelRestore, func(ctx context.Context, req protocol.TunnelOpenReq, conn *websocket.Conn) error {
+		return c.restoreTunnel(ctx, d, req, conn)
+	})
+	c.HandleTunnel(protocol.TunnelStorePut, func(ctx context.Context, req protocol.TunnelOpenReq, conn *websocket.Conn) error {
+		var a protocol.StoreArgs
+		if json.Unmarshal(req.Args, &a) != nil {
+			return errBadRequest
+		}
+		_, err := s.Put(req.BotID, a.BackupID, tunnel.NewReader(ctx, conn))
+		return err
+	})
+	c.HandleTunnel(protocol.TunnelStoreGet, func(ctx context.Context, req protocol.TunnelOpenReq, conn *websocket.Conn) error {
+		var a protocol.StoreArgs
+		if json.Unmarshal(req.Args, &a) != nil {
+			return errBadRequest
+		}
+		f, err := s.Open(req.BotID, a.BackupID)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		ctx = watchPeer(ctx, conn)
+		_, err = io.Copy(tunnel.NewWriter(ctx, conn), f)
+		return peerCause(ctx, err)
+	})
+}
+
+// restoreTunnel spools the zip the panel sends into the agent's tmp dir, then restores it.
+// The tunnel's close carries the result; a failed restore is also reported like a failed
+// deploy (install log line + bot status), since the panel may have closed the tunnel as
+// soon as the zip was sent.
+func (c *Client) restoreTunnel(ctx context.Context, d *Deployer, req protocol.TunnelOpenReq, conn *websocket.Conn) error {
+	if !protocol.ValidBotID(req.BotID) {
+		return fmt.Errorf("id de bot inválido: %q", req.BotID)
+	}
+	var a protocol.RestoreArgs
+	if len(req.Args) > 0 && json.Unmarshal(req.Args, &a) != nil {
+		return errBadRequest
+	}
+	tmp, err := d.tmpDir()
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(tmp, "restore-*.zip")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	defer os.Remove(name)
+	_, err = io.Copy(f, tunnel.NewReader(ctx, conn))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		if errors.Is(err, syscall.ENOSPC) {
+			return errRestoreDisk
+		}
+		return err
+	}
+	if err := d.RestoreFrom(ctx, req.BotID, name, a); err != nil {
+		c.reportFailure(d, req.BotID, err)
+		return err
+	}
+	return nil
+}
+
+// watchPeer returns a ctx that ends, with the reason as its cause, when the panel closes or
+// drops conn. A handler that only writes would otherwise notice only when a write fails. The
+// watcher reads conn until it closes, which runTunnel guarantees after the handler returns.
+func watchPeer(ctx context.Context, conn *websocket.Conn) context.Context {
+	ctx, cancel := context.WithCancelCause(ctx)
+	go func() {
+		_, err := io.Copy(io.Discard, tunnel.NewReader(context.WithoutCancel(ctx), conn))
+		if err == nil {
+			err = errPeerClosed
+		}
+		cancel(err)
+	}()
+	return ctx
+}
+
+// peerCause replaces an error caused by watchPeer's cancellation with the panel's reason.
+func peerCause(ctx context.Context, err error) error {
+	if err != nil && ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	return err
+}
+
+// handleBackupCmd serves backup.delete and backup.confirm.
+func (c *Client) handleBackupCmd(ctx context.Context, env protocol.Envelope) (any, error) {
+	s := c.Store
+	if s == nil {
+		return nil, errors.New("agente não configurado")
+	}
+	switch env.Type {
+	case protocol.TypeBackupDelete:
+		var req protocol.BackupDeleteReq
+		if env.Decode(&req) != nil {
+			return nil, errBadRequest
+		}
+		if req.All {
+			return struct{}{}, s.DeleteAll(req.BotID)
+		}
+		return struct{}{}, s.Delete(req.BotID, req.BackupIDs)
+	case protocol.TypeBackupConfirm:
+		var req protocol.BackupConfirmReq
+		if env.Decode(&req) != nil {
+			return nil, errBadRequest
+		}
+		return struct{}{}, s.Confirm(ctx, req.BotID, req.BackupID, req.Size)
+	}
+	return nil, errors.New("comando desconhecido")
+}
