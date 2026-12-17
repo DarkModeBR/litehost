@@ -1,0 +1,205 @@
+package protocol
+
+import (
+	"crypto/rand"
+	"encoding/json"
+	"regexp"
+)
+
+// Envelope is the single frame exchanged over the WebSocket.
+type Envelope struct {
+	ID      string          `json:"id,omitempty"` // set on requests; echoed on reply
+	Type    string          `json:"type"`
+	Payload json.RawMessage `json:"payload,omitempty"`
+	Error   string          `json:"error,omitempty"` // only on TypeReply
+}
+
+// NewEnvelope builds an envelope, marshalling payload (nil payload is omitted).
+func NewEnvelope(id, typ string, payload any) (Envelope, error) {
+	e := Envelope{ID: id, Type: typ}
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return Envelope{}, err
+		}
+		e.Payload = raw
+	}
+	return e, nil
+}
+
+// Decode unmarshals the payload into v.
+func (e Envelope) Decode(v any) error {
+	if len(e.Payload) == 0 {
+		return json.Unmarshal([]byte("{}"), v)
+	}
+	return json.Unmarshal(e.Payload, v)
+}
+
+// panel → agent requests
+const (
+	TypeDeploy        = "bot.deploy"
+	TypePreviewUpdate = "bot.previewUpdate"
+	TypeStart         = "bot.start"
+	TypeStop          = "bot.stop"
+	TypeRestart       = "bot.restart"
+	TypeDelete        = "bot.delete"
+	TypeRestore       = "bot.restore"
+	TypeSetEnv        = "bot.setEnv"
+	TypeSetConfig     = "bot.setConfig"
+	TypeLogsSub       = "logs.subscribe"
+	TypeLogsUnsub     = "logs.unsubscribe"
+	TypeMetricsSub    = "metrics.subscribe"
+	TypeMetricsUnsub  = "metrics.unsubscribe"
+)
+
+// agent → panel
+const (
+	TypeHello     = "hello"
+	TypeReply     = "reply"
+	TypeBotStatus = "bot.status"
+	TypeLog       = "log"
+	TypeMetrics   = "metrics"
+)
+
+// IsAgentCommand reports whether typ is in the closed panel→agent command set.
+func IsAgentCommand(typ string) bool {
+	switch typ {
+	case TypeDeploy, TypePreviewUpdate, TypeStart, TypeStop, TypeRestart, TypeDelete,
+		TypeRestore, TypeSetEnv, TypeSetConfig, TypeLogsSub, TypeLogsUnsub,
+		TypeMetricsSub, TypeMetricsUnsub:
+		return true
+	}
+	return false
+}
+
+type Language string
+
+const (
+	LangNode   Language = "node"
+	LangPython Language = "python"
+)
+
+type BotStatus string
+
+const (
+	StatusRunning       BotStatus = "running"
+	StatusRestarting    BotStatus = "restarting"
+	StatusStopped       BotStatus = "stopped"
+	StatusFailed        BotStatus = "failed"
+	StatusInstalling    BotStatus = "installing"
+	StatusInstallFailed BotStatus = "install_failed"
+	StatusMissing       BotStatus = "missing"
+	StatusOffline       BotStatus = "offline" // panel-only, never stored
+)
+
+type BotSpec struct {
+	ID       string   `json:"id"`
+	Name     string   `json:"name"`
+	Language Language `json:"language"`
+	Entry    string   `json:"entry"`
+	MemoryMB int      `json:"memoryMb"`
+	Enabled  bool     `json:"enabled"`
+}
+
+type BotState struct {
+	ID     string    `json:"id"`
+	Status BotStatus `json:"status"`
+}
+
+type Hello struct {
+	AgentVersion string     `json:"agentVersion"`
+	Hostname     string     `json:"hostname"`
+	TotalMB      int        `json:"totalMb"`
+	SwapMB       int        `json:"swapMb"`
+	CPUs         int        `json:"cpus"`
+	Bots         []BotState `json:"bots"`
+}
+
+type DeployReq struct {
+	Spec       BotSpec           `json:"spec"`
+	Env        map[string]string `json:"env,omitempty"`
+	Mode       string            `json:"mode"` // "create" | "update"
+	Overwrite  []string          `json:"overwrite,omitempty"`
+	ReplaceAll bool              `json:"replaceAll,omitempty"`
+}
+
+type BotRef struct {
+	BotID string `json:"botId"`
+}
+
+type PreviewUpdateReq struct {
+	BotID    string   `json:"botId"`
+	ZipFiles []string `json:"zipFiles"`
+}
+
+type PreviewUpdateResp struct {
+	DataFiles []string `json:"dataFiles"`
+	Conflicts []string `json:"conflicts"`
+}
+
+type SetEnvReq struct {
+	BotID string            `json:"botId"`
+	Env   map[string]string `json:"env"`
+}
+
+type SetConfigReq struct {
+	Spec BotSpec `json:"spec"`
+}
+
+type LogLine struct {
+	BotID  string `json:"botId"`
+	Source string `json:"source"` // "bot" | "install"
+	Line   string `json:"line"`
+	Time   int64  `json:"time"` // unix ms
+}
+
+type NodeMetrics struct {
+	MemTotalMB  int     `json:"memTotalMb"`
+	MemUsedMB   int     `json:"memUsedMb"`
+	SwapTotalMB int     `json:"swapTotalMb"`
+	SwapUsedMB  int     `json:"swapUsedMb"`
+	CPUPercent  float64 `json:"cpuPercent"`
+	DiskTotalGB float64 `json:"diskTotalGb"`
+	DiskUsedGB  float64 `json:"diskUsedGb"`
+}
+
+type BotMetrics struct {
+	BotID      string  `json:"botId"`
+	MemBytes   uint64  `json:"memBytes"`
+	CPUPercent float64 `json:"cpuPercent"`
+}
+
+type Metrics struct {
+	Node NodeMetrics  `json:"node"`
+	Bots []BotMetrics `json:"bots"`
+}
+
+var (
+	botIDRe  = regexp.MustCompile(`^[a-z0-9]{8}$`)
+	envKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+)
+
+// ValidBotID reports whether id is 8 chars of [a-z0-9].
+func ValidBotID(id string) bool { return botIDRe.MatchString(id) }
+
+// ValidEnvKey reports whether k is a valid environment variable name.
+func ValidEnvKey(k string) bool { return envKeyRe.MatchString(k) }
+
+const idAlphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+// NewBotID returns a random 8-char [a-z0-9] id (unbiased, crypto/rand).
+func NewBotID() string {
+	out := make([]byte, 0, 8)
+	buf := make([]byte, 16)
+	for len(out) < 8 {
+		if _, err := rand.Read(buf); err != nil {
+			panic(err)
+		}
+		for _, b := range buf {
+			if b < 252 && len(out) < 8 { // 252 = 7*36, avoids modulo bias
+				out = append(out, idAlphabet[int(b)%36])
+			}
+		}
+	}
+	return string(out)
+}
