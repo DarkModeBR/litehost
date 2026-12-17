@@ -1,0 +1,159 @@
+// One shared WebSocket to /api/ws with auto-reconnect (1 s doubling to a 15 s cap).
+// Events: bot.status, node.status, metrics, log. Log subscriptions survive reconnects.
+import { writable } from 'svelte/store'
+import { api } from './api.js'
+
+export const botStatus = writable({}) // {[botId]: status}
+export const nodeOnline = writable({}) // {[nodeId]: bool}
+export const metrics = writable({}) // {[nodeId]: {node: NodeMetrics, bots: BotMetrics[]}}
+export const connected = writable(false)
+
+const MIN_DELAY = 1000
+const MAX_DELAY = 15000
+
+export function nextDelay(prev) {
+  return Math.min(Math.max(prev, MIN_DELAY / 2) * 2, MAX_DELAY)
+}
+
+/** Applies a hub event to plain state; returns the changed key (botStatus|nodeOnline|metrics) or null. */
+export function applyEvent(state, ev) {
+  if (!ev || typeof ev !== 'object') return null
+  switch (ev.type) {
+    case 'bot.status':
+      if (!ev.botId || !ev.status) return null
+      state.botStatus[ev.botId] = ev.status
+      return 'botStatus'
+    case 'node.status':
+      if (!ev.nodeId || typeof ev.online !== 'boolean') return null
+      state.nodeOnline[ev.nodeId] = ev.online
+      return 'nodeOnline'
+    case 'metrics':
+      if (!ev.nodeId || !ev.metrics) return null
+      state.metrics[ev.nodeId] = ev.metrics
+      return 'metrics'
+    default:
+      return null
+  }
+}
+
+const state = { botStatus: {}, nodeOnline: {}, metrics: {} }
+const stores = { botStatus, nodeOnline, metrics }
+
+function publish(key) {
+  stores[key].set({ ...state[key] })
+}
+
+/** Seeds live state from GET /api/nodes (metrics only arrive every 5 s). */
+export function primeNodes(nodes) {
+  for (const n of nodes ?? []) {
+    state.nodeOnline[n.id] = !!n.online
+    if (n.metrics) state.metrics[n.id] = n.metrics
+  }
+  publish('nodeOnline')
+  publish('metrics')
+}
+
+/** Seeds bot statuses from GET /api/bots. */
+export function primeBots(bots) {
+  for (const b of bots ?? []) state.botStatus[b.id] = b.status
+  publish('botStatus')
+}
+
+let ws = null
+let active = false
+let delay = MIN_DELAY
+let timer = null
+const logSubs = new Map() // botId → Set<onLine>
+
+function send(msg) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg))
+}
+
+function connect() {
+  timer = null
+  if (!active || ws) return
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  const sock = new WebSocket(`${proto}//${window.location.host}/api/ws`)
+  ws = sock
+  sock.onopen = () => {
+    delay = MIN_DELAY
+    connected.set(true)
+    for (const botId of logSubs.keys()) send({ type: 'logs.subscribe', botId })
+  }
+  sock.onmessage = (e) => {
+    let ev
+    try {
+      ev = JSON.parse(e.data)
+    } catch {
+      return
+    }
+    if (ev.type === 'log') {
+      const fns = logSubs.get(ev.botId)
+      if (fns && ev.log) for (const fn of fns) fn(ev.log)
+      return
+    }
+    const key = applyEvent(state, ev)
+    if (key) publish(key)
+  }
+  sock.onclose = () => {
+    if (ws !== sock) return
+    ws = null
+    connected.set(false)
+    if (active) scheduleReconnect()
+  }
+}
+
+async function scheduleReconnect() {
+  // The upgrade can't report a 401; ask /api/me. A 401 there runs the app's handler,
+  // which calls stopLive(), so no reconnect is scheduled.
+  try {
+    await api('GET', '/api/me')
+  } catch (e) {
+    if (e.status === 401) return
+  }
+  if (!active || timer || ws) return
+  timer = setTimeout(connect, delay)
+  delay = nextDelay(delay)
+}
+
+/** Opens the shared socket (idempotent). Call after login. */
+export function startLive() {
+  if (active) return
+  active = true
+  delay = MIN_DELAY
+  connect()
+}
+
+/** Closes the socket and stops reconnecting (logout, 401). Clears live state. */
+export function stopLive() {
+  active = false
+  clearTimeout(timer)
+  timer = null
+  if (ws) {
+    const sock = ws
+    ws = null
+    sock.close()
+  }
+  connected.set(false)
+  for (const key of Object.keys(state)) {
+    state[key] = {}
+    publish(key)
+  }
+}
+
+/** subscribeLogs(botId, onLine) follows a bot's live log; returns the unsubscribe fn. */
+export function subscribeLogs(botId, onLine) {
+  let fns = logSubs.get(botId)
+  if (!fns) {
+    fns = new Set()
+    logSubs.set(botId, fns)
+    send({ type: 'logs.subscribe', botId })
+  }
+  fns.add(onLine)
+  return () => {
+    const cur = logSubs.get(botId)
+    if (!cur || !cur.delete(onLine) || cur.size > 0) return
+    logSubs.delete(botId)
+    send({ type: 'logs.unsubscribe', botId })
+  }
+}
