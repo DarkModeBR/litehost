@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -13,6 +14,8 @@ import (
 
 	"litehost/internal/zipx"
 )
+
+const maxManifestSize = 8 << 20
 
 // Manifest maps a relative "/" path to the sha256 hex of the file.
 type Manifest map[string]string
@@ -67,12 +70,27 @@ func HashTree(dir string) (Manifest, error) {
 
 // LoadManifest reads a manifest; a missing file yields an empty manifest.
 func LoadManifest(path string) (Manifest, error) {
-	b, err := os.ReadFile(path)
+	fi, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return Manifest{}, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("manifest %q is not a regular file", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxManifestSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxManifestSize {
+		return nil, fmt.Errorf("manifest %q exceeds %d bytes", path, maxManifestSize)
 	}
 	m := Manifest{}
 	if err := json.Unmarshal(b, &m); err != nil {

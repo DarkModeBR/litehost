@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -18,13 +19,31 @@ func Backup(appDir, prevDir string) error {
 	if err := os.MkdirAll(prevDir, 0o755); err != nil {
 		return err
 	}
-	return copyTree(appDir, prevDir)
+	sroot, err := os.OpenRoot(appDir)
+	if err != nil {
+		return err
+	}
+	defer sroot.Close()
+	return copyTree(sroot, appDir, prevDir)
 }
 
 // Restore deletes the non-ignored content of appDir and copies prevDir in.
 // Ignored paths (node_modules, .venv, ...) stay untouched; links are removed
 // as links, never dereferenced.
 func Restore(prevDir, appDir string) error {
+	// Validate prevDir before touching appDir: a failure must delete nothing.
+	fi, err := os.Lstat(prevDir)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("prev %q is not a real directory", prevDir)
+	}
+	proot, err := os.OpenRoot(prevDir)
+	if err != nil {
+		return err
+	}
+	defer proot.Close()
 	if err := os.MkdirAll(appDir, 0o755); err != nil {
 		return err
 	}
@@ -36,7 +55,7 @@ func Restore(prevDir, appDir string) error {
 	if err := clearDir(root, "."); err != nil {
 		return err
 	}
-	return copyTree(prevDir, appDir)
+	return copyTree(proot, prevDir, appDir)
 }
 
 // clearDir removes every non-ignored entry below rel (a directory in root).
@@ -75,12 +94,7 @@ func clearDir(root *os.Root, rel string) error {
 
 // copyTree copies regular files and dirs from src to dst, skipping ignored
 // paths and anything that is not a regular file or directory (symlinks).
-func copyTree(src, dst string) error {
-	sroot, err := os.OpenRoot(src)
-	if err != nil {
-		return err
-	}
-	defer sroot.Close()
+func copyTree(sroot *os.Root, src, dst string) error {
 	droot, err := os.OpenRoot(dst)
 	if err != nil {
 		return err

@@ -113,3 +113,16 @@ func TestSymlinksNeverFollowed(t *testing.T) {
 		t.Error("outside files touched")
 	}
 }
+
+func TestRestoreMissingPrevLeavesAppUntouched(t *testing.T) {
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	write(t, app, "a.js", "orig")
+	write(t, app, "data.db", "db")
+	if err := Restore(filepath.Join(root, "prev"), app); err == nil {
+		t.Fatal("expected error")
+	}
+	if read(t, app, "a.js") != "orig" || read(t, app, "data.db") != "db" {
+		t.Error("app modified")
+	}
+}

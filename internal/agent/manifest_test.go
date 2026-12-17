@@ -83,3 +83,28 @@ func TestManifestSaveLoad(t *testing.T) {
 		t.Fatalf("missing: %v %v", empty, err)
 	}
 }
+
+func TestLoadManifestSymlinkRejected(t *testing.T) {
+	d := t.TempDir()
+	real := filepath.Join(d, "real.json")
+	os.WriteFile(real, []byte(`{"a":"1"}`), 0o600)
+	link := filepath.Join(d, "m.json")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if _, err := LoadManifest(link); err == nil {
+		t.Error("expected error for symlink")
+	}
+}
+
+func TestLoadManifestOversize(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "m.json")
+	big := make([]byte, maxManifestSize+1)
+	for i := range big {
+		big[i] = ' '
+	}
+	os.WriteFile(p, big, 0o600)
+	if _, err := LoadManifest(p); err == nil {
+		t.Error("expected error for oversize")
+	}
+}
