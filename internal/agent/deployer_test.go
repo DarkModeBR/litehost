@@ -1,0 +1,461 @@
+package agent
+
+import (
+	"archive/zip"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+
+	"litehost/internal/protocol"
+)
+
+const tid = "abcd1234"
+
+func mkZip(t *testing.T, files map[string]string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "up.zip")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := zip.NewWriter(f)
+	for n, c := range files {
+		fw, _ := w.Create(n)
+		fw.Write([]byte(c))
+	}
+	w.Close()
+	f.Close()
+	return p
+}
+
+type depEnv struct {
+	d      *Deployer
+	fr     *FakeRunner
+	lay    Layout
+	events []protocol.Envelope
+	zip    string
+	mu     sync.Mutex
+}
+
+func newDep(t *testing.T, fr *FakeRunner, r Runner) *depEnv {
+	t.Helper()
+	root := t.TempDir()
+	lay := Layout{filepath.Join(root, "data"), filepath.Join(root, "etc"), filepath.Join(root, "units")}
+	st, err := LoadState(lay.StatePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r == nil {
+		r = fr
+	}
+	e := &depEnv{fr: fr, lay: lay}
+	e.d = &Deployer{Lay: lay, Sys: &System{R: r, Lay: lay}, State: st,
+		Fetch: func(ctx context.Context, id string) (string, func(), error) {
+			return e.zip, func() {}, nil
+		},
+		Emit: func(env protocol.Envelope) { e.mu.Lock(); e.events = append(e.events, env); e.mu.Unlock() }}
+	return e
+}
+
+func (e *depEnv) statuses() []protocol.BotStatus {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []protocol.BotStatus
+	for _, ev := range e.events {
+		if ev.Type == protocol.TypeBotStatus {
+			var s protocol.BotState
+			ev.Decode(&s)
+			out = append(out, s.Status)
+		}
+	}
+	return out
+}
+
+func (e *depEnv) called(prefix string) int {
+	n := 0
+	for _, c := range e.fr.Calls {
+		if strings.HasPrefix(c, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+func spec(enabled bool) protocol.BotSpec {
+	return protocol.BotSpec{ID: tid, Name: "Bot", Language: protocol.LangNode, Entry: "index.js", MemoryMB: 128, Enabled: enabled}
+}
+
+func newRunning() *FakeRunner {
+	fr := &FakeRunner{}
+	fr.On("id -u", "", errors.New("no such user"))
+	fr.On("systemctl show", "active\nrunning\n", nil)
+	return fr
+}
+
+func create(t *testing.T, e *depEnv, enabled bool) {
+	t.Helper()
+	e.zip = mkZip(t, map[string]string{"index.js": "v1", "package.json": "{}"})
+	err := e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(enabled), Env: map[string]string{"TOKEN": `a"b $c`}, Mode: "create"})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func rd(t *testing.T, p string) string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestDeployCreate(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	create(t, e, true)
+	if rd(t, filepath.Join(e.lay.AppDir(tid), "index.js")) != "v1" {
+		t.Fatal("index.js missing")
+	}
+	m, _ := LoadManifest(e.lay.ManifestPath(tid))
+	if len(m) != 2 || m["index.js"] == "" || m["package.json"] == "" {
+		t.Fatalf("manifest %v", m)
+	}
+	if !strings.Contains(rd(t, e.lay.UnitPath(tid)), "ExecStart=/usr/bin/node index.js") {
+		t.Fatal("unit content")
+	}
+	if rd(t, e.lay.EnvPath(tid)) != "TOKEN=\"a\\\"b $c\"\n" {
+		t.Fatalf("env %q", rd(t, e.lay.EnvPath(tid)))
+	}
+	if _, err := os.Stat(e.lay.HomeDir(tid)); err != nil {
+		t.Fatal("home missing")
+	}
+	for _, p := range []string{"useradd", "systemd-run", "systemctl daemon-reload", "systemctl start"} {
+		if e.called(p) == 0 {
+			t.Errorf("missing call %s: %v", p, e.fr.Calls)
+		}
+	}
+	// R7: chown only app and home.
+	if e.called("chown") != 2 || strings.Contains(strings.Join(e.fr.Calls, "\n"), "bots/"+tid+"\n") {
+		t.Errorf("chown calls: %v", e.fr.Calls)
+	}
+	for _, c := range e.fr.Calls {
+		if strings.HasPrefix(c, "chown") && !strings.HasSuffix(c, "/app") && !strings.HasSuffix(c, "/home") {
+			t.Errorf("unexpected chown %s", c)
+		}
+	}
+	want := []protocol.BotStatus{protocol.StatusInstalling, protocol.StatusRunning}
+	if got := e.statuses(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("statuses %v", got)
+	}
+}
+
+func TestDeployInstallFailure(t *testing.T) {
+	fr := newRunning()
+	fr.OnStream("systemd-run", []string{"npm ERR! boom", "second line"}, errors.New("exit 1"))
+	e := newDep(t, fr, nil)
+	e.zip = mkZip(t, map[string]string{"index.js": "v1"})
+	err := e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(true), Mode: "create"})
+	if err == nil {
+		t.Fatal("want error")
+	}
+	st := e.statuses()
+	if st[len(st)-1] != protocol.StatusInstallFailed {
+		t.Fatalf("statuses %v", st)
+	}
+	if e.called("systemctl start") != 0 {
+		t.Fatal("must not start")
+	}
+	log := rd(t, e.lay.InstallLogPath(tid))
+	if !strings.Contains(log, "npm ERR! boom") || !strings.Contains(log, "second line") {
+		t.Fatalf("log %q", log)
+	}
+	if e.d.Status(tid) != protocol.StatusInstallFailed {
+		t.Fatal("status")
+	}
+	if err := e.d.Start(context.Background(), tid); err == nil || !strings.Contains(err.Error(), "A instalação falhou") {
+		t.Fatalf("start err %v", err)
+	}
+	// Persisted.
+	st2, _ := LoadState(e.lay.StatePath())
+	if !st2.InstallFailed(tid) {
+		t.Fatal("not persisted")
+	}
+}
+
+// hookRunner runs fn before every Run whose call starts with prefix.
+type hookRunner struct {
+	*FakeRunner
+	prefix string
+	fn     func()
+}
+
+func (h *hookRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if strings.HasPrefix(strings.Join(append([]string{name}, args...), " "), h.prefix) {
+		h.fn()
+	}
+	return h.FakeRunner.Run(ctx, name, args...)
+}
+
+func TestDeployUpdateKeepsData(t *testing.T) {
+	fr := newRunning()
+	var prevAtStop = true
+	var e *depEnv
+	hr := &hookRunner{FakeRunner: fr, prefix: "systemctl stop", fn: func() {
+		_, err := os.Stat(e.lay.PrevDir(tid))
+		prevAtStop = err == nil
+	}}
+	e = newDep(t, fr, hr)
+	create(t, e, true)
+	app := e.lay.AppDir(tid)
+	os.WriteFile(filepath.Join(app, "data.db"), []byte("bot-data"), 0o644)
+	os.WriteFile(filepath.Join(app, "data.db-wal"), []byte("wal"), 0o644)
+	e.zip = mkZip(t, map[string]string{"index.js": "v2", "package.json": "{}", "data.db": "zip-data"})
+	err := e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(true), Mode: "update"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prevAtStop {
+		t.Fatal("prev existed when stop ran")
+	}
+	if _, err := os.Stat(e.lay.PrevDir(tid)); err != nil {
+		t.Fatal("prev missing after update")
+	}
+	if rd(t, filepath.Join(app, "data.db")) != "bot-data" || rd(t, filepath.Join(app, "index.js")) != "v2" {
+		t.Fatal("data kept / code updated")
+	}
+	pm, _ := LoadManifest(e.lay.PrevManifestPath(tid))
+	if len(pm) != 2 {
+		t.Fatalf("prev manifest %v", pm)
+	}
+	m, _ := LoadManifest(e.lay.ManifestPath(tid))
+	if _, ok := m["data.db"]; ok {
+		t.Fatal("data.db must not be in manifest")
+	}
+}
+
+func TestUpdateReplaceAllAndOverwrite(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	create(t, e, false)
+	app := e.lay.AppDir(tid)
+	os.WriteFile(filepath.Join(app, "data.db"), []byte("bot-data"), 0o644)
+	os.WriteFile(filepath.Join(app, "stale.txt"), []byte("x"), 0o644)
+	e.zip = mkZip(t, map[string]string{"index.js": "v2", "data.db": "zip-data"})
+	if err := e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(false), Mode: "update", ReplaceAll: true}); err != nil {
+		t.Fatal(err)
+	}
+	if rd(t, filepath.Join(app, "data.db")) != "zip-data" {
+		t.Fatal("replaceAll should overwrite")
+	}
+	if _, err := os.Stat(filepath.Join(app, "stale.txt")); err == nil {
+		t.Fatal("stale should be removed")
+	}
+	m, _ := LoadManifest(e.lay.ManifestPath(tid))
+	if len(m) != 2 {
+		t.Fatalf("manifest %v", m)
+	}
+}
+
+func TestPreviewUpdate(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	create(t, e, true)
+	app := e.lay.AppDir(tid)
+	os.WriteFile(filepath.Join(app, "data.db"), []byte("d"), 0o644)
+	os.WriteFile(filepath.Join(app, "data.db-wal"), []byte("w"), 0o644)
+	r, err := e.d.PreviewUpdate(context.Background(), tid, []string{"index.js", "data.db"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(r.Conflicts, []string{"data.db"}) || !reflect.DeepEqual(r.DataFiles, []string{"data.db", "data.db-wal"}) {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestRestore(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	create(t, e, true)
+	if err := e.d.Restore(context.Background(), tid); err == nil || err.Error() != "Não há versão anterior para restaurar." {
+		t.Fatalf("err %v", err)
+	}
+	if e.called("systemctl stop") != 0 {
+		t.Fatal("must not stop when no prev")
+	}
+	e.zip = mkZip(t, map[string]string{"index.js": "v2", "package.json": "{}"})
+	if err := e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(true), Mode: "update"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.d.Restore(context.Background(), tid); err != nil {
+		t.Fatal(err)
+	}
+	if rd(t, filepath.Join(e.lay.AppDir(tid), "index.js")) != "v1" {
+		t.Fatal("not restored")
+	}
+	m, _ := LoadManifest(e.lay.ManifestPath(tid))
+	if len(m) != 2 {
+		t.Fatalf("manifest %v", m)
+	}
+}
+
+func TestDelete(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	create(t, e, true)
+	if err := e.d.Delete(context.Background(), tid); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{e.lay.BotDir(tid), e.lay.UnitPath(tid), e.lay.EnvPath(tid)} {
+		if _, err := os.Stat(p); err == nil {
+			t.Errorf("%s still exists", p)
+		}
+	}
+	if _, ok := e.d.State.Get(tid); ok {
+		t.Fatal("state remains")
+	}
+	if e.called("userdel") != 1 {
+		t.Fatal("userdel missing")
+	}
+}
+
+func TestDeleteBestEffort(t *testing.T) {
+	fr := newRunning()
+	fr.On("systemctl stop", "", errors.New("boom"))
+	e := newDep(t, fr, nil)
+	create(t, e, true)
+	if err := e.d.Delete(context.Background(), tid); err == nil {
+		t.Fatal("want first error")
+	}
+	if e.called("userdel") != 1 {
+		t.Fatal("must continue")
+	}
+	if _, ok := e.d.State.Get(tid); ok {
+		t.Fatal("state remains")
+	}
+}
+
+type blockRunner struct {
+	*FakeRunner
+	started, release chan struct{}
+}
+
+func (b *blockRunner) Stream(ctx context.Context, onLine func(string), name string, args ...string) error {
+	close(b.started)
+	<-b.release
+	return b.FakeRunner.Stream(ctx, onLine, name, args...)
+}
+
+func TestBusy(t *testing.T) {
+	fr := newRunning()
+	br := &blockRunner{FakeRunner: fr, started: make(chan struct{}), release: make(chan struct{})}
+	e := newDep(t, fr, br)
+	e.zip = mkZip(t, map[string]string{"index.js": "v1"})
+	done := make(chan error)
+	go func() {
+		done <- e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(true), Mode: "create"})
+	}()
+	<-br.started
+	if e.d.Status(tid) != protocol.StatusInstalling {
+		t.Fatalf("status %v", e.d.Status(tid))
+	}
+	err := e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(true), Mode: "create"})
+	if !errors.Is(err, ErrBusy) {
+		t.Fatalf("err %v", err)
+	}
+	close(br.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInvalidIDNoActivity(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	ctx := context.Background()
+	bad := "../etc"
+	s := spec(true)
+	s.ID = bad
+	errs := []error{
+		e.d.Deploy(ctx, protocol.DeployReq{Spec: s, Mode: "create"}),
+		e.d.Start(ctx, bad), e.d.Stop(ctx, bad), e.d.Restart(ctx, bad),
+		e.d.Restore(ctx, bad), e.d.Delete(ctx, bad), e.d.SetEnv(ctx, bad, nil), e.d.SetConfig(ctx, s),
+	}
+	_, perr := e.d.PreviewUpdate(ctx, bad, nil)
+	errs = append(errs, perr)
+	for i, err := range errs {
+		if err == nil {
+			t.Errorf("op %d accepted bad id", i)
+		}
+	}
+	if len(e.fr.Calls) != 0 {
+		t.Fatalf("calls %v", e.fr.Calls)
+	}
+}
+
+func TestStartStopSetEnvSetConfig(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	create(t, e, false)
+	ctx := context.Background()
+	if err := e.d.Start(ctx, tid); err != nil {
+		t.Fatal(err)
+	}
+	if sp, _ := e.d.State.Get(tid); !sp.Enabled {
+		t.Fatal("enabled")
+	}
+	n := e.called("systemctl restart")
+	if err := e.d.SetEnv(ctx, tid, map[string]string{"A": "1"}); err != nil {
+		t.Fatal(err)
+	}
+	if rd(t, e.lay.EnvPath(tid)) != "A=\"1\"\n" || e.called("systemctl restart") != n+1 {
+		t.Fatal("setenv")
+	}
+	s := spec(false) // incoming Enabled must be ignored
+	s.MemoryMB = 256
+	if err := e.d.SetConfig(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	sp, _ := e.d.State.Get(tid)
+	if !sp.Enabled || sp.MemoryMB != 256 || !strings.Contains(rd(t, e.lay.UnitPath(tid)), "MemoryMax=256M") {
+		t.Fatalf("setconfig %+v", sp)
+	}
+	if err := e.d.Stop(ctx, tid); err != nil {
+		t.Fatal(err)
+	}
+	if sp, _ := e.d.State.Get(tid); sp.Enabled {
+		t.Fatal("disabled")
+	}
+	bad := spec(true)
+	bad.MemoryMB = 1
+	if err := e.d.SetConfig(ctx, bad); err == nil {
+		t.Fatal("invalid config accepted")
+	}
+}
+
+func TestStatePersists(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "agent", "state.json")
+	s, err := LoadState(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(spec(true)); err != nil {
+		t.Fatal(err)
+	}
+	s.SetInstallFailed(tid, true)
+	s2, err := LoadState(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := s2.Get(tid)
+	if !ok || got != spec(true) || !s2.InstallFailed(tid) || len(s2.All()) != 1 {
+		t.Fatalf("%+v %v", got, ok)
+	}
+	s2.Put(spec(false)) // keeps flag
+	if !s2.InstallFailed(tid) {
+		t.Fatal("flag lost")
+	}
+	s2.Delete(tid)
+	s3, _ := LoadState(p)
+	if _, ok := s3.Get(tid); ok {
+		t.Fatal("not deleted")
+	}
+}

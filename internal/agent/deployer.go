@@ -1,0 +1,562 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+	"time"
+
+	"litehost/internal/protocol"
+	"litehost/internal/zipx"
+)
+
+// ErrBusy is returned when another operation is running on the same bot.
+var ErrBusy = errors.New("Já existe uma operação em andamento neste bot.")
+
+var (
+	errNoBot      = errors.New("Bot não encontrado.")
+	errNoPrev     = errors.New("Não há versão anterior para restaurar.")
+	errInstFailed = errors.New("A instalação falhou; envie o zip novamente ou restaure a versão anterior.")
+)
+
+// Fetcher obtains the uploaded zip for a bot; cleanup is always called.
+type Fetcher func(ctx context.Context, botID string) (zipPath string, cleanup func(), err error)
+
+// Deployer composes the agent building blocks into the bot lifecycle.
+type Deployer struct {
+	Lay   Layout
+	Sys   *System
+	State *StateStore
+	Fetch Fetcher
+	Emit  func(protocol.Envelope) // bot.status and log events; may be nil
+
+	mu         sync.Mutex
+	busy       map[string]bool
+	installing map[string]bool
+}
+
+func (d *Deployer) lock(id string) (func(), error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.busy == nil {
+		d.busy, d.installing = map[string]bool{}, map[string]bool{}
+	}
+	if d.busy[id] {
+		return nil, ErrBusy
+	}
+	d.busy[id] = true
+	return func() {
+		d.mu.Lock()
+		delete(d.busy, id)
+		delete(d.installing, id)
+		d.mu.Unlock()
+	}, nil
+}
+
+func (d *Deployer) setInstalling(id string, v bool) {
+	d.mu.Lock()
+	if d.installing == nil {
+		d.installing = map[string]bool{}
+	}
+	d.installing[id] = v
+	d.mu.Unlock()
+}
+
+func (d *Deployer) emit(typ string, payload any) {
+	if d.Emit == nil {
+		return
+	}
+	if e, err := protocol.NewEnvelope("", typ, payload); err == nil {
+		d.Emit(e)
+	}
+}
+
+func (d *Deployer) emitStatus(id string, st protocol.BotStatus) {
+	d.emit(protocol.TypeBotStatus, protocol.BotState{ID: id, Status: st})
+}
+
+func (d *Deployer) emitCurrent(id string) { d.emitStatus(id, d.Status(id)) }
+
+// Status is the last known status of a bot.
+func (d *Deployer) Status(id string) protocol.BotStatus {
+	if !protocol.ValidBotID(id) {
+		return protocol.StatusMissing
+	}
+	if _, ok := d.State.Get(id); !ok {
+		return protocol.StatusMissing
+	}
+	d.mu.Lock()
+	inst := d.installing[id]
+	d.mu.Unlock()
+	if inst {
+		return protocol.StatusInstalling
+	}
+	if d.State.InstallFailed(id) {
+		return protocol.StatusInstallFailed
+	}
+	st, err := d.Sys.UnitStatus(id)
+	if err != nil {
+		return protocol.StatusStopped
+	}
+	return st
+}
+
+// States reports the status of every known bot.
+func (d *Deployer) States(ctx context.Context) []protocol.BotState {
+	specs := d.State.All()
+	out := make([]protocol.BotState, 0, len(specs))
+	for _, s := range specs {
+		out = append(out, protocol.BotState{ID: s.ID, Status: d.Status(s.ID)})
+	}
+	return out
+}
+
+// begin validates the id and takes the per-bot lock.
+func (d *Deployer) begin(id string) (func(), error) {
+	if !protocol.ValidBotID(id) {
+		return nil, fmt.Errorf("id de bot inválido: %q", id)
+	}
+	return d.lock(id)
+}
+
+func (d *Deployer) writeUnit(spec protocol.BotSpec) error {
+	unit, err := RenderUnit(spec, d.Lay)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(d.Lay.UnitPath(spec.ID), []byte(unit), 0o644, 0o755)
+}
+
+func (d *Deployer) writeEnv(id string, env map[string]string) error {
+	txt, err := RenderEnvFile(env)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(d.Lay.EnvPath(id), []byte(txt), 0o600, 0o700)
+}
+
+// openZip fetches and inspects the uploaded zip. The returned cleanup must be called.
+func (d *Deployer) openZip(ctx context.Context, id string) (*zipx.Listing, func(), error) {
+	if d.Fetch == nil {
+		return nil, nil, errors.New("envio de zip não configurado")
+	}
+	p, cleanup, err := d.Fetch(ctx, id)
+	if err != nil {
+		return nil, nil, fmt.Errorf("falha ao obter o zip: %w", err)
+	}
+	done := func() {
+		if cleanup != nil {
+			cleanup()
+		}
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		done()
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		done()
+		return nil, nil, err
+	}
+	l, err := zipx.Inspect(f, fi.Size(), zipx.DefaultLimits)
+	if err != nil {
+		f.Close()
+		done()
+		return nil, nil, err
+	}
+	return l, func() { f.Close(); done() }, nil
+}
+
+// Deploy creates or updates a bot. It is synchronous.
+func (d *Deployer) Deploy(ctx context.Context, req protocol.DeployReq) error {
+	id := req.Spec.ID
+	unlock, err := d.begin(id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	switch req.Mode {
+	case "create":
+		return d.create(ctx, req)
+	case "update":
+		return d.update(ctx, req)
+	}
+	return fmt.Errorf("modo de envio inválido: %q", req.Mode)
+}
+
+// failInstall records and announces a failed install/deploy step.
+func (d *Deployer) failInstall(id string, err error) error {
+	d.setInstalling(id, false)
+	_ = d.State.SetInstallFailed(id, true)
+	d.emitStatus(id, protocol.StatusInstallFailed)
+	return err
+}
+
+func (d *Deployer) create(ctx context.Context, req protocol.DeployReq) error {
+	spec, id := req.Spec, req.Spec.ID
+	// Validate everything renderable before touching the disk.
+	if _, err := RenderUnit(spec, d.Lay); err != nil {
+		return err
+	}
+	if _, err := RenderEnvFile(req.Env); err != nil {
+		return err
+	}
+	l, closeZip, err := d.openZip(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer closeZip()
+	if err := d.State.Put(spec); err != nil {
+		return err
+	}
+	err = func() error {
+		if err := d.Sys.EnsureUser(id); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(d.Lay.BotDir(id), 0o755); err != nil {
+			return err
+		}
+		for _, p := range []string{d.Lay.AppDir(id), d.Lay.HomeDir(id)} {
+			if err := os.MkdirAll(p, 0o755); err != nil {
+				return err
+			}
+		}
+		if _, err := zipx.ExtractTo(l, d.Lay.AppDir(id), nil); err != nil {
+			return err
+		}
+		m, err := HashTree(d.Lay.AppDir(id))
+		if err != nil {
+			return err
+		}
+		if err := m.Save(d.Lay.ManifestPath(id)); err != nil {
+			return err
+		}
+		if err := d.writeEnv(id, req.Env); err != nil {
+			return err
+		}
+		if err := d.writeUnit(spec); err != nil {
+			return err
+		}
+		return d.Sys.DaemonReload()
+	}()
+	if err != nil {
+		return d.failInstall(id, err)
+	}
+	return d.installAndStart(ctx, spec)
+}
+
+func (d *Deployer) update(ctx context.Context, req protocol.DeployReq) error {
+	spec, id := req.Spec, req.Spec.ID
+	old, ok := d.State.Get(id)
+	if !ok {
+		return errNoBot
+	}
+	spec.Enabled = old.Enabled
+	if _, err := RenderUnit(spec, d.Lay); err != nil {
+		return err
+	}
+	if req.Env != nil {
+		if _, err := RenderEnvFile(req.Env); err != nil {
+			return err
+		}
+	}
+	l, closeZip, err := d.openZip(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer closeZip()
+	if err := d.Sys.StopUnit(id); err != nil {
+		return err
+	}
+	err = func() error {
+		app := d.Lay.AppDir(id)
+		if err := Backup(app, d.Lay.PrevDir(id)); err != nil {
+			return err
+		}
+		oldM, err := LoadManifest(d.Lay.ManifestPath(id))
+		if err != nil {
+			return err
+		}
+		if err := oldM.Save(d.Lay.PrevManifestPath(id)); err != nil {
+			return err
+		}
+		current, err := HashTree(app)
+		if err != nil {
+			return err
+		}
+		if req.ReplaceAll {
+			root, err := os.OpenRoot(app)
+			if err != nil {
+				return err
+			}
+			err = clearDir(root, ".")
+			root.Close()
+			if err != nil {
+				return err
+			}
+			oldM = Manifest{}
+		}
+		plan := PlanUpdate(current, oldM, l.Paths(), req.Overwrite, req.ReplaceAll)
+		keep := map[string]bool{}
+		for _, p := range plan.Write {
+			keep[p] = true
+		}
+		written, err := zipx.ExtractTo(l, app, func(p string) bool { return keep[p] })
+		if err != nil {
+			return err
+		}
+		after, err := HashTree(app)
+		if err != nil {
+			return err
+		}
+		wm := Manifest{}
+		for _, p := range written {
+			if h, ok := after[p]; ok {
+				wm[p] = h
+			}
+		}
+		if err := NextManifest(oldM, current, wm).Save(d.Lay.ManifestPath(id)); err != nil {
+			return err
+		}
+		if req.Env != nil {
+			if err := d.writeEnv(id, req.Env); err != nil {
+				return err
+			}
+		}
+		if err := d.writeUnit(spec); err != nil {
+			return err
+		}
+		if err := d.State.Put(spec); err != nil {
+			return err
+		}
+		return d.Sys.DaemonReload()
+	}()
+	if err != nil {
+		return d.failInstall(id, err)
+	}
+	return d.installAndStart(ctx, spec)
+}
+
+// installAndStart is the shared tail: chown, install deps, start if enabled.
+func (d *Deployer) installAndStart(ctx context.Context, spec protocol.BotSpec) error {
+	id := spec.ID
+	d.setInstalling(id, true)
+	d.emitStatus(id, protocol.StatusInstalling)
+	err := func() error {
+		if err := d.Sys.Chown(id, d.Lay.AppDir(id)); err != nil {
+			return err
+		}
+		if err := d.Sys.Chown(id, d.Lay.HomeDir(id)); err != nil {
+			return err
+		}
+		argv, err := InstallArgv(spec, d.Lay)
+		if err != nil {
+			return err
+		}
+		logf, err := os.OpenFile(d.Lay.InstallLogPath(id), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+		if err != nil {
+			return err
+		}
+		defer logf.Close()
+		err = d.Sys.R.Stream(ctx, func(line string) {
+			fmt.Fprintln(logf, line)
+			d.emit(protocol.TypeLog, protocol.LogLine{BotID: id, Source: "install", Line: line, Time: time.Now().UnixMilli()})
+		}, argv[0], argv[1:]...)
+		if err != nil {
+			return fmt.Errorf("falha ao instalar as dependências: %w", err)
+		}
+		return nil
+	}()
+	if err != nil {
+		return d.failInstall(id, err)
+	}
+	d.setInstalling(id, false)
+	if err := d.State.SetInstallFailed(id, false); err != nil {
+		return err
+	}
+	if spec.Enabled {
+		if err := d.Sys.StartUnit(id); err != nil {
+			d.emitCurrent(id)
+			return err
+		}
+	}
+	d.emitCurrent(id)
+	return nil
+}
+
+// PreviewUpdate tells which files the bot changed and which would conflict.
+func (d *Deployer) PreviewUpdate(ctx context.Context, botID string, zipFiles []string) (protocol.PreviewUpdateResp, error) {
+	if !protocol.ValidBotID(botID) {
+		return protocol.PreviewUpdateResp{}, fmt.Errorf("id de bot inválido: %q", botID)
+	}
+	if _, ok := d.State.Get(botID); !ok {
+		return protocol.PreviewUpdateResp{}, errNoBot
+	}
+	current, err := HashTree(d.Lay.AppDir(botID))
+	if err != nil {
+		return protocol.PreviewUpdateResp{}, err
+	}
+	old, err := LoadManifest(d.Lay.ManifestPath(botID))
+	if err != nil {
+		return protocol.PreviewUpdateResp{}, err
+	}
+	plan := PlanUpdate(current, old, zipFiles, nil, false)
+	return protocol.PreviewUpdateResp{DataFiles: plan.DataFiles, Conflicts: plan.Conflicts}, nil
+}
+
+// Restore puts the previous version back and reinstalls dependencies.
+func (d *Deployer) Restore(ctx context.Context, id string) error {
+	unlock, err := d.begin(id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	spec, ok := d.State.Get(id)
+	if !ok {
+		return errNoBot
+	}
+	if fi, err := os.Lstat(d.Lay.PrevDir(id)); err != nil || !fi.IsDir() {
+		return errNoPrev
+	}
+	if err := d.Sys.StopUnit(id); err != nil {
+		return err
+	}
+	err = func() error {
+		if err := Restore(d.Lay.PrevDir(id), d.Lay.AppDir(id)); err != nil {
+			return err
+		}
+		pm, err := LoadManifest(d.Lay.PrevManifestPath(id))
+		if err != nil {
+			return err
+		}
+		return pm.Save(d.Lay.ManifestPath(id))
+	}()
+	if err != nil {
+		return d.failInstall(id, err)
+	}
+	return d.installAndStart(ctx, spec)
+}
+
+// Start enables and starts a bot.
+func (d *Deployer) Start(ctx context.Context, id string) error {
+	return d.power(id, true, false)
+}
+
+// Stop disables and stops a bot.
+func (d *Deployer) Stop(ctx context.Context, id string) error {
+	return d.power(id, false, false)
+}
+
+// Restart restarts a bot (starting it if it was stopped).
+func (d *Deployer) Restart(ctx context.Context, id string) error {
+	return d.power(id, true, true)
+}
+
+func (d *Deployer) power(id string, on, restart bool) error {
+	unlock, err := d.begin(id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	spec, ok := d.State.Get(id)
+	if !ok {
+		return errNoBot
+	}
+	if on && d.State.InstallFailed(id) {
+		return errInstFailed
+	}
+	wasEnabled := spec.Enabled
+	spec.Enabled = on
+	if err := d.State.Put(spec); err != nil {
+		return err
+	}
+	switch {
+	case !on:
+		err = d.Sys.StopUnit(id)
+	case restart && wasEnabled:
+		err = d.Sys.RestartUnit(id)
+	default:
+		err = d.Sys.StartUnit(id)
+	}
+	d.emitCurrent(id)
+	return err
+}
+
+// SetEnv rewrites the env file and restarts the bot if it is running.
+func (d *Deployer) SetEnv(ctx context.Context, id string, env map[string]string) error {
+	unlock, err := d.begin(id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if _, ok := d.State.Get(id); !ok {
+		return errNoBot
+	}
+	if err := d.writeEnv(id, env); err != nil {
+		return err
+	}
+	return d.restartIfRunning(id)
+}
+
+// SetConfig rewrites the unit and restarts the bot if it is running.
+func (d *Deployer) SetConfig(ctx context.Context, spec protocol.BotSpec) error {
+	unlock, err := d.begin(spec.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	old, ok := d.State.Get(spec.ID)
+	if !ok {
+		return errNoBot
+	}
+	spec.Enabled = old.Enabled
+	if err := d.writeUnit(spec); err != nil { // renders (validates) first
+		return err
+	}
+	if err := d.Sys.DaemonReload(); err != nil {
+		return err
+	}
+	if err := d.State.Put(spec); err != nil {
+		return err
+	}
+	return d.restartIfRunning(spec.ID)
+}
+
+func (d *Deployer) restartIfRunning(id string) error {
+	st, err := d.Sys.UnitStatus(id)
+	if err != nil || (st != protocol.StatusRunning && st != protocol.StatusRestarting) {
+		return nil
+	}
+	return d.Sys.RestartUnit(id)
+}
+
+// Delete removes a bot completely; best-effort, returns the first error.
+func (d *Deployer) Delete(ctx context.Context, id string) error {
+	unlock, err := d.begin(id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	var first error
+	note := func(err error) {
+		if err != nil && first == nil {
+			first = err
+		}
+	}
+	note(d.Sys.StopUnit(id))
+	if err := os.Remove(d.Lay.UnitPath(id)); err != nil && !os.IsNotExist(err) {
+		note(err)
+	}
+	note(d.Sys.DaemonReload())
+	if err := os.Remove(d.Lay.EnvPath(id)); err != nil && !os.IsNotExist(err) {
+		note(err)
+	}
+	note(os.RemoveAll(d.Lay.BotDir(id)))
+	note(d.Sys.DeleteUser(id))
+	note(d.State.Delete(id))
+	return first
+}
