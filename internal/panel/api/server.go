@@ -70,6 +70,7 @@ func NewServer(cfg Config, st *store.Store, h *hub.Hub, up *uploads.Uploads, lim
 
 	priv("GET /api/nodes", s.listNodes)
 	priv("POST /api/nodes", s.createNode)
+	priv("PATCH /api/nodes/{id}", s.updateNode)
 	priv("DELETE /api/nodes/{id}", s.deleteNode)
 
 	priv("POST /api/uploads", s.upload)

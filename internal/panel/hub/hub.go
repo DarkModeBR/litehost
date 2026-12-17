@@ -48,7 +48,7 @@ var ErrNodeOffline = errors.New("A máquina está offline.")
 // ErrTimeout is returned by Call when the agent does not answer before the deadline.
 var ErrTimeout = errors.New("A máquina não respondeu a tempo.")
 
-// Event is what browsers receive. Types: "bot.status", "node.status", "metrics", "log".
+// Event is what browsers receive. Types: "bot.status", "node.status", "node.updated" (node data changed; refetch GET /api/nodes), "metrics", "log".
 type Event struct {
 	Type    string             `json:"type"`
 	NodeID  string             `json:"nodeId,omitempty"`
@@ -183,6 +183,13 @@ func (h *Hub) ServeAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	slog.Info("agente conectado", "node", node.ID, "version", hello.AgentVersion)
 	online := true
+	if ip := auth.ClientIP(r); ip != node.IP { // RemoteAddr only; proxy headers are never trusted
+		if err := h.st.SetNodeIP(node.ID, ip); err != nil {
+			slog.Warn("falha ao salvar o IP da máquina", "node", node.ID, "error", err.Error())
+		} else {
+			h.Broadcast(Event{Type: "node.updated", NodeID: node.ID})
+		}
+	}
 	h.Broadcast(Event{Type: "node.status", NodeID: node.ID, Online: &online})
 	for _, ev := range statuses {
 		h.Broadcast(ev)

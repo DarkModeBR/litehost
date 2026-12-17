@@ -731,3 +731,12 @@ func TestReplacedConnectionDoesNotTouchLastSeen(t *testing.T) {
 		t.Fatalf("replaced connection's teardown wrote last_seen: %v", nodes[0].LastSeen)
 	}
 }
+
+func TestAgentConnectRecordsIP(t *testing.T) {
+	f := setup(t)
+	f.connect(t, f.node.ID, f.token)
+	waitFor(t, "node ip", func() bool {
+		n, err := f.st.NodeByTokenHash(auth.HashToken(f.token))
+		return err == nil && n.IP == "127.0.0.1"
+	})
+}

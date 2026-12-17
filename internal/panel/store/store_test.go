@@ -297,3 +297,40 @@ func TestSetNodeLastSeen(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestNodeMetaDefaultsAndUpdate(t *testing.T) {
+	s, _, _ := newStore(t)
+	n, _ := mkBot(t, s)
+	if n.IP != "" || n.Description != "" || n.Icon != "bi-hdd-rack" || n.Color != "#a3a3a3" {
+		t.Fatalf("defaults: %+v", n)
+	}
+	got, err := s.UpdateNodeMeta(n.ID, "Principal", "VPS de SP", "bi-cpu", "#ff00aa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "Principal" || got.Description != "VPS de SP" || got.Icon != "bi-cpu" || got.Color != "#ff00aa" || got.ID != n.ID {
+		t.Fatalf("%+v", got)
+	}
+	ns, _ := s.ListNodes()
+	if len(ns) != 1 || ns[0].Name != "Principal" || ns[0].Icon != "bi-cpu" {
+		t.Fatalf("%+v", ns)
+	}
+	if _, err := s.UpdateNodeMeta("zzzzzzzz", "x", "", "bi-x", "#000000"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestSetNodeIP(t *testing.T) {
+	s, _, _ := newStore(t)
+	n, _ := mkBot(t, s)
+	if err := s.SetNodeIP(n.ID, "203.0.113.7"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.NodeByTokenHash("hash1")
+	if got.IP != "203.0.113.7" {
+		t.Fatalf("%+v", got)
+	}
+	if err := s.SetNodeIP("zzzzzzzz", "1.1.1.1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("got %v", err)
+	}
+}

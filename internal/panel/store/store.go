@@ -22,6 +22,7 @@ type Node struct {
 	IsLocal                                     bool
 	TotalMB, SwapMB, CPUs                       int
 	CreatedAt, LastSeen                         time.Time
+	IP, Description, Icon, Color                string
 }
 
 type Bot struct {
@@ -115,7 +116,7 @@ func checkAffected(res sql.Result, err error) error {
 
 // ---- nodes ----
 
-const nodeCols = `id, name, token_hash, hostname, agent_version, is_local, total_mb, swap_mb, cpus, created_at, last_seen`
+const nodeCols = `id, name, token_hash, hostname, agent_version, is_local, total_mb, swap_mb, cpus, created_at, last_seen, ip, description, icon, color`
 
 type scanner interface{ Scan(...any) error }
 
@@ -124,7 +125,7 @@ func scanNode(r scanner) (Node, error) {
 	var local int
 	var created, seen int64
 	if err := r.Scan(&n.ID, &n.Name, &n.TokenHash, &n.Hostname, &n.AgentVersion, &local,
-		&n.TotalMB, &n.SwapMB, &n.CPUs, &created, &seen); err != nil {
+		&n.TotalMB, &n.SwapMB, &n.CPUs, &created, &seen, &n.IP, &n.Description, &n.Icon, &n.Color); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Node{}, ErrNotFound
 		}
@@ -174,6 +175,20 @@ func (s *Store) UpdateNodeInfo(id string, h protocol.Hello, seen time.Time) erro
 // SetNodeLastSeen records when the node was last connected (set on hello and on disconnect).
 func (s *Store) SetNodeLastSeen(id string, seen time.Time) error {
 	return checkAffected(s.db.Exec(`UPDATE nodes SET last_seen=? WHERE id=?`, ts(seen), id))
+}
+
+// SetNodeIP records the address the node's agent last connected from.
+func (s *Store) SetNodeIP(id, ip string) error {
+	return checkAffected(s.db.Exec(`UPDATE nodes SET ip=? WHERE id=?`, ip, id))
+}
+
+// UpdateNodeMeta sets the owner-editable fields of a node and returns the updated row.
+func (s *Store) UpdateNodeMeta(id, name, description, icon, color string) (Node, error) {
+	if err := checkAffected(s.db.Exec(`UPDATE nodes SET name=?, description=?, icon=?, color=? WHERE id=?`,
+		name, description, icon, color, id)); err != nil {
+		return Node{}, err
+	}
+	return scanNode(s.db.QueryRow(`SELECT `+nodeCols+` FROM nodes WHERE id=?`, id))
 }
 
 func (s *Store) DeleteNode(id string) error {

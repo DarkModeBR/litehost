@@ -5,9 +5,14 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"litehost/internal/panel/auth"
+	"litehost/internal/panel/hub"
 	"litehost/internal/panel/sched"
 	"litehost/internal/panel/store"
 	"litehost/internal/protocol"
@@ -25,6 +30,10 @@ type nodeView struct {
 	TotalMB      int               `json:"totalMb"`
 	SwapMB       int               `json:"swapMb"`
 	CPUs         int               `json:"cpus"`
+	IP           string            `json:"ip"`
+	Description  string            `json:"description"`
+	Icon         string            `json:"icon"`
+	Color        string            `json:"color"`
 	CreatedAt    time.Time         `json:"createdAt"`
 	LastSeen     *time.Time        `json:"lastSeen,omitempty"`
 	Online       bool              `json:"online"`
@@ -45,7 +54,7 @@ func usage(bots []store.Bot) (reserved, count map[string]int) {
 
 func (s *server) viewNode(n store.Node, reserved, count map[string]int) nodeView {
 	v := nodeView{ID: n.ID, Name: n.Name, Hostname: n.Hostname, AgentVersion: n.AgentVersion, IsLocal: n.IsLocal,
-		TotalMB: n.TotalMB, SwapMB: n.SwapMB, CPUs: n.CPUs, CreatedAt: n.CreatedAt,
+		TotalMB: n.TotalMB, SwapMB: n.SwapMB, CPUs: n.CPUs, IP: n.IP, Description: n.Description, Icon: n.Icon, Color: n.Color, CreatedAt: n.CreatedAt,
 		Online: s.hub.Online(n.ID), ReservedMB: reserved[n.ID], BotCount: count[n.ID]}
 	if !n.LastSeen.IsZero() {
 		ls := n.LastSeen
@@ -98,6 +107,63 @@ func (s *server) createNode(w http.ResponseWriter, r *http.Request) {
 		"node":           s.viewNode(n, nil, nil),
 		"installCommand": fmt.Sprintf("curl -fsSL %s/install/agent.sh | sudo bash -s -- %s", s.cfg.Origin, tok),
 	})
+}
+
+var (
+	iconRe  = regexp.MustCompile(`^bi-[a-z0-9-]{1,40}$`)
+	colorRe = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
+)
+
+func (s *server) updateNode(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !protocol.ValidBotID(id) { // node ids share the bot id format
+		writeError(w, http.StatusNotFound, "Máquina não encontrada.")
+		return
+	}
+	var body struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		Icon        string `json:"icon"`
+		Color       string `json:"color"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	name, msg := validName(body.Name)
+	if msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
+	desc := strings.TrimSpace(body.Description)
+	if utf8.RuneCountInString(desc) > 120 || strings.IndexFunc(desc, unicode.IsControl) >= 0 {
+		writeError(w, http.StatusBadRequest, "Descrição inválida (até 120 caracteres).")
+		return
+	}
+	if !iconRe.MatchString(body.Icon) {
+		writeError(w, http.StatusBadRequest, "Ícone inválido.")
+		return
+	}
+	if !colorRe.MatchString(body.Color) {
+		writeError(w, http.StatusBadRequest, "Cor inválida.")
+		return
+	}
+	n, err := s.st.UpdateNodeMeta(id, name, desc, body.Icon, strings.ToLower(body.Color))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "Máquina não encontrada.")
+		return
+	}
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	bots, err := s.st.ListBots()
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	reserved, count := usage(bots)
+	s.hub.Broadcast(hub.Event{Type: "node.updated", NodeID: id})
+	writeJSON(w, http.StatusOK, s.viewNode(n, reserved, count))
 }
 
 func (s *server) deleteNode(w http.ResponseWriter, r *http.Request) {

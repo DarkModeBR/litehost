@@ -42,4 +42,8 @@ var migrations = []string{
 		key TEXT PRIMARY KEY,
 		value TEXT NOT NULL
 	);`,
+	`ALTER TABLE nodes ADD COLUMN ip TEXT NOT NULL DEFAULT '';
+	ALTER TABLE nodes ADD COLUMN description TEXT NOT NULL DEFAULT '';
+	ALTER TABLE nodes ADD COLUMN icon TEXT NOT NULL DEFAULT 'bi-hdd-rack';
+	ALTER TABLE nodes ADD COLUMN color TEXT NOT NULL DEFAULT '#a3a3a3';`,
 }

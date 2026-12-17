@@ -903,3 +903,75 @@ func TestUpdatePreviewCapped(t *testing.T) {
 		t.Fatalf("%d %s", r.code, r.body)
 	}
 }
+
+func TestPatchNode(t *testing.T) {
+	f := setup(t, 1<<20)
+	path := "/api/nodes/" + f.node.ID
+	good := map[string]string{"name": "  Principal ", "description": "  VPS de SP ", "icon": "bi-cpu", "color": "#FF00AA"}
+
+	if r := f.doJSON("PATCH", path, good); r.code != http.StatusUnauthorized {
+		t.Fatalf("no session: %d", r.code)
+	}
+	f.login()
+	if r := f.do("PATCH", path, strings.NewReader(`{}`), map[string]string{"Origin": "https://evil", "Content-Type": "application/json"}); r.code != http.StatusForbidden {
+		t.Fatalf("cross-origin: %d", r.code)
+	}
+
+	r := f.doJSON("PATCH", path, good)
+	if r.code != 200 {
+		t.Fatalf("%d %s", r.code, r.body)
+	}
+	var v struct {
+		ID, Name, Description, Icon, Color, IP string
+	}
+	r.json(t, &v)
+	if v.ID != f.node.ID || v.Name != "Principal" || v.Description != "VPS de SP" || v.Icon != "bi-cpu" || v.Color != "#ff00aa" {
+		t.Fatalf("%s", r.body)
+	}
+	r = f.do("GET", "/api/nodes", nil, nil)
+	var list []struct {
+		Name, Description, Icon, Color, IP string
+	}
+	r.json(t, &list)
+	if len(list) != 1 || list[0].Name != "Principal" || list[0].Description != "VPS de SP" || list[0].Icon != "bi-cpu" || list[0].Color != "#ff00aa" {
+		t.Fatalf("%s", r.body)
+	}
+	for _, k := range []string{`"ip"`, `"description"`, `"icon"`, `"color"`} {
+		if !strings.Contains(string(r.body), k) {
+			t.Fatalf("missing %s: %s", k, r.body)
+		}
+	}
+
+	with := func(k, val string) map[string]string {
+		m := map[string]string{"name": "ok", "description": "", "icon": "bi-hdd", "color": "#000000"}
+		m[k] = val
+		return m
+	}
+	bad := []struct {
+		body map[string]string
+		msg  string
+	}{
+		{with("icon", "bi-<script>"), "Ícone inválido."},
+		{with("icon", "fa-solid"), "Ícone inválido."},
+		{with("color", "red"), "Cor inválida."},
+		{with("color", "#12345"), "Cor inválida."},
+		{with("description", strings.Repeat("é", 121)), "Descrição inválida (até 120 caracteres)."},
+		{with("description", "a\x00b"), "Descrição inválida (até 120 caracteres)."},
+		{with("name", "  "), "Informe um nome."},
+	}
+	for _, c := range bad {
+		r := f.doJSON("PATCH", path, c.body)
+		if r.code != http.StatusBadRequest || r.errMsg(t) != c.msg {
+			t.Fatalf("%v: %d %s", c.body, r.code, r.body)
+		}
+	}
+	if r := f.doJSON("PATCH", path, with("description", strings.Repeat("é", 120))); r.code != 200 {
+		t.Fatalf("120 runes: %d %s", r.code, r.body)
+	}
+	for _, id := range []string{"zzzzzzzz", "zz", "Bad!"} {
+		r := f.doJSON("PATCH", "/api/nodes/"+id, good)
+		if r.code != http.StatusNotFound || r.errMsg(t) != "Máquina não encontrada." {
+			t.Fatalf("%s: %d %s", id, r.code, r.body)
+		}
+	}
+}
