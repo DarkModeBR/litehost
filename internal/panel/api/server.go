@@ -94,7 +94,7 @@ func NewServer(cfg Config, st *store.Store, h *hub.Hub, up *uploads.Uploads, lim
 	mux := http.NewServeMux()
 	open := func(pattern string, fn http.HandlerFunc) { mux.Handle(pattern, fn) }
 	priv := func(pattern string, fn http.HandlerFunc) {
-		mux.Handle(pattern, auth.RequireSession(st, auth.CookieName(cfg.Dev), fn))
+		mux.Handle(pattern, sameOrigin(auth.RequireSession(st, auth.CookieName(cfg.Dev), fn)))
 	}
 
 	open("POST /api/login", s.login)
@@ -183,6 +183,21 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	setJSONHeaders(w)
 	w.WriteHeader(code)
 	_, _ = w.Write(append(b, '\n'))
+}
+
+// sameOrigin refuses requests a browser says come from another site (Sec-Fetch-Site
+// "same-site" or "cross-site"), GETs included: a sibling subdomain must not read or drive the
+// panel with its cookie. same-origin, none (typed or bookmarked) and no header (old browsers,
+// scripts) pass; the Origin check still applies to those.
+func sameOrigin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Sec-Fetch-Site") {
+		case "same-site", "cross-site":
+			writeError(w, http.StatusForbidden, "Requisição de outro site recusada.")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func writeError(w http.ResponseWriter, code int, msg string) {

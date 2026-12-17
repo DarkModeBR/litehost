@@ -593,3 +593,60 @@ func TestFSOwnershipFailureLeavesNothing(t *testing.T) {
 		t.Fatalf("failed put left files: %v %v", err, leftovers(t, fe.app))
 	}
 }
+
+// An agent killed mid-write leaves its temp file in the bot's dir; the next start removes the
+// ones older than an hour (a write in flight keeps its fresh one), never through a link.
+func TestSweepFileTemps(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	create(t, e, true)
+	app := e.lay.AppDir(tid)
+	now := time.Now()
+	old := now.Add(-2 * time.Hour)
+	files := map[string]time.Time{
+		".lh-tmp-0011223344556677":        old,
+		"src/.lh-tmp-8899aabbccddeeff":    old,
+		"src/.lh-tmp-fresh000000000000":   now.Add(-10 * time.Minute),
+		"src/notes.lh-tmp-000000000000":   old,
+		"src/.lh-tmp-dir/keep-inside.txt": old,
+	}
+	for p, mt := range files {
+		full := filepath.Join(app, filepath.FromSlash(p))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(full, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outside := filepath.Join(t.TempDir(), "fora")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outTemp := filepath.Join(outside, ".lh-tmp-0000000000000000")
+	os.WriteFile(outTemp, []byte("x"), 0o600)
+	os.Chtimes(outTemp, old, old)
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(outside, filepath.Join(app, "link")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.d.SweepFileTemps(now)
+	for p, want := range map[string]bool{
+		".lh-tmp-0011223344556677":        false,
+		"src/.lh-tmp-8899aabbccddeeff":    false,
+		"src/.lh-tmp-fresh000000000000":   true,
+		"src/notes.lh-tmp-000000000000":   true,
+		"src/.lh-tmp-dir/keep-inside.txt": true,
+	} {
+		_, err := os.Stat(filepath.Join(app, filepath.FromSlash(p)))
+		if (err == nil) != want {
+			t.Fatalf("%s: exists=%v, want %v", p, err == nil, want)
+		}
+	}
+	if _, err := os.Stat(outTemp); err != nil {
+		t.Fatalf("temp file outside app/ removed: %v", err)
+	}
+}

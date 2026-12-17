@@ -22,7 +22,7 @@ func hasSQLiteHeader(r io.ReaderAt) bool {
 }
 
 // snapshotSQLite writes a transactionally consistent copy of the database at src to dst
-// (which must not exist) with VACUUM INTO. src is opened read-only and may be in use: a
+// (which must not exist or be empty) with VACUUM INTO. src is opened read-only and may be in use: a
 // writer holding it open, in WAL or rollback mode, is waited for (busy_timeout) and never
 // blocked for longer than the copy's read transaction.
 func snapshotSQLite(ctx context.Context, src, dst string) error {

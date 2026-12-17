@@ -345,3 +345,31 @@ func TestRecoverPermissionDenied(t *testing.T) {
 		t.Fatalf("snapshot leftover kept: %v", err)
 	}
 }
+
+// The journal's temp file is created afresh: a link (or file) left at its name by whoever can
+// write the data dir is removed, never followed or written through.
+func TestWriteJournalDoesNotFollowLinks(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(t.TempDir(), "alvo")
+	if err := os.WriteFile(victim, []byte("intacto"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(dir, journalName+".tmp")
+	if err := os.Symlink(victim, tmp); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+	j := journal{Staging: "x", Aside: map[string]string{"panel.db": ""}}
+	if err := writeJournal(dir, j); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(victim); string(b) != "intacto" {
+		t.Fatalf("link followed: %q", b)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, journalName))
+	if err != nil || !strings.Contains(string(b), `"staging":"x"`) {
+		t.Fatalf("journal %q %v", b, err)
+	}
+	if fi, err := os.Lstat(filepath.Join(dir, journalName)); err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("journal is not a regular file: %v", err)
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"os/user"
 	"path"
@@ -19,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
@@ -36,6 +38,42 @@ import (
 // fsTempPrefix starts the name of the temp file a write or upload fills before renaming it
 // into place (same dir, so the rename is atomic).
 const fsTempPrefix = ".lh-tmp-"
+
+// fsTempMaxAge: a temp file older than this was left by an agent stopped mid-write.
+const fsTempMaxAge = time.Hour
+
+// SweepFileTemps removes the file manager's temp files (fsTempPrefix) last modified before
+// now - fsTempMaxAge under every bot's app/, left there by an agent killed or restarted in
+// the middle of a write or upload. It works through os.Root: links are never followed.
+func (d *Deployer) SweepFileTemps(now time.Time) {
+	for _, spec := range d.State.All() {
+		root, err := os.OpenRoot(d.Lay.AppDir(spec.ID))
+		if err != nil {
+			continue
+		}
+		var gone int
+		_ = fs.WalkDir(root.FS(), ".", func(p string, de fs.DirEntry, err error) error {
+			if err != nil {
+				return nil // unreadable or vanished: skip it
+			}
+			if !de.Type().IsRegular() || !strings.HasPrefix(de.Name(), fsTempPrefix) {
+				return nil
+			}
+			fi, err := de.Info()
+			if err != nil || now.Sub(fi.ModTime()) < fsTempMaxAge {
+				return nil
+			}
+			if root.Remove(filepath.FromSlash(p)) == nil {
+				gone++
+			}
+			return nil
+		})
+		root.Close()
+		if gone > 0 {
+			slog.Info("arquivos temporários antigos removidos", "bot", spec.ID, "files", gone)
+		}
+	}
+}
 
 const (
 	maxFSPath      = 4096
@@ -570,6 +608,7 @@ func (c *Client) ServeFiles(d *Deployer) {
 	c.mu.Lock()
 	c.files = d
 	c.mu.Unlock()
+	go d.SweepFileTemps(time.Now())
 	c.HandleTunnel(protocol.TunnelFileGet, func(ctx context.Context, req protocol.TunnelOpenReq, conn *websocket.Conn) error {
 		var a protocol.FileArgs
 		if json.Unmarshal(req.Args, &a) != nil {

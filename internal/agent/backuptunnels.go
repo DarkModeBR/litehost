@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,7 +32,12 @@ func (c *Client) ServeBackups(d *Deployer, s *BackupStore) {
 	d.RepairRestores()
 	c.HandleTunnel(protocol.TunnelArchive, func(ctx context.Context, req protocol.TunnelOpenReq, conn *websocket.Conn) error {
 		ctx = watchPeer(ctx, conn)
-		return peerCause(ctx, d.Archive(ctx, req.BotID, tunnel.NewWriter(ctx, conn)))
+		// The zip writer makes many small writes: 64 KB messages, not one per write.
+		w := archiveWriter{
+			Writer: bufio.NewWriterSize(tunnel.NewWriter(ctx, conn), 64<<10),
+			beat:   func() error { return tunnel.Keepalive(ctx, conn) },
+		}
+		return peerCause(ctx, d.Archive(ctx, req.BotID, w))
 	})
 	c.HandleTunnel(protocol.TunnelRestore, func(ctx context.Context, req protocol.TunnelOpenReq, conn *websocket.Conn) error {
 		return c.restoreTunnel(ctx, d, req, conn)
@@ -170,3 +176,12 @@ func (c *Client) handleBackupCmd(ctx context.Context, env protocol.Envelope) (an
 	}
 	return nil, errors.New("comando desconhecido")
 }
+
+// archiveWriter is the archive tunnel's buffered writer; Archive flushes it at the end and
+// beats through it while a database snapshot sends nothing (the panel's stall watchdog).
+type archiveWriter struct {
+	*bufio.Writer
+	beat func() error
+}
+
+func (w archiveWriter) Beat() error { return w.beat() }

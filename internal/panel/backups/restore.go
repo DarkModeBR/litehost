@@ -290,7 +290,10 @@ func (s *Service) restore(ctx context.Context, j *job) (string, error) {
 
 // pointVersion makes the backup's version the bot's current one again when it is still kept;
 // otherwise no version is current and the bot is marked as running the code of the backup
-// (the Versões tab says "Código restaurado do backup de <data>").
+// (the Versões tab says "Código restaurado do backup de <data>"). It runs only at the end of
+// a restore this panel process saw: a panel restarted while the agent swapped the files in
+// leaves the pointer on the version from before (accepted; docs/INSTALACAO.md tells the user
+// to run the restore again, which sets it).
 func (s *Service) pointVersion(j *job) {
 	vid := j.backup.VersionID
 	if vid != "" {

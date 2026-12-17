@@ -450,6 +450,41 @@ func TestRejectsCrossOrigin(t *testing.T) {
 	}
 }
 
+// Browsers mark requests another site makes (a sibling subdomain included) with
+// Sec-Fetch-Site; every session route refuses them, reads too.
+func TestRejectsOtherSiteFetches(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.login()
+	for _, c := range []struct {
+		method, path, site string
+		want               int
+	}{
+		{"GET", "/api/bots", "cross-site", http.StatusForbidden},
+		{"GET", "/api/bots", "same-site", http.StatusForbidden},
+		{"POST", "/api/logout", "same-site", http.StatusForbidden},
+		{"GET", "/api/me", "cross-site", http.StatusForbidden},
+		{"GET", "/api/bots", "same-origin", http.StatusOK},
+		{"GET", "/api/bots", "none", http.StatusOK},
+		{"GET", "/api/bots", "", http.StatusOK},
+	} {
+		h := map[string]string{}
+		if c.site != "" {
+			h["Sec-Fetch-Site"] = c.site
+		}
+		r := f.do(c.method, c.path, nil, h)
+		if r.code != c.want {
+			t.Fatalf("%s %s (%q): %d %s", c.method, c.path, c.site, r.code, r.body)
+		}
+		if c.want == http.StatusForbidden && r.errMsg(t) != "Requisição de outro site recusada." {
+			t.Fatalf("message %s", r.body)
+		}
+	}
+	// The session survived the refused logout.
+	if r := f.do("GET", "/api/me", nil, nil); r.code != http.StatusOK {
+		t.Fatalf("me: %d", r.code)
+	}
+}
+
 func TestEnvRejectsBadKey(t *testing.T) {
 	f := setup(t, 1<<20)
 	f.addBot("abcd1234", f.node.ID)

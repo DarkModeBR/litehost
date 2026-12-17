@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -330,5 +331,36 @@ func TestPipeProgressReportsRunningTotal(t *testing.T) {
 		if seen[i] <= seen[i-1] {
 			t.Fatalf("not increasing: %v", seen)
 		}
+	}
+}
+
+// Keepalives (empty messages) carry no bytes but count as progress, with the same total, so a
+// stall watchdog sees a busy source as alive.
+func TestPipeProgressCountsKeepalives(t *testing.T) {
+	ctx := testCtx(t)
+	f := newPipeFixture(t)
+	go func() {
+		for i := 0; i < 3; i++ {
+			_ = Keepalive(ctx, f.producer)
+		}
+		_, _ = NewWriter(ctx, f.producer).Write([]byte("dados"))
+		_ = Keepalive(ctx, f.producer)
+		_ = CloseOK(f.producer)
+	}()
+	var seen []int64
+	done := make(chan error, 1)
+	go func() {
+		_, err := PipeProgress(ctx, f.src, f.dst, func(total int64) { seen = append(seen, total) })
+		done <- err
+	}()
+	got, err := io.ReadAll(NewReader(ctx, f.consumer))
+	if err != nil || string(got) != "dados" {
+		t.Fatalf("consumer: %q, %v", got, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(seen) != "[0 0 0 5 5]" {
+		t.Fatalf("progress %v", seen)
 	}
 }

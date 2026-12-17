@@ -602,6 +602,33 @@ func TestRunBackupStalls(t *testing.T) {
 	}
 }
 
+// A source busy snapshotting a big database sends keepalives, not bytes, for longer than the
+// stall limit: the backup carries on.
+func TestRunBackupKeepalivesAreNotAStall(t *testing.T) {
+	e := newEnv(t)
+	e.svc.stall = 300 * time.Millisecond
+	src, hold := e.machine("origem", "c1"), e.machine("guarda", "c2")
+	b := e.bot("abcd1234", src.node.ID)
+	fs := e.agent(src, 50)
+	fs.archive = func(c *websocket.Conn) {
+		ctx := context.Background()
+		_, _ = tunnel.NewWriter(ctx, c).Write([]byte("começo"))
+		for end := time.Now().Add(time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			_ = tunnel.Keepalive(ctx, c)
+		}
+		_, _ = tunnel.NewWriter(ctx, c).Write([]byte(" e fim"))
+		_ = tunnel.CloseOK(c)
+	}
+	fh := e.agent(hold, 50)
+	rec, err := e.svc.Run(context.Background(), b.ID, store.BackupAuto)
+	if err != nil || rec.Status != store.BackupOK {
+		t.Fatalf("%v %+v", err, rec)
+	}
+	if _, _, stored := fh.snapshot(); string(stored[rec.ID]) != "começo e fim" {
+		t.Fatalf("stored %q", stored)
+	}
+}
+
 func TestRunBackupBotOfflineOrNoTarget(t *testing.T) {
 	e := newEnv(t)
 	src, hold := e.machine("origem", "c1"), e.machine("guarda", "c2")

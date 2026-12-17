@@ -54,6 +54,10 @@ type Deployer struct {
 	// fallback through it instead of the atomic exchange.
 	rename       func(oldpath, newpath string) error
 	archiveVisit func(rel string) // test hook: called before Archive handles each walked path
+	// archiveSnapshot is a test hook called right before a SQLite snapshot starts (keepalives
+	// already running); the func it returns is called right after.
+	archiveSnapshot func(rel string) (after func())
+	beatEvery       time.Duration // test hook: Archive's keepalive interval (0 = 20 s)
 	// chownFile gives a file or dir the file manager created, by its open handle, to the
 	// bot's user (test hook; defaults to f.Chown with the uid/gid of lh-<id>).
 	chownFile  func(f *os.File, botID string) error

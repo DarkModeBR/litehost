@@ -59,6 +59,13 @@ type writer struct {
 	c   *websocket.Conn
 }
 
+// Keepalive sends an empty binary message on c: readers skip it, and PipeProgress reports it
+// as progress, so a source that is busy before its next bytes (a database snapshot) does not
+// look stalled.
+func Keepalive(ctx context.Context, c *websocket.Conn) error {
+	return c.Write(ctx, websocket.MessageBinary, nil)
+}
+
 func (w *writer) Write(p []byte) (int, error) {
 	n := 0
 	for len(p) > 0 {
@@ -84,10 +91,12 @@ func NewReader(ctx context.Context, c *websocket.Conn) io.Reader {
 }
 
 type reader struct {
-	ctx context.Context
-	c   *websocket.Conn
-	cur io.Reader
-	err error // sticky
+	ctx     context.Context
+	c       *websocket.Conn
+	cur     io.Reader
+	got     bool   // bytes were read from cur
+	onEmpty func() // called for every empty message (a keepalive); may be nil
+	err     error  // sticky
 }
 
 func (r *reader) Read(p []byte) (int, error) {
@@ -105,11 +114,17 @@ func (r *reader) Read(p []byte) (int, error) {
 				r.err = &RemoteError{Reason: reasonBadFrame}
 				return 0, r.err
 			}
-			r.cur = mr
+			r.cur, r.got = mr, false
 		}
 		n, err := r.cur.Read(p)
+		if n > 0 {
+			r.got = true
+		}
 		if err == io.EOF {
 			r.cur = nil
+			if !r.got && r.onEmpty != nil {
+				r.onEmpty()
+			}
 			if n == 0 && len(p) > 0 {
 				continue
 			}
@@ -189,7 +204,9 @@ func Pipe(ctx context.Context, src, dst *websocket.Conn) (int64, error) {
 }
 
 // PipeProgress is Pipe that also calls progress (if non-nil) with the running total of bytes
-// written to dst after each chunk. progress runs on Pipe's copy goroutine and must be quick.
+// written to dst after each chunk, and with the same total for every empty message src sends
+// (a Keepalive: the source is alive, only busy). progress runs on Pipe's copy goroutine and
+// must be quick.
 func PipeProgress(ctx context.Context, src, dst *websocket.Conn, progress func(total int64)) (int64, error) {
 	ioCtx := context.WithoutCancel(ctx) // cancellation is handled below, with our own reason
 	watch := make(chan error, 1)
@@ -229,10 +246,13 @@ func PipeProgress(ctx context.Context, src, dst *websocket.Conn, progress func(t
 }
 
 func copyStream(ctx context.Context, src, dst *websocket.Conn, progress func(int64)) copyResult {
-	rd := NewReader(ctx, src)
+	var n int64
+	rd := NewReader(ctx, src).(*reader)
+	if progress != nil {
+		rd.onEmpty = func() { progress(n) }
+	}
 	w := NewWriter(ctx, dst)
 	buf := make([]byte, copyBuf)
-	var n int64
 	for {
 		nr, rerr := rd.Read(buf)
 		if nr > 0 {

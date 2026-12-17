@@ -100,6 +100,8 @@ Rode de novo o mesmo comando do passo 3. Em uma máquina já configurada ele nã
 sudo curl -fsSL -o /usr/local/bin/litehost-agent.new https://<dominio>/install/litehost-agent && sudo chmod 0755 /usr/local/bin/litehost-agent.new && sudo mv /usr/local/bin/litehost-agent.new /usr/local/bin/litehost-agent && sudo systemctl restart litehost-agent
 ```
 
+**Atualize os agentes logo depois do painel.** Um agente novo funciona com um painel antigo, mas um agente antigo não sabe fazer backups, voltar versões nem mover bots: enquanto não for atualizado, essas funções mostram "Atualize o agente desta máquina para usar esta função." e os backups automáticos dos bots dele ficam para depois.
+
 **Não** use "Adicionar máquina" para atualizar: ele serve só para máquinas novas. Rodar o comando dele de novo cria uma máquina duplicada e troca o token, deixando a antiga offline com os bots presos nela.
 
 ## Esqueci a senha
@@ -177,6 +179,8 @@ Depois disso:
 - Os bots que rodavam na VPS principal antiga sumiram com ela (aparecem como "Não encontrado"): abra cada um e use **Backups → Restaurar**. Pode escolher a própria máquina principal (o painel vê que ela não tem o bot e o cria de novo) ou outra máquina.
 - Se a VPS nova é de outra conta da Oracle, atualize a **Conta** da máquina principal em **Máquinas**.
 - Na aba **Versões** dos bots, as versões aparecem com **arquivo indisponível**: o backup do painel não guarda os zips enviados, então não dá para voltar para elas. Para voltar a um código antigo, envie o zip de novo por **Atualizar**.
+- Remoções pendentes de cópias antigas de bots (de mudanças de máquina) não são retomadas: o painel restaurado não apaga nada numa máquina sem saber se a cópia ainda está em uso. O `restore-backup` lista as que descartou; se sobrar a pasta antiga de um bot numa máquina, apague-a à mão.
+- Se a máquina principal foi reinstalada do zero (`--reuse-local`), os backups que ela guardava sumiram com o disco antigo e saem da lista; os guardados nas outras máquinas continuam.
 
 **Se a cópia restaurada for antiga:** o painel volta ao estado daquele dia. Bots criados depois dela ficam desconhecidos para o painel: os arquivos deles continuam nas máquinas (o painel não apaga o que não conhece) e você pode enviá-los de novo como bots novos. Bots apagados depois da cópia voltam a aparecer; apague-os de novo. Backups de bots feitos depois da cópia não aparecem na lista (os arquivos ficam nas máquinas que os guardam).
 
@@ -206,3 +210,5 @@ O `restore-backup` se recusa a rodar com o painel ligado e, sem `--force`, se j�
 **Quanta RAM cada bot pode usar?** Os bots dividem a RAM da máquina. Cada VPS tem cerca de 1 GB, e o sistema e o agente já consomem uma parte; na prática cabem poucos bots leves por máquina. Se um bot passar do limite, o sistema pode encerrá-lo; ele é reiniciado automaticamente.
 
 **Por que 1 GB por VPS é pouco?** `npm install` e compilação de módulos nativos gastam muita memória. Prefira bots enxutos e espalhe-os entre as 8 máquinas. A máquina principal também roda o painel, então reserve mais folga nela.
+
+**O painel reiniciou no meio da restauração de um backup de bot. E agora?** Os arquivos do bot podem já ser os do backup, mas a aba **Versões** pode continuar marcando como atual a versão de antes da restauração (o painel só a corrige quando a restauração termina diante dele). Rode a restauração de novo pela aba **Backups**: ao terminar, a aba **Versões** volta a mostrar a versão certa.

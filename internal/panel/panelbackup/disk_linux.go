@@ -39,3 +39,6 @@ func chownLike(dir, path string) error {
 		return os.Lchown(p, uid, gid)
 	})
 }
+
+// openNoFollow makes an open fail on a final symlink.
+const openNoFollow = syscall.O_NOFOLLOW

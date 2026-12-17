@@ -631,7 +631,12 @@ func swapIn(staging, dataDir string) error {
 func writeJournal(dataDir string, j journal) error {
 	b, _ := json.Marshal(j)
 	tmp := filepath.Join(dataDir, journalName+".tmp")
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	// The data dir belongs to the panel's user: whatever is at tmp (a leftover, or a link put
+	// there) is removed, and the file is created anew, never through a link.
+	if err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|openNoFollow, 0o600)
 	if err != nil {
 		return err
 	}
