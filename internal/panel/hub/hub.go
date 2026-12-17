@@ -173,6 +173,10 @@ func (h *Hub) ServeAgent(w http.ResponseWriter, r *http.Request) {
 	go h.agentWriter(ac)
 	go pinger(ctx, cancel, conn)
 
+	if h.superseded(ac) { // don't let an older connection's hello overwrite newer statuses
+		_ = conn.Close(websocket.StatusPolicyViolation, "conexão substituída")
+		return
+	}
 	statuses := h.reconcile(node.ID, hello)
 	if !h.register(ac) {
 		return // a newer connection for this node already registered
@@ -251,6 +255,22 @@ func (h *Hub) reconcile(nodeID string, hello protocol.Hello) []Event {
 	return evs
 }
 
+// superseded reports whether a connection accepted after ac is already live for its node.
+func (h *Hub) superseded(ac *agentConn) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	cur := h.agents[ac.nodeID]
+	return cur != nil && cur.gen > ac.gen
+}
+
+// current reports whether ac is its node's live connection. Events from a replaced or
+// refused connection are stale and ignored.
+func (h *Hub) current(ac *agentConn) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.agents[ac.nodeID] == ac
+}
+
 // register makes ac the node's live connection, closing any previous one, and replays the
 // subscriptions the browsers currently need. It refuses ac (and closes it) if a connection
 // accepted after it is already live.
@@ -292,6 +312,10 @@ func (h *Hub) agentGone(ac *agentConn) {
 	h.mu.Unlock()
 	if current {
 		slog.Info("agente desconectado", "node", ac.nodeID)
+		// "Visto por último" is when it went offline, not when it connected (M14).
+		if err := h.st.SetNodeLastSeen(ac.nodeID, time.Now()); err != nil && !errors.Is(err, store.ErrNotFound) {
+			slog.Warn("falha ao salvar visto por último", "node", ac.nodeID, "error", err.Error())
+		}
 		offline := false
 		h.Broadcast(Event{Type: "node.status", NodeID: ac.nodeID, Online: &offline})
 	}
@@ -430,7 +454,7 @@ func (h *Hub) onBotStatus(ac *agentConn, env protocol.Envelope) {
 		return
 	}
 	delete(ac.owned, s.ID) // status changes are rare: always check the DB
-	if !h.owns(ac, s.ID) {
+	if !h.current(ac) || !h.owns(ac, s.ID) {
 		return
 	}
 	if err := h.st.SetBotStatus(s.ID, s.Status); err != nil {
@@ -442,7 +466,7 @@ func (h *Hub) onBotStatus(ac *agentConn, env protocol.Envelope) {
 
 func (h *Hub) onLog(ac *agentConn, env protocol.Envelope) {
 	var l protocol.LogLine
-	if env.Decode(&l) != nil || !h.owns(ac, l.BotID) {
+	if env.Decode(&l) != nil || !h.current(ac) || !h.owns(ac, l.BotID) {
 		return
 	}
 	if len(l.Line) > maxLogLine {

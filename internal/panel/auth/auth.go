@@ -188,6 +188,14 @@ func (l *Limiter) Take(ip string, now time.Time) bool {
 	return true
 }
 
+// Recent returns the attempts recorded for ip within the window (a success resets them, so
+// these are the recent failures plus the attempt in progress).
+func (l *Limiter) Recent(ip string, now time.Time) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.prune(limiterKey(ip), now))
+}
+
 func (l *Limiter) Reset(ip string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

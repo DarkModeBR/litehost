@@ -132,9 +132,14 @@ type PreviewUpdateReq struct {
 	ZipFiles []string `json:"zipFiles"`
 }
 
+// PreviewUpdateResp lists the bot's data files and the zip files that would overwrite one.
+// The lists are capped (the counts are not), so a bot with many cache files cannot make the
+// reply exceed the panel's read limit.
 type PreviewUpdateResp struct {
-	DataFiles []string `json:"dataFiles"`
-	Conflicts []string `json:"conflicts"`
+	DataFiles     []string `json:"dataFiles"`
+	Conflicts     []string `json:"conflicts"`
+	DataFileCount int      `json:"dataFileCount"`
+	ConflictCount int      `json:"conflictCount"`
 }
 
 type SetEnvReq struct {

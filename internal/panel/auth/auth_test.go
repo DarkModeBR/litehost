@@ -232,3 +232,19 @@ func TestLimiterSweepAndIPv6(t *testing.T) {
 		t.Fatal("outro /64 deveria estar livre")
 	}
 }
+
+func TestLimiterRecent(t *testing.T) {
+	l := NewLimiter(5, 15*time.Minute)
+	now := time.Now()
+	if n := l.Recent("1.2.3.4", now); n != 0 {
+		t.Fatalf("got %d", n)
+	}
+	l.Take("1.2.3.4", now)
+	l.Take("1.2.3.4", now)
+	if n := l.Recent("1.2.3.4", now); n != 2 {
+		t.Fatalf("got %d", n)
+	}
+	if n := l.Recent("1.2.3.4", now.Add(16*time.Minute)); n != 0 {
+		t.Fatalf("outside the window: %d", n)
+	}
+}

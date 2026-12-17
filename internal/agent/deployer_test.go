@@ -809,3 +809,42 @@ func TestUpdateStartsAFreshInstallLog(t *testing.T) {
 		t.Fatalf("install.log %q", got)
 	}
 }
+
+func TestPreviewUpdateCapsLists(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	create(t, e, true)
+	app := e.lay.AppDir(tid)
+	n := previewListMax + 150
+	var zipFiles []string
+	for i := 0; i < n; i++ {
+		name := fmt.Sprintf("cache-%05d.json", i)
+		os.WriteFile(filepath.Join(app, name), []byte("x"), 0o644)
+		zipFiles = append(zipFiles, name)
+	}
+	r, err := e.d.PreviewUpdate(context.Background(), tid, zipFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.DataFileCount != n || r.ConflictCount != n || len(r.DataFiles) != previewListMax || len(r.Conflicts) != previewListMax {
+		t.Fatalf("counts %d/%d lists %d/%d", r.DataFileCount, r.ConflictCount, len(r.DataFiles), len(r.Conflicts))
+	}
+	if r.Conflicts[0] != "cache-00000.json" {
+		t.Fatalf("first %q", r.Conflicts[0])
+	}
+}
+
+func TestCapListBytes(t *testing.T) {
+	long := strings.Repeat("a", 4000)
+	var in []string
+	for i := 0; i < 200; i++ {
+		in = append(in, long)
+	}
+	out := capList(in)
+	size := 0
+	for _, s := range out {
+		size += len(s)
+	}
+	if size > previewListBytes || len(out) == 0 || len(out) == len(in) {
+		t.Fatalf("%d entries, %d bytes", len(out), size)
+	}
+}

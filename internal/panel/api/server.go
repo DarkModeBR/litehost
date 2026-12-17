@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -28,6 +29,7 @@ type Config struct {
 	Dev            bool   // cookies without Secure (plain-HTTP development)
 	MaxUploadBytes int64  // default 100 MB
 	Version        string
+	LoginDelayUnit time.Duration // progressive delay per recent failure (default 1 s)
 }
 
 const (

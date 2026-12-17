@@ -261,3 +261,39 @@ func TestDeleteExpiredSessions(t *testing.T) {
 		t.Fatalf("second purge deleted %d", n)
 	}
 }
+
+func TestSetBotEnabledTouchesOnlyEnabled(t *testing.T) {
+	s, _, _ := newStore(t)
+	_, b := mkBot(t, s)
+	g, _ := s.GetBot(b.ID)
+	g.Name = "renomeado"
+	if err := s.UpdateBot(g); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetBotEnabled(b.ID, !b.Enabled); err != nil {
+		t.Fatal(err)
+	}
+	g2, _ := s.GetBot(b.ID)
+	if g2.Enabled == b.Enabled || g2.Name != "renomeado" {
+		t.Fatalf("%+v", g2)
+	}
+	if err := s.SetBotEnabled("zzzzzzzz", true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestSetNodeLastSeen(t *testing.T) {
+	s, _, _ := newStore(t)
+	n, _ := mkBot(t, s)
+	at := time.Unix(1700000000, 0)
+	if err := s.SetNodeLastSeen(n.ID, at); err != nil {
+		t.Fatal(err)
+	}
+	nodes, _ := s.ListNodes()
+	if len(nodes) != 1 || !nodes[0].LastSeen.Equal(at) {
+		t.Fatalf("%+v", nodes)
+	}
+	if err := s.SetNodeLastSeen("zzzzzzzz", at); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("got %v", err)
+	}
+}

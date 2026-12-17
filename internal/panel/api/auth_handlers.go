@@ -13,7 +13,28 @@ const (
 	settingAdminHash = "admin_hash"
 	maxPasswordBytes = 1024
 	verifyWait       = 2 * time.Second
+	maxFailDelay     = 5 * time.Second
 )
+
+// failDelay holds a wrong-password answer for min(unit × recent attempts from ip, 5 s): the
+// "atraso progressivo" of spec §7.10 (M10). It runs after the argon2 slot is released, so a
+// waiting attacker holds no verification slot, and it ends early if the client goes away.
+func (s *server) failDelay(r *http.Request, ip string) {
+	unit := s.cfg.LoginDelayUnit
+	if unit <= 0 {
+		unit = time.Second
+	}
+	d := min(time.Duration(s.lim.Recent(ip, time.Now()))*unit, maxFailDelay)
+	if d <= 0 {
+		return
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-r.Context().Done():
+	}
+}
 
 // verify checks pw against the admin hash, holding one of the two verification slots (R14).
 // busy is true when no slot freed up within 2 s.
@@ -86,6 +107,7 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 		internalError(w, r, err)
 		return
 	case !ok:
+		s.failDelay(r, ip)
 		writeError(w, http.StatusUnauthorized, "Senha incorreta.")
 		return
 	}
@@ -139,6 +161,7 @@ func (s *server) changePassword(w http.ResponseWriter, r *http.Request) {
 		internalError(w, r, err)
 		return
 	case !ok:
+		s.failDelay(r, ip)
 		writeError(w, http.StatusForbidden, "A senha atual está incorreta.")
 		return
 	}

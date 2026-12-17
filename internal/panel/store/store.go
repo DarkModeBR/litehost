@@ -171,6 +171,11 @@ func (s *Store) UpdateNodeInfo(id string, h protocol.Hello, seen time.Time) erro
 		h.Hostname, h.AgentVersion, h.TotalMB, h.SwapMB, h.CPUs, ts(seen), id))
 }
 
+// SetNodeLastSeen records when the node was last connected (set on hello and on disconnect).
+func (s *Store) SetNodeLastSeen(id string, seen time.Time) error {
+	return checkAffected(s.db.Exec(`UPDATE nodes SET last_seen=? WHERE id=?`, ts(seen), id))
+}
+
 func (s *Store) DeleteNode(id string) error {
 	var n int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM bots WHERE node_id=?`, id).Scan(&n); err != nil {
@@ -244,6 +249,11 @@ func (s *Store) ListBots() ([]Bot, error) {
 func (s *Store) UpdateBot(b Bot) error {
 	return checkAffected(s.db.Exec(`UPDATE bots SET name=?, node_id=?, language=?, entry=?, memory_mb=?, enabled=?, updated_at=? WHERE id=?`,
 		b.Name, b.NodeID, string(b.Language), b.Entry, b.MemoryMB, b2i(b.Enabled), ts(time.Now()), b.ID))
+}
+
+// SetBotEnabled sets only the enabled flag, so it cannot revert a concurrent settings change.
+func (s *Store) SetBotEnabled(id string, enabled bool) error {
+	return checkAffected(s.db.Exec(`UPDATE bots SET enabled=?, updated_at=? WHERE id=?`, b2i(enabled), ts(time.Now()), id))
 }
 
 func (s *Store) SetBotStatus(id string, st protocol.BotStatus) error {

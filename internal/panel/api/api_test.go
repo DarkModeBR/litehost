@@ -45,6 +45,11 @@ type fixture struct {
 
 func setup(t *testing.T, maxUpload int64) *fixture {
 	t.Helper()
+	return setupWith(t, maxUpload, nil)
+}
+
+func setupWith(t *testing.T, maxUpload int64, mod func(*api.Config)) *fixture {
+	t.Helper()
 	dir := t.TempDir()
 	box, err := secret.LoadOrCreateKey(filepath.Join(dir, "secret.key"))
 	if err != nil {
@@ -69,8 +74,11 @@ func setup(t *testing.T, maxUpload int64) *fixture {
 	}
 	h := hub.New(st, origin)
 	up := &uploads.Uploads{Dir: filepath.Join(dir, "files")}
-	srv := httptest.NewServer(api.NewServer(api.Config{Origin: origin, Dev: true, MaxUploadBytes: maxUpload, Version: "test"},
-		st, h, up, auth.NewLimiter(5, 15*time.Minute)))
+	cfg := api.Config{Origin: origin, Dev: true, MaxUploadBytes: maxUpload, Version: "test", LoginDelayUnit: time.Millisecond}
+	if mod != nil {
+		mod(&cfg)
+	}
+	srv := httptest.NewServer(api.NewServer(cfg, st, h, up, auth.NewLimiter(5, 15*time.Minute)))
 	t.Cleanup(srv.Close)
 	jar, _ := cookiejar.New(nil)
 	return &fixture{t: t, st: st, h: h, up: up, srv: srv, client: &http.Client{Jar: jar, Timeout: 10 * time.Second}, node: n, token: tok}
@@ -393,12 +401,14 @@ func TestUpdatePreview(t *testing.T) {
 	r := f.doJSON("POST", "/api/bots/abcd1234/update/preview", map[string]string{"uploadId": up})
 	var out struct {
 		Conflicts     []string       `json:"conflicts"`
+		ConflictCount int            `json:"conflictCount"`
 		DataFileCount int            `json:"dataFileCount"`
 		Detection     map[string]any `json:"detection"`
 	}
 	r.json(t, &out)
+	// An agent that sends no counts (older version): the counts come from the lists.
 	if r.code != 200 || len(out.Conflicts) != 1 || out.Conflicts[0] != "data.db" || out.DataFileCount != 2 ||
-		out.Detection["language"] != "node" {
+		out.ConflictCount != 1 || out.Detection["language"] != "node" {
 		t.Fatalf("%d %s", r.code, r.body)
 	}
 	req := <-got
@@ -822,5 +832,74 @@ func TestDeleteNodeDropsLiveAgent(t *testing.T) {
 	waitFor(t, func() bool { return !f.h.Online(f.node.ID) })
 	if _, err := a.Expect("never", 3*time.Second); !errors.Is(err, hubtest.ErrClosed) {
 		t.Fatalf("agent connection still open: %v", err)
+	}
+}
+
+func TestLoginProgressiveDelay(t *testing.T) {
+	unit := 60 * time.Millisecond
+	f := setupWith(t, 1<<20, func(c *api.Config) { c.LoginDelayUnit = unit })
+	for i := 1; i <= 3; i++ {
+		start := time.Now()
+		r := f.doJSON("POST", "/api/login", map[string]string{"password": "errada-errada-errada"})
+		el := time.Since(start)
+		if r.code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: %d", i, r.code)
+		}
+		if el < time.Duration(i)*unit {
+			t.Fatalf("attempt %d answered after %v, want at least %v", i, el, time.Duration(i)*unit)
+		}
+	}
+	start := time.Now()
+	f.login()
+	if el := time.Since(start); el > 2*unit+200*time.Millisecond {
+		// a successful login is not delayed (only the argon2 check)
+		t.Logf("successful login took %v", el)
+	}
+}
+
+func TestActionWritesOnlyEnabled(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.addBot("abcd1234", f.node.ID)
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004})
+	a.Handle(func(env protocol.Envelope) (any, error) {
+		if env.Type == protocol.TypeStop {
+			// A settings PATCH lands while the stop is in flight.
+			b, _ := f.st.GetBot("abcd1234")
+			b.Name, b.MemoryMB = "Renomeado", 256
+			if err := f.st.UpdateBot(b); err != nil {
+				return nil, err
+			}
+		}
+		return struct{}{}, nil
+	})
+	f.login()
+	if r := f.do("POST", "/api/bots/abcd1234/stop", nil, nil); r.code != 200 {
+		t.Fatalf("%d %s", r.code, r.body)
+	}
+	b, _ := f.st.GetBot("abcd1234")
+	if b.Enabled || b.Name != "Renomeado" || b.MemoryMB != 256 {
+		t.Fatalf("stale row written back: %+v", b)
+	}
+}
+
+func TestUpdatePreviewCapped(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.addBot("abcd1234", f.node.ID)
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004})
+	a.Handle(func(env protocol.Envelope) (any, error) {
+		return protocol.PreviewUpdateResp{Conflicts: []string{"a.json", "b.json"}, ConflictCount: 1500,
+			DataFiles: []string{"a.json"}, DataFileCount: 40000}, nil
+	})
+	f.login()
+	up := f.uploadID(map[string]string{"package.json": "{}", "index.js": ""})
+	r := f.doJSON("POST", "/api/bots/abcd1234/update/preview", map[string]string{"uploadId": up})
+	var out struct {
+		Conflicts     []string `json:"conflicts"`
+		ConflictCount int      `json:"conflictCount"`
+		DataFileCount int      `json:"dataFileCount"`
+	}
+	r.json(t, &out)
+	if r.code != 200 || len(out.Conflicts) != 2 || out.ConflictCount != 1500 || out.DataFileCount != 40000 {
+		t.Fatalf("%d %s", r.code, r.body)
 	}
 }

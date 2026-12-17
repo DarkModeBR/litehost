@@ -614,6 +614,23 @@ func (d *Deployer) installAndStart(ctx context.Context, spec protocol.BotSpec) e
 	return nil
 }
 
+const (
+	previewListMax   = 1000
+	previewListBytes = 256 << 10
+)
+
+// capList keeps at most previewListMax entries and previewListBytes bytes of l (M4).
+func capList(l []string) []string {
+	size := 0
+	for i, s := range l {
+		size += len(s)
+		if i == previewListMax || size > previewListBytes {
+			return l[:i]
+		}
+	}
+	return l
+}
+
 // PreviewUpdate tells which files the bot changed and which would conflict.
 func (d *Deployer) PreviewUpdate(ctx context.Context, botID string, zipFiles []string) (protocol.PreviewUpdateResp, error) {
 	if !protocol.ValidBotID(botID) {
@@ -631,7 +648,10 @@ func (d *Deployer) PreviewUpdate(ctx context.Context, botID string, zipFiles []s
 		return protocol.PreviewUpdateResp{}, err
 	}
 	plan := PlanUpdate(current, old, zipFiles, nil, false)
-	return protocol.PreviewUpdateResp{DataFiles: plan.DataFiles, Conflicts: plan.Conflicts}, nil
+	return protocol.PreviewUpdateResp{
+		DataFiles: capList(plan.DataFiles), DataFileCount: len(plan.DataFiles),
+		Conflicts: capList(plan.Conflicts), ConflictCount: len(plan.Conflicts),
+	}, nil
 }
 
 // PrepareRestore does Restore's synchronous checks (id, per-bot lock, bot exists, prev/ and

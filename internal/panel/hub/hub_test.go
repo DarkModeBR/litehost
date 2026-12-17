@@ -694,3 +694,40 @@ func TestLogBurstDropsLinesNotBrowser(t *testing.T) {
 		}
 	}
 }
+
+func TestDisconnectUpdatesLastSeen(t *testing.T) {
+	f := setup(t)
+	a := f.connect(t, f.node.ID, f.token)
+	old := time.Unix(1600000000, 0)
+	if err := f.st.SetNodeLastSeen(f.node.ID, old); err != nil {
+		t.Fatal(err)
+	}
+	a.Close()
+	waitFor(t, "offline", func() bool { return !f.h.Online(f.node.ID) })
+	waitFor(t, "last_seen", func() bool {
+		nodes, _ := f.st.ListNodes()
+		return len(nodes) == 1 && time.Since(nodes[0].LastSeen) < time.Minute
+	})
+}
+
+func TestReplacedConnectionDoesNotTouchLastSeen(t *testing.T) {
+	f := setup(t)
+	a1 := f.connect(t, f.node.ID, f.token)
+	_ = f.connect(t, f.node.ID, f.token)
+	for {
+		if _, err := a1.Recv(3 * time.Second); err == hubtest.ErrClosed {
+			break
+		} else if err == hubtest.ErrTimeout {
+			t.Fatal("old connection not closed")
+		}
+	}
+	time.Sleep(100 * time.Millisecond) // let the old teardown finish
+	old := time.Unix(1600000000, 0)
+	if err := f.st.SetNodeLastSeen(f.node.ID, old); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if nodes, _ := f.st.ListNodes(); !nodes[0].LastSeen.Equal(old) {
+		t.Fatalf("replaced connection's teardown wrote last_seen: %v", nodes[0].LastSeen)
+	}
+}

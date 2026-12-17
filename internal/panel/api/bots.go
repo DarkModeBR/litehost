@@ -462,9 +462,15 @@ func (s *server) botAction(typ string) http.HandlerFunc {
 			enabled = false
 		}
 		if enabled != b.Enabled {
-			b.Enabled = enabled
-			if err := s.st.UpdateBot(b); err != nil {
-				slog.Warn("falha ao salvar enabled do bot", "bot", b.ID, "error", err.Error())
+			// Only the flag: a settings PATCH that landed during the Call must not be reverted (M5).
+			err := s.st.SetBotEnabled(b.ID, enabled)
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, msgBotNotFound)
+				return
+			}
+			if err != nil {
+				internalError(w, r, err)
+				return
 			}
 		}
 		writeOK(w)
@@ -624,8 +630,10 @@ func (s *server) previewUpdate(w http.ResponseWriter, r *http.Request) {
 		callError(w, r, err)
 		return
 	}
+	// The lists are capped by the agent (M4); an older agent sends no counts.
 	writeJSON(w, http.StatusOK, map[string]any{"conflicts": nonNil(out.Conflicts),
-		"dataFileCount": len(out.DataFiles), "detection": viewDetection(res)})
+		"conflictCount": max(out.ConflictCount, len(out.Conflicts)),
+		"dataFileCount": max(out.DataFileCount, len(out.DataFiles)), "detection": viewDetection(res)})
 }
 
 func (s *server) updateBot(w http.ResponseWriter, r *http.Request) {
