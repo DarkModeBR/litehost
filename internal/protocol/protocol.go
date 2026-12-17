@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"regexp"
 )
@@ -50,6 +51,7 @@ const (
 	TypeLogsUnsub     = "logs.unsubscribe"
 	TypeMetricsSub    = "metrics.subscribe"
 	TypeMetricsUnsub  = "metrics.unsubscribe"
+	TypeTunnelOpen    = "tunnel.open"
 )
 
 // agent → panel
@@ -66,7 +68,7 @@ func IsAgentCommand(typ string) bool {
 	switch typ {
 	case TypeDeploy, TypePreviewUpdate, TypeStart, TypeStop, TypeRestart, TypeDelete,
 		TypeRestore, TypeSetEnv, TypeSetConfig, TypeLogsSub, TypeLogsUnsub,
-		TypeMetricsSub, TypeMetricsUnsub:
+		TypeMetricsSub, TypeMetricsUnsub, TypeTunnelOpen:
 		return true
 	}
 	return false
@@ -121,6 +123,26 @@ type DeployReq struct {
 	Mode       string            `json:"mode"` // "create" | "update"
 	Overwrite  []string          `json:"overwrite,omitempty"`
 	ReplaceAll bool              `json:"replaceAll,omitempty"`
+}
+
+// Tunnel kinds: what the agent does with a tunnel the panel opens.
+const (
+	TunnelTCP      = "tcp"       // proxy to 127.0.0.1:<bot port>
+	TunnelArchive  = "archive"   // send the bot's backup zip
+	TunnelRestore  = "restore"   // receive a backup zip and restore it
+	TunnelStorePut = "store-put" // store a backup file
+	TunnelStoreGet = "store-get" // send a stored backup file
+	TunnelFileGet  = "file-get"  // send one of the bot's files
+	TunnelFilePut  = "file-put"  // receive one of the bot's files
+	TunnelPanelPut = "panel-put" // store a backup of the panel
+)
+
+// TunnelOpenReq asks the agent to dial GET /api/agent/tunnel/{TunnelID} and serve Kind on it.
+type TunnelOpenReq struct {
+	TunnelID string          `json:"tunnelId"`
+	Kind     string          `json:"kind"`
+	BotID    string          `json:"botId,omitempty"`
+	Args     json.RawMessage `json:"args,omitempty"`
 }
 
 type BotRef struct {
@@ -180,8 +202,9 @@ type Metrics struct {
 }
 
 var (
-	botIDRe  = regexp.MustCompile(`^[a-z0-9]{8}$`)
-	envKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	tunnelIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	botIDRe    = regexp.MustCompile(`^[a-z0-9]{8}$`)
+	envKeyRe   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
 
 // ValidBotID reports whether id is 8 chars of [a-z0-9].
@@ -189,6 +212,18 @@ func ValidBotID(id string) bool { return botIDRe.MatchString(id) }
 
 // ValidEnvKey reports whether k is a valid environment variable name.
 func ValidEnvKey(k string) bool { return envKeyRe.MatchString(k) }
+
+// NewTunnelID returns 128 random bits as 32 lowercase hex chars.
+func NewTunnelID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+// ValidTunnelID reports whether id is 32 lowercase hex chars.
+func ValidTunnelID(id string) bool { return tunnelIDRe.MatchString(id) }
 
 const idAlphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
 

@@ -54,6 +54,7 @@ func setup(t *testing.T) *fixture {
 	h := hub.New(st, origin)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/agent/ws", h.ServeAgent)
+	mux.HandleFunc("GET /api/agent/tunnel/{id}", h.ServeTunnel)
 	mux.HandleFunc("/api/ws", h.ServeBrowser)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)

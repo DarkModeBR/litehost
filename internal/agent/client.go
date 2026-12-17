@@ -88,6 +88,10 @@ type Client struct {
 	mu     sync.Mutex
 	cur    *session
 	runCtx context.Context
+
+	tunMu   sync.Mutex
+	tunnels map[string]TunnelHandler // kind → handler (HandleTunnel)
+	tunSem  chan struct{}            // bounds concurrent tunnels
 }
 
 // baseURL validates PanelURL (https only; plain http only for loopback) and returns it without a trailing slash.
@@ -440,6 +444,9 @@ func (s *session) dispatch(env protocol.Envelope) {
 var errBadRequest = errors.New("requisição inválida")
 
 func (c *Client) handle(s *session, env protocol.Envelope) (any, error) {
+	if env.Type == protocol.TypeTunnelOpen { // tunnels don't need Ops
+		return c.openTunnel(env)
+	}
 	ctx := s.ctx
 	ops := c.Ops
 	if ops == nil {

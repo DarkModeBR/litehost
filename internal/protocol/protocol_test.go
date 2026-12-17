@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -32,7 +33,8 @@ func TestEnvelopeRoundTrip(t *testing.T) {
 
 func TestIsAgentCommand(t *testing.T) {
 	for _, s := range []string{TypeDeploy, TypePreviewUpdate, TypeStart, TypeStop, TypeRestart, TypeDelete,
-		TypeRestore, TypeSetEnv, TypeSetConfig, TypeLogsSub, TypeLogsUnsub, TypeMetricsSub, TypeMetricsUnsub} {
+		TypeRestore, TypeSetEnv, TypeSetConfig, TypeLogsSub, TypeLogsUnsub, TypeMetricsSub, TypeMetricsUnsub,
+		TypeTunnelOpen} {
 		if !IsAgentCommand(s) {
 			t.Errorf("%q should be a command", s)
 		}
@@ -40,6 +42,23 @@ func TestIsAgentCommand(t *testing.T) {
 	for _, s := range []string{TypeHello, TypeReply, TypeBotStatus, TypeLog, TypeMetrics, "shell", ""} {
 		if IsAgentCommand(s) {
 			t.Errorf("%q should not be a command", s)
+		}
+	}
+}
+
+func TestTunnelID(t *testing.T) {
+	seen := map[string]bool{}
+	for i := 0; i < 1000; i++ {
+		id := NewTunnelID()
+		if !ValidTunnelID(id) || len(id) != 32 || seen[id] {
+			t.Fatalf("bad tunnel id %q", id)
+		}
+		seen[id] = true
+	}
+	for _, s := range []string{"", "abc", strings.Repeat("A", 32), strings.Repeat("a", 31) + "/",
+		strings.Repeat("g", 32), strings.Repeat("a", 33), "../" + strings.Repeat("a", 29)} {
+		if ValidTunnelID(s) {
+			t.Errorf("%q should be invalid", s)
 		}
 	}
 }

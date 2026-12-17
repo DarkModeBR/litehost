@@ -112,6 +112,9 @@ type Hub struct {
 	logSubs     map[string]*logSub // botID → browsers following its log
 	installLogs map[string]*ring   // botID → last install log lines
 	metrics     map[string]protocol.Metrics
+	tunnels     map[string]*pendingTunnel // tunnel ID → waiting OpenTunnel
+
+	tunnelTimeout time.Duration
 }
 
 // New returns a hub. browserOrigin is the exact Origin browsers must send to ServeBrowser.
@@ -125,6 +128,9 @@ func New(st *store.Store, browserOrigin string) *Hub {
 		logSubs:     map[string]*logSub{},
 		installLogs: map[string]*ring{},
 		metrics:     map[string]protocol.Metrics{},
+		tunnels:     map[string]*pendingTunnel{},
+
+		tunnelTimeout: tunnelTimeout,
 	}
 }
 
@@ -138,20 +144,8 @@ func writeJSONError(w http.ResponseWriter, code int, msg string) {
 // ServeAgent authenticates an agent by its bearer token and serves its connection.
 // A new connection for a node replaces (closes) the previous one.
 func (h *Hub) ServeAgent(w http.ResponseWriter, r *http.Request) {
-	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || tok == "" {
-		writeJSONError(w, http.StatusUnauthorized, "Não autenticado.")
-		return
-	}
-	node, err := h.st.NodeByTokenHash(auth.HashToken(tok))
-	if errors.Is(err, store.ErrNotFound) {
-		slog.Warn("agente com token inválido", "remote", auth.ClientIP(r))
-		writeJSONError(w, http.StatusUnauthorized, "Não autenticado.")
-		return
-	}
-	if err != nil {
-		slog.Error("falha ao consultar máquina", "error", err.Error())
-		writeJSONError(w, http.StatusInternalServerError, "Erro interno.")
+	node, ok := h.authAgent(w, r)
+	if !ok {
 		return
 	}
 	conn, err := websocket.Accept(w, r, nil) // agents send no Origin; a browser Origin is still checked
@@ -195,6 +189,28 @@ func (h *Hub) ServeAgent(w http.ResponseWriter, r *http.Request) {
 		h.Broadcast(ev)
 	}
 	h.agentReader(ac)
+}
+
+// authAgent identifies the node by the request's bearer token, answering 401/500 itself
+// when it can't.
+func (h *Hub) authAgent(w http.ResponseWriter, r *http.Request) (store.Node, bool) {
+	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || tok == "" {
+		writeJSONError(w, http.StatusUnauthorized, "Não autenticado.")
+		return store.Node{}, false
+	}
+	node, err := h.st.NodeByTokenHash(auth.HashToken(tok))
+	if errors.Is(err, store.ErrNotFound) {
+		slog.Warn("agente com token inválido", "remote", auth.ClientIP(r))
+		writeJSONError(w, http.StatusUnauthorized, "Não autenticado.")
+		return store.Node{}, false
+	}
+	if err != nil {
+		slog.Error("falha ao consultar máquina", "error", err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "Erro interno.")
+		return store.Node{}, false
+	}
+	return node, true
 }
 
 func readHello(ctx context.Context, conn *websocket.Conn) (protocol.Hello, error) {

@@ -95,6 +95,7 @@ func NewServer(cfg Config, st *store.Store, h *hub.Hub, up *uploads.Uploads, lim
 	priv("GET /api/ws", h.ServeBrowser) // the hub checks Origin itself (R15)
 	open("GET /api/agent/ws", h.ServeAgent)
 	open("GET /api/agent/download/{botId}", s.agentDownload)
+	open("GET /api/agent/tunnel/{id}", h.ServeTunnel)
 
 	open("GET /install/agent.sh", s.installScript)
 	open("GET /install/litehost-agent", s.installBinary)

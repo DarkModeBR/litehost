@@ -3,6 +3,7 @@ package api_test
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -25,6 +26,7 @@ import (
 	"litehost/internal/panel/store"
 	"litehost/internal/panel/uploads"
 	"litehost/internal/protocol"
+	"litehost/internal/tunnel"
 )
 
 const (
@@ -973,5 +975,41 @@ func TestPatchNode(t *testing.T) {
 		if r.code != http.StatusNotFound || r.errMsg(t) != "Máquina não encontrada." {
 			t.Fatalf("%s: %d %s", id, r.code, r.body)
 		}
+	}
+}
+
+func TestAgentTunnelRoute(t *testing.T) {
+	f := setup(t, 1<<20)
+	if r := f.do("GET", "/api/agent/tunnel/"+protocol.NewTunnelID(), nil, nil); r.code != http.StatusUnauthorized {
+		t.Fatalf("no token: %d", r.code)
+	}
+	hdr := map[string]string{"Authorization": "Bearer " + f.token}
+	if r := f.do("GET", "/api/agent/tunnel/"+protocol.NewTunnelID(), nil, hdr); r.code != http.StatusNotFound {
+		t.Fatalf("unknown tunnel: %d", r.code)
+	}
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004})
+	a.Handle(func(env protocol.Envelope) (any, error) {
+		var req protocol.TunnelOpenReq
+		if err := env.Decode(&req); err != nil {
+			return nil, err
+		}
+		go func() {
+			c, _, err := hubtest.DialTunnel(f.srv.URL, req.TunnelID, f.token)
+			if err == nil {
+				_, _ = tunnel.NewWriter(context.Background(), c).Write([]byte("dados"))
+				_ = tunnel.CloseOK(c)
+			}
+		}()
+		return struct{}{}, nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, err := f.h.OpenTunnel(ctx, f.node.ID, protocol.TunnelOpenReq{Kind: protocol.TunnelArchive})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(tunnel.NewReader(ctx, c))
+	if err != nil || string(got) != "dados" {
+		t.Fatalf("got %q, %v", got, err)
 	}
 }

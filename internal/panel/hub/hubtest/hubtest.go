@@ -52,6 +52,18 @@ func Dial(url, token string) (*Agent, *http.Response, error) {
 	return a, resp, nil
 }
 
+// DialTunnel dials the panel's tunnel endpoint for tunnelID as the agent owning token.
+// panelURL is the panel's base http(s):// URL. On an HTTP-level refusal the response is
+// returned with the error.
+func DialTunnel(panelURL, tunnelID, token string) (*websocket.Conn, *http.Response, error) {
+	u := "ws" + strings.TrimPrefix(panelURL, "http") + "/api/agent/tunnel/" + tunnelID
+	dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dcancel()
+	return websocket.Dial(dctx, u, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
+	})
+}
+
 func (a *Agent) read() {
 	defer close(a.in)
 	for {
