@@ -122,6 +122,30 @@ type Hello struct {
 	SwapMB       int        `json:"swapMb"`
 	CPUs         int        `json:"cpus"`
 	Bots         []BotState `json:"bots"`
+	// Caps are the features the agent supports (Cap*). An agent from before v0.3 sends none.
+	Caps []string `json:"caps,omitempty"`
+}
+
+// Agent capabilities announced in the hello.
+const (
+	// CapVersions: bot.deploy and bot.previewUpdate honour VersionID (the agent fetches
+	// /api/agent/download/{botId}?version=…). An agent without it silently uses the current zip.
+	CapVersions = "versions"
+	// CapBackups: the v0.3 tunnels and commands (archive, restore, store-put, store-get,
+	// backup.*, restore.confirm, bot.fs, file tunnels, panel-put, tcp).
+	CapBackups = "backups"
+)
+
+// AgentCaps is what this build of the agent supports.
+func AgentCaps() []string { return []string{CapVersions, CapBackups} }
+
+// MsgOldAgent answers a request a machine's agent is too old to carry out.
+const MsgOldAgent = "Atualize o agente desta máquina para usar esta função."
+
+// IsUnknownCommand reports whether msg is how an older agent answers a command or tunnel kind
+// it does not know.
+func IsUnknownCommand(msg string) bool {
+	return msg == "comando desconhecido" || msg == "tipo de túnel desconhecido"
 }
 
 type DeployReq struct {

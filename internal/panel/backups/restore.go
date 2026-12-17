@@ -596,6 +596,11 @@ func nodeErr(err error, who string) error {
 		return fmt.Errorf("A máquina %s ficou offline.", who)
 	case errors.Is(err, hub.ErrTimeout):
 		return fmt.Errorf("A máquina %s não respondeu a tempo.", who)
+	case protocol.IsUnknownCommand(err.Error()):
+		if who == "de destino" {
+			return errors.New(msgOldTarget)
+		}
+		return errors.New(protocol.MsgOldAgent)
 	}
 	return err
 }

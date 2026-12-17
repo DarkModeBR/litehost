@@ -76,6 +76,47 @@ export function applyEvent(state, ev) {
 }
 
 const JOB_PHASES = ['running', 'done', 'failed']
+// The jobs that report through bot.job events (the API's job lock has others: deploy, delete…).
+const EVENT_JOBS = ['backup', 'restore', 'move', 'rollback']
+
+/**
+ * clearRunning(state) drops the jobs still shown as running (botJobs entries, panelBackup):
+ * after a reconnect their end may have been missed (or the panel restarted mid-job). Pages
+ * then re-seed what still runs from the API (seedBotJob). Returns the changed keys.
+ */
+export function clearRunning(state) {
+  const changed = []
+  for (const [id, j] of Object.entries(state.botJobs)) {
+    if (j?.phase === 'running') {
+      delete state.botJobs[id]
+      if (!changed.includes('botJobs')) changed.push('botJobs')
+    }
+  }
+  if (state.panelBackup?.phase === 'running') {
+    state.panelBackup = {}
+    changed.push('panelBackup')
+  }
+  return changed
+}
+
+/**
+ * seedJob(state, botId, job) applies GET /api/bots/{id}'s job: a job running there that no
+ * event announced yet is shown as running; a running entry for a bot with no job any more is
+ * dropped. Returns true when botJobs changed.
+ */
+export function seedJob(state, botId, job) {
+  const cur = state.botJobs[botId]
+  if (EVENT_JOBS.includes(job)) {
+    if (cur?.phase === 'running' && cur.job === job) return false
+    state.botJobs[botId] = { job, phase: 'running', message: '', bytes: 0 }
+    return true
+  }
+  if (!job && cur?.phase === 'running') {
+    delete state.botJobs[botId]
+    return true
+  }
+  return false
+}
 
 const state = { botStatus: {}, nodeOnline: {}, metrics: {}, nodeRev: {}, botJobs: {}, panelBackup: {} }
 const stores = { botStatus, nodeOnline, metrics, nodeRev, botJobs, panelBackup }
@@ -112,6 +153,11 @@ export function primeNodes(nodes) {
   publish('metrics')
 }
 
+/** Seeds the bot's running job from GET /api/bots/{id} (its job field). */
+export function seedBotJob(botId, job) {
+  if (seedJob(state, botId, job)) publish('botJobs')
+}
+
 /** Seeds bot statuses from GET /api/bots. */
 export function primeBots(bots) {
   for (const b of bots ?? []) state.botStatus[b.id] = b.status
@@ -137,6 +183,7 @@ function connect() {
   ws = sock
   sock.onopen = () => {
     openedAt = Date.now()
+    for (const key of clearRunning(state)) publish(key)
     connected.set(true)
     for (const botId of logSubs.keys()) send({ type: 'logs.subscribe', botId })
   }

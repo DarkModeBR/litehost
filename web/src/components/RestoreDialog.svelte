@@ -44,7 +44,7 @@
   const currentOnline = $derived(!!choices.find((c) => c.current)?.online)
   const when = $derived(backup ? formatDate(backup.createdAt * 1000) : '')
   const notes = $derived(
-    chosen ? restoreNotes({ same: chosen.current, currentOnline, targetName: chosen.node.name, when }) : [],
+    chosen ? restoreNotes({ same: chosen.current, currentOnline, targetName: chosen.node.name, when, removed: !!bot?.nodeRemoved }) : [],
   )
 
   async function submit(e) {

@@ -131,7 +131,12 @@ func (sc *Scheduler) staleBots() ([]string, error) {
 	}
 	now := sc.Svc.now()
 	var out []string
+	old := map[string]int{} // node → bots skipped: its agent is too old for backups
 	for _, b := range bots {
+		if sc.Svc.tooOld(b.NodeID) {
+			old[b.NodeID]++
+			continue
+		}
 		list, err := sc.Svc.St.ListBackups(b.ID)
 		if err != nil {
 			return nil, err
@@ -146,6 +151,10 @@ func (sc *Scheduler) staleBots() ([]string, error) {
 		if newest.IsZero() || now.Sub(newest) > catchUpAge {
 			out = append(out, b.ID)
 		}
+	}
+	for nodeID, n := range old {
+		slog.Warn("agente desta máquina é antigo demais para backups; atualize-o (backups atrasados dos bots dela ficam para depois)",
+			"node", nodeID, "bots", n)
 	}
 	return out, nil
 }

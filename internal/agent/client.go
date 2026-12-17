@@ -229,6 +229,7 @@ func (c *Client) connectOnce(ctx context.Context, wsurl string) error {
 		hello = c.HelloInfo()
 	}
 	hello.AgentVersion = c.Version
+	hello.Caps = protocol.AgentCaps()
 	if hello.Bots == nil {
 		hello.Bots = []protocol.BotState{}
 	}

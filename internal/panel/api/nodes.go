@@ -19,25 +19,28 @@ import (
 )
 
 type nodeView struct {
-	ID           string            `json:"id"`
-	Name         string            `json:"name"`
-	Hostname     string            `json:"hostname"`
-	AgentVersion string            `json:"agentVersion"`
-	IsLocal      bool              `json:"isLocal"`
-	TotalMB      int               `json:"totalMb"`
-	SwapMB       int               `json:"swapMb"`
-	CPUs         int               `json:"cpus"`
-	IP           string            `json:"ip"`
-	Description  string            `json:"description"`
-	Icon         string            `json:"icon"`
-	Color        string            `json:"color"`
-	Account      string            `json:"account"`
-	CreatedAt    time.Time         `json:"createdAt"`
-	LastSeen     *time.Time        `json:"lastSeen,omitempty"`
-	Online       bool              `json:"online"`
-	ReservedMB   int               `json:"reservedMb"`
-	FreeMB       int               `json:"freeMb"` // RAM still free for bots (same rule as placing a bot)
-	BotCount     int               `json:"botCount"`
+	ID           string     `json:"id"`
+	Name         string     `json:"name"`
+	Hostname     string     `json:"hostname"`
+	AgentVersion string     `json:"agentVersion"`
+	IsLocal      bool       `json:"isLocal"`
+	TotalMB      int        `json:"totalMb"`
+	SwapMB       int        `json:"swapMb"`
+	CPUs         int        `json:"cpus"`
+	IP           string     `json:"ip"`
+	Description  string     `json:"description"`
+	Icon         string     `json:"icon"`
+	Color        string     `json:"color"`
+	Account      string     `json:"account"`
+	CreatedAt    time.Time  `json:"createdAt"`
+	LastSeen     *time.Time `json:"lastSeen,omitempty"`
+	Online       bool       `json:"online"`
+	ReservedMB   int        `json:"reservedMb"`
+	FreeMB       int        `json:"freeMb"` // RAM still free for bots (same rule as placing a bot)
+	BotCount     int        `json:"botCount"`
+	// BackedUpBots: bots of this machine with a successful backup kept on another machine
+	// (removing the machine keeps them, restorable elsewhere, unless told to drop the backups).
+	BackedUpBots int               `json:"backedUpBots"`
 	Metrics      *protocol.Metrics `json:"metrics,omitempty"`
 }
 
@@ -77,10 +80,17 @@ func (s *server) listNodes(w http.ResponseWriter, r *http.Request) {
 		internalError(w, r, err)
 		return
 	}
+	backed, err := s.st.BackedUpBots()
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
 	reserved, count := usage(bots)
 	out := make([]nodeView, 0, len(nodes))
 	for _, n := range nodes {
-		out = append(out, s.viewNode(n, reserved, count))
+		v := s.viewNode(n, reserved, count)
+		v.BackedUpBots = backed[n.ID]
+		out = append(out, v)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -176,42 +186,98 @@ func (s *server) updateNode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.viewNode(n, reserved, count))
 }
 
+// botsOn returns the bots that live on nodeID.
+func (s *server) botsOn(nodeID string) ([]store.Bot, error) {
+	bots, err := s.st.ListBots()
+	if err != nil {
+		return nil, err
+	}
+	var mine []store.Bot
+	for _, b := range bots {
+		if b.NodeID == nodeID {
+			mine = append(mine, b)
+		}
+	}
+	return mine, nil
+}
+
+// deleteNode removes a machine. With withBots=1 (only while it is offline: a machine that is
+// gone) its bots go too, under their job locks (409 while any of them is busy). A bot with a
+// successful backup kept on another machine is kept, though, without a machine, so it can
+// still be restored elsewhere (Backups → Restaurar em outra máquina); the machine's row stays,
+// hidden, until no bot refers to it. Only dropBackups=1 removes those bots too, with every
+// backup of them on the other machines. The copies kept on the removed machine itself are
+// always forgotten (they are gone with it).
 func (s *server) deleteNode(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !protocol.ValidBotID(id) { // node ids share the bot id format
 		writeError(w, http.StatusNotFound, "Máquina não encontrada.")
 		return
 	}
-	withBots := r.URL.Query().Get("withBots") == "1"
+	q := r.URL.Query()
+	withBots, dropBackups := q.Get("withBots") == "1", q.Get("dropBackups") == "1"
 	if withBots && s.hub.Online(id) { // R28: only for a machine that is gone
 		writeError(w, http.StatusConflict, "A máquina está online; apague os bots dela normalmente.")
 		return
 	}
-	bots, err := s.st.ListBots()
+	mine, err := s.botsOn(id)
 	if err != nil {
 		internalError(w, r, err)
 		return
-	}
-	var mine []store.Bot
-	for _, b := range bots {
-		if b.NodeID == id {
-			mine = append(mine, b)
-		}
 	}
 	if len(mine) > 0 && !withBots {
 		writeError(w, http.StatusConflict, "Remova os bots desta máquina primeiro.")
 		return
 	}
+	// Every bot of the machine is locked first: none may be in the middle of a restore or a
+	// move (which would end with no copy anywhere once its row and backups vanished).
+	locked := map[string]func(){}
+	defer func() {
+		for _, unlock := range locked {
+			unlock()
+		}
+	}()
 	for _, b := range mine {
+		unlock, ok := s.job.TryLock(b.ID, "delete")
+		if !ok {
+			writeError(w, http.StatusConflict, msgJobBusy)
+			return
+		}
+		locked[b.ID] = unlock
+	}
+	// Re-read under the locks: a job that ended meanwhile may have moved a bot away (or here).
+	if mine, err = s.botsOn(id); err != nil {
+		internalError(w, r, err)
+		return
+	}
+	for _, b := range mine {
+		if locked[b.ID] == nil {
+			writeError(w, http.StatusConflict, msgJobBusy)
+			return
+		}
+	}
+	for _, b := range mine {
+		if !dropBackups {
+			keep, err := s.st.HasBackupElsewhere(b.ID, id)
+			if err != nil {
+				internalError(w, r, err)
+				return
+			}
+			if keep {
+				slog.Warn("máquina removida; o bot fica no painel sem máquina para ser restaurado de um backup",
+					"bot", b.ID, "node", id)
+				continue
+			}
+		}
 		if err := s.forgetBot(b.ID); err != nil {
 			internalError(w, r, err)
 			return
 		}
-		s.dropBackups(r, b.ID)
+		s.dropBackups(r, b.ID) // with dropBackups=0 the bot has no successful backup elsewhere
 		slog.Warn("bot removido do painel com a máquina offline; os arquivos podem continuar na VPS",
 			"bot", b.ID, "node", id)
 	}
-	err = s.st.DeleteNode(id)
+	_, err = s.st.RemoveNode(id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "Máquina não encontrada.")
 		return

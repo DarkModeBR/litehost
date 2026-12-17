@@ -162,11 +162,13 @@ func (s *Store) SetNodeToken(id, tokenHash string) error {
 }
 
 func (s *Store) NodeByTokenHash(h string) (Node, error) {
-	return scanNode(s.db.QueryRow(`SELECT `+nodeCols+` FROM nodes WHERE token_hash=?`, h))
+	return scanNode(s.db.QueryRow(`SELECT `+nodeCols+` FROM nodes WHERE token_hash=? AND removed_at=0`, h))
 }
 
+// ListNodes returns the machines (not the removed ones that only their remaining bots still
+// refer to; see RemoveNode).
 func (s *Store) ListNodes() ([]Node, error) {
-	rows, err := s.db.Query(`SELECT ` + nodeCols + ` FROM nodes ORDER BY created_at, id`)
+	rows, err := s.db.Query(`SELECT ` + nodeCols + ` FROM nodes WHERE removed_at=0 ORDER BY created_at, id`)
 	if err != nil {
 		return nil, err
 	}
@@ -204,7 +206,7 @@ type NodeMeta struct {
 
 // UpdateNodeMeta sets the owner-editable fields of a node and returns the updated row.
 func (s *Store) UpdateNodeMeta(id string, m NodeMeta) (Node, error) {
-	if err := checkAffected(s.db.Exec(`UPDATE nodes SET name=?, description=?, icon=?, color=?, account=? WHERE id=?`,
+	if err := checkAffected(s.db.Exec(`UPDATE nodes SET name=?, description=?, icon=?, color=?, account=? WHERE id=? AND removed_at=0`,
 		m.Name, m.Description, m.Icon, m.Color, m.Account, id)); err != nil {
 		return Node{}, err
 	}
@@ -235,6 +237,89 @@ func (s *Store) DeleteNode(id string) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// RemoveNode removes a machine whose remaining bots stay in the panel (they keep backups on
+// other machines, so they can still be restored elsewhere). The copies kept on the machine
+// and its tombstones go, as with DeleteNode. With no bot left the row is deleted (retired is
+// false); otherwise it is retired: hidden from ListNodes, its token revoked, kept only as
+// the bots' machine until the last of them is restored elsewhere or deleted (purgeRemoved).
+func (s *Store) RemoveNode(id string) (retired bool, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM nodes WHERE id=? AND removed_at=0`, id).Scan(&n); err != nil {
+		return false, err
+	}
+	if n == 0 {
+		return false, ErrNotFound
+	}
+	if _, err := tx.Exec(`DELETE FROM backups WHERE node_id=?`, id); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`DELETE FROM bot_tombstones WHERE node_id=?`, id); err != nil {
+		return false, err
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM bots WHERE node_id=?`, id).Scan(&n); err != nil {
+		return false, err
+	}
+	if n == 0 {
+		_, err = tx.Exec(`DELETE FROM nodes WHERE id=?`, id)
+	} else {
+		_, err = tx.Exec(`UPDATE nodes SET removed_at=?, token_hash=? WHERE id=?`, ts(time.Now()), "removida:"+id, id)
+	}
+	if err != nil {
+		return false, err
+	}
+	return n > 0, tx.Commit()
+}
+
+// execer is a *sql.DB or *sql.Tx.
+type execer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+// purgeRemoved forgets removed machines (RemoveNode) that no bot refers to any more, and the
+// tombstones on removed machines (they never connect again).
+func purgeRemoved(x execer) error {
+	if _, err := x.Exec(`DELETE FROM bot_tombstones WHERE node_id IN (SELECT id FROM nodes WHERE removed_at<>0)`); err != nil {
+		return err
+	}
+	_, err := x.Exec(`DELETE FROM nodes WHERE removed_at<>0 AND id NOT IN (SELECT node_id FROM bots)`)
+	return err
+}
+
+// BackedUpBots counts, per machine, its bots that have a successful backup kept on another
+// machine (those a removal of the machine keeps by default).
+func (s *Store) BackedUpBots() (map[string]int, error) {
+	rows, err := s.db.Query(`SELECT t.node_id, COUNT(DISTINCT t.id) FROM bots t JOIN backups b ON b.bot_id=t.id
+		WHERE b.status=? AND b.node_id<>t.node_id AND b.node_id<>'' GROUP BY t.node_id`, BackupOK)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var id string
+		var n int
+		if err := rows.Scan(&id, &n); err != nil {
+			return nil, err
+		}
+		out[id] = n
+	}
+	return out, rows.Err()
+}
+
+// HasBackupElsewhere reports whether the bot has a successful backup kept on a machine other
+// than nodeID.
+func (s *Store) HasBackupElsewhere(botID, nodeID string) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM backups WHERE bot_id=? AND status=? AND node_id<>? AND node_id<>''`,
+		botID, BackupOK, nodeID).Scan(&n)
+	return n > 0, err
 }
 
 // ---- bots ----
@@ -344,6 +429,9 @@ func (s *Store) SetBotNode(id, nodeID string, st protocol.BotStatus) error {
 			return err
 		}
 	}
+	if err := purgeRemoved(tx); err != nil { // the bot may have been the last of a removed machine
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -356,7 +444,18 @@ func (s *Store) SetBotStatus(id string, st protocol.BotStatus) error {
 }
 
 func (s *Store) DeleteBot(id string) error {
-	if err := checkAffected(s.db.Exec(`DELETE FROM bots WHERE id=?`, id)); err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := checkAffected(tx.Exec(`DELETE FROM bots WHERE id=?`, id)); err != nil {
+		return err
+	}
+	if err := purgeRemoved(tx); err != nil { // the bot may have been the last of a removed machine
+		return err
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	s.botsChanged() // its site (if any) is gone

@@ -41,10 +41,11 @@ export function freeText(c) {
 }
 
 /**
- * restoreNotes({same, currentOnline, targetName, when}) → [{icon, text}]: what a restore of the
- * backup made at `when` does, on the bot's machine (same) or on targetName.
+ * restoreNotes({same, currentOnline, targetName, when, removed}) → [{icon, text}]: what a
+ * restore of the backup made at `when` does, on the bot's machine (same) or on targetName.
+ * removed: the bot's machine was removed from the panel.
  */
-export function restoreNotes({ same, currentOnline, targetName, when }) {
+export function restoreNotes({ same, currentOnline, targetName, when, removed = false }) {
   const notes = []
   const safety = {
     icon: 'bi-shield-lock',
@@ -56,6 +57,11 @@ export function restoreNotes({ same, currentOnline, targetName, when }) {
     notes.push(safety, {
       icon: 'bi-box-arrow-right',
       text: `O bot é desligado e apagado da máquina atual e recriado em ${targetName} com os arquivos deste backup.`,
+    })
+  } else if (removed) {
+    notes.push({
+      icon: 'bi-life-preserver',
+      text: `A máquina do bot foi removida do painel: o bot é recriado em ${targetName} com os arquivos deste backup.`,
     })
   } else {
     notes.push({

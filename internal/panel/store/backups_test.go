@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"litehost/internal/protocol"
 )
 
 func TestBackupRecords(t *testing.T) {
@@ -126,5 +128,89 @@ func TestDeleteNodeDropsItsBackupRecords(t *testing.T) {
 	list, _ := s.ListBackups(b.ID)
 	if len(list) != 1 || list[0].ID != "0000000000000002" {
 		t.Fatalf("%+v", list)
+	}
+}
+
+// RemoveNode with a bot left retires the machine: hidden, token revoked, the copies it held
+// and its tombstones forgotten; the row goes when its last bot leaves (moved or deleted).
+func TestRemoveNodeRetiresUntilLastBotLeaves(t *testing.T) {
+	s, _, _ := newStore(t)
+	dead, b := mkBot(t, s)
+	if err := s.CreateBot(Bot{ID: "efgh5678", Name: "outro", NodeID: dead.ID, Language: protocol.LangNode, Entry: "index.js", MemoryMB: 128}); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := s.CreateNode("vps2", "hash2", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bk := range []Backup{
+		{ID: "0000000000000001", BotID: b.ID, NodeID: holder.ID, Kind: BackupAuto, Status: BackupOK},
+		{ID: "0000000000000002", BotID: holder.ID, NodeID: dead.ID, Kind: BackupAuto, Status: BackupOK}, // held on the dead one
+		{ID: "0000000000000003", BotID: "efgh5678", NodeID: holder.ID, Kind: BackupAuto, Status: BackupFailed},
+	} {
+		if err := s.CreateBackup(bk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if counts, err := s.BackedUpBots(); err != nil || counts[dead.ID] != 1 || len(counts) != 1 {
+		t.Fatalf("%v %v", counts, err)
+	}
+	if ok, _ := s.HasBackupElsewhere(b.ID, dead.ID); !ok {
+		t.Fatal("abcd1234 has a backup elsewhere")
+	}
+	if ok, _ := s.HasBackupElsewhere("efgh5678", dead.ID); ok {
+		t.Fatal("a failed backup counted")
+	}
+	if _, err := s.AddTombstone("zzzz9999", dead.ID); err != nil {
+		t.Fatal(err)
+	}
+	retired, err := s.RemoveNode(dead.ID)
+	if err != nil || !retired {
+		t.Fatalf("%v %v", retired, err)
+	}
+	if nodes, _ := s.ListNodes(); len(nodes) != 1 || nodes[0].ID != holder.ID {
+		t.Fatalf("listed %+v", nodes)
+	}
+	if _, err := s.NodeByTokenHash("hash1"); !errors.Is(err, ErrNotFound) {
+		t.Fatal("token of the removed machine still valid")
+	}
+	if _, err := s.UpdateNodeMeta(dead.ID, NodeMeta{Name: "x"}); !errors.Is(err, ErrNotFound) {
+		t.Fatal("removed machine editable")
+	}
+	if _, err := s.GetBackup("0000000000000002"); !errors.Is(err, ErrNotFound) {
+		t.Fatal("copy held on the removed machine kept")
+	}
+	if ids, _ := s.ListTombstones(dead.ID); len(ids) != 0 {
+		t.Fatalf("tombstones %v", ids)
+	}
+	if _, err := s.RemoveNode(dead.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("removed twice: %v", err)
+	}
+	// One bot is restored elsewhere, the other deleted: the row goes with the last one.
+	if err := s.SetBotNode(b.ID, holder.ID, protocol.StatusInstalling); err != nil {
+		t.Fatal(err)
+	}
+	if ids, _ := s.ListTombstones(dead.ID); len(ids) != 0 {
+		t.Fatalf("tombstone on a removed machine: %v", ids)
+	}
+	if err := s.UpdateNodeInfo(dead.ID, protocol.Hello{}, time.Now()); err != nil {
+		t.Fatal("row dropped while a bot still refers to it")
+	}
+	if err := s.DeleteBot("efgh5678"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateNodeInfo(dead.ID, protocol.Hello{}, time.Now()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("row kept: %v", err)
+	}
+	// Without bots RemoveNode deletes the row at once.
+	other, err := s.CreateNode("vps3", "hash3", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retired, err := s.RemoveNode(other.ID); err != nil || retired {
+		t.Fatalf("%v %v", retired, err)
+	}
+	if err := s.UpdateNodeInfo(other.ID, protocol.Hello{}, time.Now()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("row kept: %v", err)
 	}
 }

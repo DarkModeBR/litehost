@@ -53,10 +53,13 @@ func nonNil(s []string) []string {
 }
 
 type botView struct {
-	ID            string             `json:"id"`
-	Name          string             `json:"name"`
-	NodeID        string             `json:"nodeId"`
-	NodeName      string             `json:"nodeName"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	NodeID   string `json:"nodeId"`
+	NodeName string `json:"nodeName"`
+	// NodeRemoved: the bot's machine was removed from the panel; the bot is kept only to be
+	// restored elsewhere from one of its backups (or deleted).
+	NodeRemoved   bool               `json:"nodeRemoved,omitempty"`
 	Language      protocol.Language  `json:"language"`
 	Entry         string             `json:"entry"`
 	MemoryMB      int                `json:"memoryMb"`
@@ -67,8 +70,12 @@ type botView struct {
 	UpdatedAt     time.Time          `json:"updatedAt"`
 	// CodeRestoredAt (single-bot responses only): when the backup whose code the bot runs was
 	// made, if that code matches none of the kept versions (unix s; absent otherwise).
-	CodeRestoredAt int64    `json:"codeRestoredAt,omitempty"`
-	Site           siteView `json:"site"`
+	CodeRestoredAt int64 `json:"codeRestoredAt,omitempty"`
+	// Job (single-bot responses only): the long operation holding the bot now (backup,
+	// restore, move, rollback, …; absent when none), so a page opened or reconnected mid-job
+	// shows it without waiting for the next bot.job event.
+	Job  string   `json:"job,omitempty"`
+	Site siteView `json:"site"`
 }
 
 func (s *server) viewBot(b store.Bot, nodeNames map[string]string) botView {
@@ -76,7 +83,8 @@ func (s *server) viewBot(b store.Bot, nodeNames map[string]string) botView {
 	if !s.hub.Online(b.NodeID) {
 		ds = protocol.StatusOffline
 	}
-	return botView{ID: b.ID, Name: b.Name, NodeID: b.NodeID, NodeName: nodeNames[b.NodeID], Language: b.Language,
+	name, listed := nodeNames[b.NodeID]
+	return botView{ID: b.ID, Name: b.Name, NodeID: b.NodeID, NodeName: name, NodeRemoved: !listed, Language: b.Language,
 		Entry: b.Entry, MemoryMB: b.MemoryMB, Enabled: b.Enabled, Status: b.Status, DisplayStatus: ds,
 		CreatedAt: b.CreatedAt, UpdatedAt: b.UpdatedAt, Site: s.viewSite(b.Site)}
 }
@@ -101,6 +109,7 @@ func (s *server) writeBot(w http.ResponseWriter, r *http.Request, code int, b st
 		return
 	}
 	v := s.viewBot(b, names)
+	v.Job = s.job.Running(b.ID)
 	if at, ok, err := s.st.CodeRestoredAt(b.ID); err != nil {
 		internalError(w, r, err)
 		return

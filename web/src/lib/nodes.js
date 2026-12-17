@@ -144,3 +144,36 @@ export function accountOptions(nodes) {
   }
   return [...set].sort((a, b) => a.localeCompare(b, 'pt-BR', { sensitivity: 'base' }))
 }
+
+/**
+ * removalText({name, botCount, backedUpBots}, dropBackups) → the paragraphs of the confirmation
+ * for removing an offline machine together with its bots (DELETE /api/nodes/{id}?withBots=1),
+ * saying exactly what is deleted. By default the bots with a backup kept on another machine
+ * stay (without a machine, restorable elsewhere); with dropBackups they go too, backups and all.
+ */
+export function removalText(node, dropBackups) {
+  const n = Number(node?.botCount) || 0
+  const k = Math.min(n, Number(node?.backedUpBots) || 0)
+  const out = [
+    `Remover ${node?.name ?? ''} do painel? A chave desta máquina deixa de valer e os backups guardados nela saem da lista (eles somem com a VPS).`,
+  ]
+  if (dropBackups || k === 0) {
+    out.push(
+      `${n === 1 ? 'O bot dela é apagado' : `Os ${n} bots dela são apagados`} do painel, com as variáveis, os zips e todos os backups guardados em outras máquinas (os de máquinas offline são apagados quando elas voltarem).`,
+    )
+  } else {
+    const d = n - k
+    if (d > 0) {
+      out.push(
+        `${d === 1 ? 'O bot sem backup em outra máquina é apagado' : `Os ${d} bots sem backup em outra máquina são apagados`} do painel, com as variáveis e os zips.`,
+      )
+    }
+    out.push(
+      `${k === 1 ? 'O bot que tem backup em outra máquina continua' : `Os ${k} bots que têm backup em outra máquina continuam`} no painel, sem máquina, com as variáveis e os backups: abra o bot e use Backups → Restaurar em outra máquina. Nenhum backup guardado em outra máquina é apagado.`,
+    )
+  }
+  out.push(
+    'Como a máquina está offline, nada é apagado nela: se a VPS voltar, os arquivos dos bots (e os bots que estavam ligados) podem continuar lá. Não dá para desfazer.',
+  )
+  return out
+}

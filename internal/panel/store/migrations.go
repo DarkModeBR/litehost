@@ -84,4 +84,8 @@ var migrations = []string{
 	ALTER TABLE bots ADD COLUMN site_slug TEXT NOT NULL DEFAULT '';
 	ALTER TABLE bots ADD COLUMN site_port INTEGER NOT NULL DEFAULT 0;
 	CREATE UNIQUE INDEX bots_site_slug ON bots(site_slug) WHERE site_slug <> '';`,
+	// removed_at: the machine was removed from the panel while some of its bots stayed (they
+	// have backups on other machines and can be restored elsewhere). Hidden from ListNodes,
+	// its token revoked; the row goes once no bot refers to it.
+	`ALTER TABLE nodes ADD COLUMN removed_at INTEGER NOT NULL DEFAULT 0;`,
 }

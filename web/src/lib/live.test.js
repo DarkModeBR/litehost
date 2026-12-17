@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest'
-import { nextDelay, applyEvent, delayAfterClose, bumpedNodes, onNodeUpdated, nodeRev, botJobs, onBotJob, panelBackup, onPanelBackup } from './live.js'
+import { nextDelay, applyEvent, delayAfterClose, bumpedNodes, onNodeUpdated, nodeRev, botJobs, onBotJob, panelBackup, onPanelBackup, clearRunning, seedJob } from './live.js'
 
 test('reconnect backoff doubles from 1 s up to a 15 s cap', () => {
   const seq = [1000]
@@ -135,4 +135,32 @@ test('onPanelBackup fires for new events only', () => {
   panelBackup.set({}) // cleared on logout: not an event
   off()
   expect(seen).toEqual(['running', 'failed'])
+})
+
+test('clearRunning drops jobs shown as running (their end may have been missed), keeps finished ones', () => {
+  const s = {
+    botJobs: {
+      a: { job: 'move', phase: 'running', message: 'Copiando…', bytes: 10 },
+      b: { job: 'backup', phase: 'done', message: 'Backup concluído.', bytes: 5 },
+    },
+    panelBackup: { phase: 'running', message: 'x', bytes: 1 },
+  }
+  expect(clearRunning(s).sort()).toEqual(['botJobs', 'panelBackup'])
+  expect(s.botJobs).toEqual({ b: { job: 'backup', phase: 'done', message: 'Backup concluído.', bytes: 5 } })
+  expect(s.panelBackup).toEqual({})
+  expect(clearRunning(s)).toEqual([])
+})
+
+test('seedJob shows a job the API reports running and drops one that ended', () => {
+  const s = { botJobs: {} }
+  expect(seedJob(s, 'a', 'restore')).toBe(true)
+  expect(s.botJobs.a).toEqual({ job: 'restore', phase: 'running', message: '', bytes: 0 })
+  s.botJobs.a.message = 'Copiando…'
+  expect(seedJob(s, 'a', 'restore')).toBe(false) // a live entry keeps its message
+  expect(s.botJobs.a.message).toBe('Copiando…')
+  expect(seedJob(s, 'a', '')).toBe(true)
+  expect(s.botJobs.a).toBeUndefined()
+  expect(seedJob(s, 'b', 'deploy')).toBe(false) // not a bot.job kind
+  s.botJobs.c = { job: 'backup', phase: 'failed', message: 'x', bytes: 0 }
+  expect(seedJob(s, 'c', '')).toBe(false) // a finished entry stays (its toast already ran)
 })

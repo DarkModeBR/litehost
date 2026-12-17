@@ -1,7 +1,7 @@
 <script>
   import { onMount, untrack } from 'svelte'
   import { api } from '../lib/api.js'
-  import { botStatus, botJobs, nodeOnline, metrics, connected, primeBots, primeNodes, onBotJob, onNodeUpdated } from '../lib/live.js'
+  import { botStatus, botJobs, nodeOnline, metrics, connected, primeBots, primeNodes, onBotJob, onNodeUpdated, seedBotJob } from '../lib/live.js'
   import { displayStatus, formatMB, formatPercent, languageIcon, languageLabel, statusTone } from '../lib/format.js'
   import { toast } from '../lib/toast.js'
   import StatusBadge from '../components/StatusBadge.svelte'
@@ -44,6 +44,7 @@
       const [b, nodes] = await Promise.all([api('GET', `/api/bots/${id}`), api('GET', '/api/nodes')])
       primeNodes(nodes)
       primeBots([b])
+      seedBotJob(b.id, b.job ?? '')
       bot = b
       node = nodes.find((n) => n.id === b.nodeId) ?? null
       loadError = ''
@@ -223,7 +224,11 @@
               <dt>Máquina</dt>
               <dd class="machine">
                 {#if node}<NodeMark {node} size="xs" />{/if}
-                <a href="#/machines">{node?.name || bot.nodeName || '—'}</a>
+                {#if bot.nodeRemoved}
+                  <span class="muted">Máquina removida</span>
+                {:else}
+                  <a href="#/machines">{node?.name || bot.nodeName || '—'}</a>
+                {/if}
               </dd>
             </div>
             <div><dt>Linguagem</dt><dd>{languageLabel(bot.language)}</dd></div>
@@ -264,11 +269,27 @@
           <i class="bi bi-cloud-arrow-up" aria-hidden="true"></i>Atualizar (novo zip)
         </button>
         <span class="spacer" aria-hidden="true"></span>
-        <button class="btn" type="button" disabled={!!job} title={job ? `${jobLabel(job.job)} em andamento` : 'Levar o bot e os dados para outra máquina'} onclick={() => (moveOpen = true)}>
+        <button class="btn" type="button" disabled={!!job || bot.nodeRemoved} title={job ? `${jobLabel(job.job)} em andamento` : bot.nodeRemoved ? 'A máquina deste bot foi removida: restaure um backup em outra máquina' : 'Levar o bot e os dados para outra máquina'} onclick={() => (moveOpen = true)}>
           <i class="bi bi-arrow-left-right" aria-hidden="true"></i>Mover
         </button>
       </div>
     </header>
+
+    {#if bot.nodeRemoved}
+      <div class="removed panel" role="note">
+        <i class="bi bi-life-preserver" aria-hidden="true"></i>
+        <div>
+          <strong>A máquina deste bot foi removida do painel.</strong>
+          <p>
+            O bot continua aqui, com as variáveis e os backups, para você trazê-lo de volta: na aba Backups, use
+            Restaurar e escolha outra máquina. Se não precisar mais dele, apague-o em Configurações.
+          </p>
+        </div>
+        <button class="btn btn-sm" type="button" onclick={() => selectTab('backups')}>
+          <i class="bi bi-shield-check" aria-hidden="true"></i>Ver backups
+        </button>
+      </div>
+    {/if}
 
     <div class="tabs" role="tablist" aria-label="Seções do bot" tabindex="-1" onkeydown={onTabKey}>
       {#each TABS as t (t.id)}
@@ -322,6 +343,27 @@
 </section>
 
 <style>
+  .removed {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 14px 16px;
+    border-color: rgb(245 158 11 / 0.3);
+    font-size: 0.875rem;
+  }
+  .removed > .bi {
+    margin-top: 2px;
+    color: var(--warn-ink);
+    font-size: 1.05rem;
+  }
+  .removed > div {
+    flex: 1;
+    min-width: 0;
+  }
+  .removed p {
+    margin-top: 2px;
+    color: var(--muted);
+  }
   .head {
     display: grid;
     grid-template-columns: minmax(0, 1.4fr) minmax(220px, 1fr);

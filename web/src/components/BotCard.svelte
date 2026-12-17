@@ -46,7 +46,7 @@
   <div class="where">
     <span class="machine">
       <NodeMark node={node ?? {}} size="xs" />
-      <span class="v">{node?.name || bot.nodeName || '—'}</span>
+      <span class="v">{bot.nodeRemoved ? 'Máquina removida' : node?.name || bot.nodeName || '—'}</span>
     </span>
     <span class="cpu num"><i class="bi bi-cpu" aria-hidden="true"></i>{live && metric ? formatPercent(metric.cpuPercent) : '—'}</span>
   </div>

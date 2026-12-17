@@ -141,7 +141,7 @@ func (e *env) agent(m machine, diskFreeGB float64, bots ...protocol.BotState) *f
 	e.t.Cleanup(a.Close)
 	f.a = a
 	a.Handle(f.handle)
-	if err := a.Hello(protocol.Hello{TotalMB: 1004, Bots: bots}); err != nil {
+	if err := a.Hello(protocol.Hello{TotalMB: 1004, Bots: bots, Caps: protocol.AgentCaps()}); err != nil {
 		e.t.Fatal(err)
 	}
 	waitFor(e.t, "agent online", func() bool { return e.h.Online(m.node.ID) })
@@ -1138,4 +1138,30 @@ func (f *fakeAgent) setStored(id string, data []byte) {
 	f.mu.Lock()
 	f.stored[id] = data
 	f.mu.Unlock()
+}
+
+// A backup being downloaded is not removed with the rest of a deleted bot's backups: it is
+// marked deleting, and the holder drops it when it next connects.
+func TestDeleteAllForBotSkipsProtected(t *testing.T) {
+	e := newEnv(t)
+	src, on := e.machine("origem", "c1"), e.machine("guarda", "c2")
+	b := e.bot("abcd1234", src.node.ID)
+	fon := e.agent(on, 50)
+	e.okBackup("00000000000000a1", b.ID, on.node.ID, store.BackupAuto, time.Hour)
+	e.okBackup("00000000000000a2", b.ID, on.node.ID, store.BackupAuto, 2*time.Hour)
+	release := e.svc.Protect("00000000000000a2")
+	defer release()
+	if err := e.svc.DeleteAllForBot(context.Background(), b.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, deletes, _ := fon.snapshot()
+	if len(deletes) != 1 || deletes[0].All || len(deletes[0].BackupIDs) != 1 || deletes[0].BackupIDs[0] != "00000000000000a1" {
+		t.Fatalf("%+v", deletes)
+	}
+	if _, err := e.st.GetBackup("00000000000000a1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatal("unprotected record kept")
+	}
+	if g, _ := e.st.GetBackup("00000000000000a2"); g.Status != store.BackupDeleting {
+		t.Fatalf("protected: %+v", g)
+	}
 }

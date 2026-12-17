@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,7 +39,7 @@ func TestRollbackRunsUpdateWithOldVersion(t *testing.T) {
 	}
 	old, _ := f.promoteFiles("abcd1234", nodeZip)
 	cur, _ := f.promoteFiles("abcd1234", map[string]string{"package.json": "{}", "index.js": "// v2"})
-	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004})
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004, Caps: protocol.AgentCaps()})
 	got := make(chan protocol.DeployReq, 1)
 	a.Handle(func(env protocol.Envelope) (any, error) {
 		if env.Type == protocol.TypeDeploy {
@@ -84,7 +85,7 @@ func TestRollbackAgentErrorKeepsCurrent(t *testing.T) {
 	f.addBot("abcd1234", f.node.ID)
 	old, _ := f.promoteFiles("abcd1234", nodeZip)
 	cur, _ := f.promoteFiles("abcd1234", map[string]string{"package.json": "{}", "index.js": "// v2"})
-	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004})
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004, Caps: protocol.AgentCaps()})
 	a.Handle(func(env protocol.Envelope) (any, error) { return nil, http.ErrAbortHandler })
 	f.login()
 	before, _ := f.st.GetBot("abcd1234")
@@ -133,7 +134,7 @@ func TestRollbackConflictsWithRunningJob(t *testing.T) {
 	f.addBot("abcd1234", f.node.ID)
 	old, _ := f.promoteFiles("abcd1234", nodeZip)
 	f.promoteFiles("abcd1234", map[string]string{"package.json": "{}", "index.js": "// v2"})
-	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004})
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004, Caps: protocol.AgentCaps()})
 	okAgent(a)
 	f.login()
 	unlock, ok := j.TryLock("abcd1234", "backup")
@@ -165,7 +166,7 @@ func TestRollbackConflictsWithRunningJob(t *testing.T) {
 func TestUpdateKeepsOnlyThreeVersions(t *testing.T) {
 	f := setup(t, 1<<20)
 	f.addBot("abcd1234", f.node.ID)
-	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004})
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004, Caps: protocol.AgentCaps()})
 	okAgent(a)
 	f.login()
 	for i := 0; i < 4; i++ {
@@ -185,7 +186,7 @@ func TestPreviewVersion(t *testing.T) {
 	f.addBot("abcd1234", f.node.ID)
 	old, _ := f.promoteFiles("abcd1234", map[string]string{"package.json": "{}", "index.js": "", "data.db": ""})
 	f.promoteFiles("abcd1234", nodeZip)
-	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004})
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004, Caps: protocol.AgentCaps()})
 	got := make(chan protocol.PreviewUpdateReq, 1)
 	a.Handle(func(env protocol.Envelope) (any, error) {
 		var req protocol.PreviewUpdateReq
@@ -249,7 +250,7 @@ func TestVersionWithoutZipIsUnavailable(t *testing.T) {
 	if err := os.Remove(f.up.VersionPath("abcd1234", old.ID)); err != nil {
 		t.Fatal(err)
 	}
-	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004})
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004, Caps: protocol.AgentCaps()})
 	calls := 0
 	a.Handle(func(env protocol.Envelope) (any, error) { calls++; return struct{}{}, nil })
 	f.login()
@@ -278,5 +279,35 @@ func TestVersionWithoutZipIsUnavailable(t *testing.T) {
 	}
 	if c, _ := f.st.CurrentVersion("abcd1234"); c.ID != cur.ID {
 		t.Fatalf("current changed: %+v", c)
+	}
+}
+
+// An agent from before v0.3 ignores the versionId of a deploy or preview and uses the current
+// zip: a rollback or preview on its machine is refused, nothing is sent to it, and the chosen
+// version does not become current.
+func TestRollbackRefusedOnOldAgent(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.addBot("abcd1234", f.node.ID)
+	old, _ := f.promoteFiles("abcd1234", nodeZip)
+	cur, _ := f.promoteFiles("abcd1234", map[string]string{"package.json": "{}", "index.js": "// v2"})
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004, AgentVersion: "0.2.0"}) // no caps
+	var calls atomic.Int32
+	a.Handle(func(env protocol.Envelope) (any, error) { calls.Add(1); return struct{}{}, nil })
+	f.login()
+	before, _ := f.st.GetBot("abcd1234")
+	for _, op := range []string{"preview", "apply"} {
+		r := f.doJSON("POST", "/api/bots/abcd1234/versions/"+old.ID+"/"+op, map[string]any{})
+		if r.code != http.StatusConflict || r.errMsg(t) != protocol.MsgOldAgent {
+			t.Fatalf("%s: %d %s", op, r.code, r.body)
+		}
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("agent called %d times", n)
+	}
+	if c, _ := f.st.CurrentVersion("abcd1234"); c.ID != cur.ID {
+		t.Fatalf("current changed: %+v", c)
+	}
+	if b, _ := f.st.GetBot("abcd1234"); b.Status != before.Status {
+		t.Fatalf("status %q", b.Status)
 	}
 }

@@ -70,6 +70,12 @@ describe('restoreNotes', () => {
     expect(t).toMatch(/offline/)
     expect(t).toMatch(/apagada sozinha/)
   })
+  test('elsewhere with the machine removed from the panel: recreated there, no old copy to wait for', () => {
+    const t = restoreNotes({ same: false, currentOnline: false, targetName: 'Nova', when, removed: true }).map((n) => n.text).join(' ')
+    expect(t).toMatch(/removida do painel/)
+    expect(t).toContain('Nova')
+    expect(t).not.toMatch(/apagada sozinha/)
+  })
   test('every note has an icon', () => {
     for (const n of restoreNotes({ same: true, currentOnline: true, targetName: 'A', when })) expect(n.icon).toMatch(/^bi-/)
     for (const n of moveNotes()) expect(n.icon).toMatch(/^bi-/)

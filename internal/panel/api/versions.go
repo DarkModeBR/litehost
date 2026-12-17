@@ -84,10 +84,20 @@ func (s *server) loadVersion(w http.ResponseWriter, r *http.Request) (store.Bot,
 
 const msgVersionNotFound = "Versão não encontrada."
 
+// oldAgent answers 409 when the bot's machine is online with an agent that does not honour a
+// deploy's or preview's versionId (it would silently use the current zip instead).
+func (s *server) oldAgent(w http.ResponseWriter, b store.Bot) bool {
+	if s.hub.Online(b.NodeID) && !s.hub.Supports(b.NodeID, protocol.CapVersions) {
+		writeError(w, http.StatusConflict, protocol.MsgOldAgent)
+		return true
+	}
+	return false
+}
+
 // previewVersion answers what POST /update/preview answers, for a stored version.
 func (s *server) previewVersion(w http.ResponseWriter, r *http.Request) {
 	b, v, ok := s.loadVersion(w, r)
-	if !ok {
+	if !ok || s.oldAgent(w, b) {
 		return
 	}
 	l, err := s.up.OpenVersion(b.ID, v.ID)
@@ -144,6 +154,9 @@ func (s *server) applyVersion(w http.ResponseWriter, r *http.Request) {
 	defer unlock()
 	if !s.hub.Online(b.NodeID) {
 		writeError(w, http.StatusServiceUnavailable, msgOffline)
+		return
+	}
+	if s.oldAgent(w, b) {
 		return
 	}
 	if !s.versionAvailable(b.ID, v.ID) {

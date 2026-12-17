@@ -81,6 +81,7 @@ type agentConn struct {
 	cancel context.CancelFunc
 	out    chan protocol.Envelope
 	owned  map[string]ownEntry // bot ownership cache; reader goroutine only
+	caps   map[string]bool     // the hello's capabilities; set before register, read-only after
 }
 
 type pendingCall struct {
@@ -174,6 +175,10 @@ func (h *Hub) ServeAgent(w http.ResponseWriter, r *http.Request) {
 		slog.Warn("agente não enviou hello", "node", node.ID, "error", err.Error())
 		_ = conn.Close(websocket.StatusPolicyViolation, "hello esperado")
 		return
+	}
+	ac.caps = make(map[string]bool, len(hello.Caps))
+	for _, c := range hello.Caps {
+		ac.caps[c] = true
 	}
 	go h.agentWriter(ac)
 	go pinger(ctx, cancel, conn)
@@ -793,6 +798,15 @@ func (h *Hub) Online(nodeID string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.agents[nodeID] != nil
+}
+
+// Supports reports whether the node's live agent announced capability c in its hello
+// (protocol.Cap*). It is false while the node is offline.
+func (h *Hub) Supports(nodeID, c string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	ac := h.agents[nodeID]
+	return ac != nil && ac.caps[c]
 }
 
 // LatestMetrics returns the last metrics sample of a connected node.

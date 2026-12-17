@@ -67,6 +67,7 @@ type Service struct {
 
 	// test hooks
 	online      func(nodeID string) bool
+	caps        func(nodeID, c string) bool
 	free        func(nodeID string) (int64, bool)
 	stall       time.Duration
 	confirmWait time.Duration
@@ -423,12 +424,20 @@ func (s *Service) watch(ctx context.Context, cancel context.CancelCauseFunc, las
 	}
 }
 
+// msgOldHolder / msgOldTarget: the holder's or the target's agent is from before v0.3.
+const (
+	msgOldHolder = "Atualize o agente da máquina que guarda o backup para usar esta função."
+	msgOldTarget = "Atualize o agente da máquina de destino para usar esta função."
+)
+
 func sourceErr(err error) error {
 	switch {
 	case errors.Is(err, hub.ErrNodeOffline):
 		return ErrBotOffline
 	case errors.Is(err, hub.ErrTimeout):
 		return errors.New("A máquina do bot não respondeu a tempo.")
+	case protocol.IsUnknownCommand(err.Error()):
+		return errors.New(protocol.MsgOldAgent)
 	}
 	return err
 }
@@ -439,8 +448,21 @@ func holderErr(err error) error {
 		return errors.New("A máquina que guarda o backup ficou offline.")
 	case errors.Is(err, hub.ErrTimeout):
 		return errors.New("A máquina que guarda o backup não respondeu a tempo.")
+	case protocol.IsUnknownCommand(err.Error()):
+		return errors.New(msgOldHolder)
 	}
 	return err
+}
+
+// tooOld reports whether nodeID is online with an agent from before v0.3 (no backups).
+func (s *Service) tooOld(nodeID string) bool {
+	if !s.isOnline(nodeID) {
+		return false
+	}
+	if s.caps != nil {
+		return !s.caps(nodeID, protocol.CapBackups)
+	}
+	return !s.Hub.Supports(nodeID, protocol.CapBackups)
 }
 
 // message is the pt-BR text recorded for a failed backup.
@@ -580,8 +602,10 @@ func (s *Service) Delete(ctx context.Context, botID, backupID string) (pending b
 }
 
 // DeleteAllForBot removes every backup of a bot (the bot is being deleted). Holders that are
-// offline get the bot's backups marked deleting. The caller holds the bot's job lock or the
-// bot is already gone.
+// offline get the bot's backups marked deleting. A protected backup (being downloaded) is
+// not removed now: it is marked deleting too, and its holder drops it (with every other copy
+// of the gone bot) when it next connects. The caller holds the bot's job lock or the bot is
+// already gone.
 func (s *Service) DeleteAllForBot(ctx context.Context, botID string) error {
 	list, err := s.St.ListBackups(botID)
 	if err != nil {
@@ -592,16 +616,41 @@ func (s *Service) DeleteAllForBot(ctx context.Context, botID string) error {
 		byNode[b.NodeID] = append(byNode[b.NodeID], b)
 	}
 	for nodeID, bs := range byNode {
+		var free, held []store.Backup
+		for _, b := range bs {
+			if s.isProtected(b.ID) {
+				held = append(held, b)
+			} else {
+				free = append(free, b)
+			}
+		}
 		gone := nodeID == ""
-		if !gone && s.isOnline(nodeID) {
-			cerr := s.Hub.Call(ctx, nodeID, protocol.TypeBackupDelete, protocol.BackupDeleteReq{BotID: botID, All: true}, nil)
+		if !gone && s.isOnline(nodeID) && len(free) > 0 {
+			req := protocol.BackupDeleteReq{BotID: botID, All: true}
+			if len(held) > 0 {
+				req = protocol.BackupDeleteReq{BotID: botID}
+				for _, b := range free {
+					req.BackupIDs = append(req.BackupIDs, b.ID)
+				}
+			}
+			cerr := s.Hub.Call(ctx, nodeID, protocol.TypeBackupDelete, req, nil)
 			if cerr != nil {
 				slog.Warn("falha ao apagar backups do bot", "node", nodeID, "bot", botID, "error", cerr.Error())
 			}
 			gone = cerr == nil
 		}
-		for _, b := range bs {
+		for _, b := range free {
 			if gone {
+				err = s.St.DeleteBackupRecord(b.ID)
+			} else {
+				err = s.St.MarkBackupDeleting(b.ID)
+			}
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		}
+		for _, b := range held {
+			if nodeID == "" {
 				err = s.St.DeleteBackupRecord(b.ID)
 			} else {
 				err = s.St.MarkBackupDeleting(b.ID)

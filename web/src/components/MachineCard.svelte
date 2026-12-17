@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import { api } from '../lib/api.js'
   import { formatDate, formatGB, formatMB, formatPercent, since } from '../lib/format.js'
+  import { removalText } from '../lib/nodes.js'
   import NodeMark from './NodeMark.svelte'
   import CopyText from './CopyText.svelte'
   import UsageBar from './UsageBar.svelte'
@@ -13,6 +14,7 @@
   let busy = $state(false)
   let error = $state('')
   let typed = $state('')
+  let dropBackups = $state(false) // also delete the bots' backups kept on other machines (off by default)
   let now = $state(Date.now())
 
   onMount(() => {
@@ -23,6 +25,8 @@
   const totalMB = $derived(m?.memTotalMb || node.totalMb)
   // A machine that is gone can be removed together with its bots (R28; offline only).
   const withBots = $derived(!online && node.botCount > 0)
+  // Bots of this machine with a backup on another one: kept by default, restorable elsewhere.
+  const backedUp = $derived(Math.min(node.botCount, node.backedUpBots || 0))
   // lastSeen is stamped when the agent connects and when it drops.
   const seen = $derived(since(node.lastSeen, now))
 
@@ -31,7 +35,7 @@
     busy = true
     error = ''
     try {
-      await api('DELETE', `/api/nodes/${node.id}${withBots ? '?withBots=1' : ''}`)
+      await api('DELETE', `/api/nodes/${node.id}${withBots ? `?withBots=1${dropBackups ? '&dropBackups=1' : ''}` : ''}`)
       ondeleted?.()
     } catch (e) {
       error = e.message
@@ -136,7 +140,7 @@
       <i class="bi bi-pencil" aria-hidden="true"></i>Editar
     </button>
     {#if !confirming}
-      <button class="btn btn-ghost btn-sm remove" type="button" onclick={() => { confirming = true; error = ''; typed = '' }}>
+      <button class="btn btn-ghost btn-sm remove" type="button" onclick={() => { confirming = true; error = ''; typed = ''; dropBackups = false }}>
         <i class="bi bi-trash3" aria-hidden="true"></i>{withBots ? 'Remover máquina e seus bots' : 'Remover'}
       </button>
     {/if}
@@ -145,12 +149,15 @@
   {#if confirming}
     <div class="confirm" role="group" aria-label="Confirmar remoção">
       {#if withBots}
-        <p>
-          Remover <strong>{node.name}</strong> e {node.botCount === 1 ? 'o bot dela' : `os ${node.botCount} bots dela`} do
-          painel? A chave desta máquina deixa de valer e os bots, as variáveis e os zips somem daqui. Como a máquina
-          está offline, nada é apagado nela: se a VPS voltar, os arquivos dos bots (e os bots que estavam ligados)
-          podem continuar lá. Não dá para desfazer.
-        </p>
+        {#each removalText(node, dropBackups) as text, i (i)}
+          <p>{text}</p>
+        {/each}
+        {#if backedUp > 0}
+          <label class="check">
+            <input type="checkbox" bind:checked={dropBackups} disabled={busy} />
+            <span>Apagar também os backups desses bots (guardados em outras máquinas)</span>
+          </label>
+        {/if}
         <label class="typed">
           <span>Digite <strong class="exact">{node.name}</strong> para confirmar</span>
           <input class="input" autocomplete="off" spellcheck="false" bind:value={typed} disabled={busy} />
@@ -343,6 +350,15 @@
   .typed {
     display: grid;
     gap: 6px;
+  }
+  .check {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    cursor: pointer;
+  }
+  .check input {
+    margin-top: 3px;
   }
   .exact {
     font-family: var(--mono);
