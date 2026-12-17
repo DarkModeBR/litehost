@@ -345,7 +345,8 @@ func (d *Deployer) prepareUpdate(id, app string) (oldM, current Manifest, err er
 		return nil, nil, err
 	}
 	staging := d.Lay.PrevManifestPath(id) + ".next"
-	if err = oldM.Save(staging); err != nil {
+	// Only entries still present and unchanged are code that prev/ holds.
+	if err = NextManifest(oldM, current, nil).Save(staging); err != nil {
 		return nil, nil, err
 	}
 	defer os.Remove(staging)

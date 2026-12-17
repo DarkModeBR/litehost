@@ -539,3 +539,27 @@ func TestRestoreKeepsData(t *testing.T) {
 		}
 	}
 }
+
+func TestRestoreAfterBotDeletedAndModifiedCode(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	e.zip = mkZip(t, map[string]string{"index.js": "v1", "package.json": "{}", "config.json": "orig"})
+	if err := e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(true), Mode: "create"}); err != nil {
+		t.Fatal(err)
+	}
+	app := e.lay.AppDir(tid)
+	os.Remove(filepath.Join(app, "package.json"))
+	os.WriteFile(filepath.Join(app, "config.json"), []byte("bot-edit"), 0o644)
+	e.zip = mkZip(t, map[string]string{"index.js": "v2", "package.json": "{}", "config.json": "orig"})
+	if err := e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(true), Mode: "update"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.d.Restore(context.Background(), tid); err != nil {
+		t.Fatal(err)
+	}
+	if rd(t, filepath.Join(app, "index.js")) != "v1" {
+		t.Fatal("code not restored")
+	}
+	if rd(t, filepath.Join(app, "config.json")) != "bot-edit" {
+		t.Fatal("bot data overwritten")
+	}
+}

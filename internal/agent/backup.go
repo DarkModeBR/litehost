@@ -33,13 +33,25 @@ func Backup(appDir, prevDir string) error {
 		os.RemoveAll(tmp)
 		return err
 	}
-	if err := os.RemoveAll(prevDir); err != nil {
+	// Swap: move the old prev aside, put the new one in place, then drop the
+	// old one. A failure puts the old rollback point back.
+	aside := ""
+	if _, err := os.Lstat(prevDir); err == nil {
+		aside = prevDir + ".old-" + filepath.Base(tmp)[len(filepath.Base(prevDir))+5:]
+		if err := os.Rename(prevDir, aside); err != nil {
+			os.RemoveAll(tmp)
+			return err
+		}
+	}
+	if err := os.Rename(tmp, prevDir); err != nil {
+		if aside != "" {
+			_ = os.Rename(aside, prevDir)
+		}
 		os.RemoveAll(tmp)
 		return err
 	}
-	if err := os.Rename(tmp, prevDir); err != nil {
-		os.RemoveAll(tmp)
-		return err
+	if aside != "" {
+		_ = os.RemoveAll(aside)
 	}
 	return nil
 }

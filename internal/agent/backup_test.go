@@ -182,3 +182,19 @@ func TestRestoreCodeMissingPrevFileLeavesAppUntouched(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 }
+
+func TestBackupSwapLeavesNoAside(t *testing.T) {
+	root := t.TempDir()
+	app, prev := filepath.Join(root, "app"), filepath.Join(root, "prev")
+	write(t, prev, "old.js", "o")
+	write(t, app, "a.js", "a")
+	if err := Backup(app, prev); err != nil {
+		t.Fatal(err)
+	}
+	if exists(prev, "old.js") || !exists(prev, "a.js") {
+		t.Error("prev not replaced")
+	}
+	if m, _ := filepath.Glob(prev + ".old-*"); len(m) != 0 {
+		t.Errorf("aside left: %v", m)
+	}
+}
