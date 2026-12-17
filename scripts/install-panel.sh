@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # LiteHost: instala (ou atualiza) o painel nesta máquina (Ubuntu 22.04).
-# Uso: curl -fsSL https://raw.githubusercontent.com/<seu-usuario>/<repo>/main/scripts/install-panel.sh | sudo bash
+# Uso: curl -fsSL https://raw.githubusercontent.com/DarkModeBR/litehost/main/scripts/install-panel.sh | sudo bash
 set -euo pipefail
 
-REPO="${LITEHOST_REPO:-__LITEHOST_REPO__}"
+REPO="${LITEHOST_REPO:-DarkModeBR/litehost}"
 
 # Tudo dentro de main(), chamado na última linha: um download cortado não executa nada.
 main() {

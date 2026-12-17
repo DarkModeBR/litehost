@@ -32,10 +32,10 @@ A Oracle bloqueia as portas por padrão. Sem isso o certificado HTTPS não é em
 
 ## 3. Rodar o comando de instalação
 
-Conecte na VPS principal por SSH e rode (troque `<seu-usuario>/<repo>` pelo repositório do LiteHost no GitHub):
+Conecte na VPS principal por SSH e rode:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/<seu-usuario>/<repo>/main/scripts/install-panel.sh | sudo LITEHOST_REPO=<seu-usuario>/<repo> bash
+curl -fsSL https://raw.githubusercontent.com/DarkModeBR/litehost/main/scripts/install-panel.sh | sudo bash
 ```
 
 O instalador vai perguntar:
