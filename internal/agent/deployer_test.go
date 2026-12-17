@@ -527,6 +527,16 @@ func TestStartStopSetEnvSetConfig(t *testing.T) {
 	if rd(t, e.lay.EnvPath(tid)) != "A=\"1\"\n" || e.called("systemctl restart") != n+1 {
 		t.Fatal("setenv")
 	}
+	// WriteEnv (a bot site's PORT): the file only, the panel offers the restart.
+	if err := e.d.WriteEnv(ctx, tid, map[string]string{"A": "1", "PORT": "3000"}); err != nil {
+		t.Fatal(err)
+	}
+	if rd(t, e.lay.EnvPath(tid)) != "A=\"1\"\nPORT=\"3000\"\n" || e.called("systemctl restart") != n+1 {
+		t.Fatal("writeenv restarted the bot or wrote the wrong file")
+	}
+	if err := e.d.WriteEnv(ctx, "zzzz9999", nil); err == nil {
+		t.Fatal("writeenv for an unknown bot")
+	}
 	s := spec(false) // incoming Enabled must be ignored
 	s.MemoryMB = 256
 	if err := e.d.SetConfig(ctx, s); err != nil {

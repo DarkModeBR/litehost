@@ -811,6 +811,20 @@ func (d *Deployer) SetEnv(ctx context.Context, id string, env map[string]string)
 	return d.restartIfRunning(id)
 }
 
+// WriteEnv rewrites the env file only: the bot gets it at its next start (the panel offers
+// the restart, e.g. after a bot site's PORT changed).
+func (d *Deployer) WriteEnv(ctx context.Context, id string, env map[string]string) error {
+	unlock, err := d.begin(id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if _, ok := d.State.Get(id); !ok {
+		return errNoBot
+	}
+	return d.writeEnv(id, env)
+}
+
 // SetConfig rewrites the unit and restarts the bot if it is running.
 func (d *Deployer) SetConfig(ctx context.Context, spec protocol.BotSpec) error {
 	unlock, err := d.begin(spec.ID)

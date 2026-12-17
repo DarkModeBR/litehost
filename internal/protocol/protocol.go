@@ -266,6 +266,22 @@ type FileArgs struct {
 	Path string `json:"path"`
 }
 
+// TCPArgs are the args of TunnelTCP: the port (MinSitePort–MaxSitePort) the bot's own web
+// server listens on at 127.0.0.1. The tunnel is a plain byte stream (websocket.NetConn on
+// both ends): the panel's HTTP proxy speaks HTTP/1.1 (and upgraded WebSockets) through it.
+type TCPArgs struct {
+	Port int `json:"port"`
+}
+
+// The ports a bot site may use.
+const (
+	MinSitePort = 1024
+	MaxSitePort = 65535
+)
+
+// ValidSitePort reports whether p is a port a bot site may use.
+func ValidSitePort(p int) bool { return p >= MinSitePort && p <= MaxSitePort }
+
 type BotRef struct {
 	BotID string `json:"botId"`
 }
@@ -290,6 +306,9 @@ type PreviewUpdateResp struct {
 type SetEnvReq struct {
 	BotID string            `json:"botId"`
 	Env   map[string]string `json:"env"`
+	// NoRestart: only rewrite the env file (the panel then offers a restart); without it a
+	// running bot is restarted. Older agents ignore it and restart.
+	NoRestart bool `json:"noRestart,omitempty"`
 }
 
 type SetConfigReq struct {

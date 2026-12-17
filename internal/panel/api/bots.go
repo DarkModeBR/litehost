@@ -67,7 +67,8 @@ type botView struct {
 	UpdatedAt     time.Time          `json:"updatedAt"`
 	// CodeRestoredAt (single-bot responses only): when the backup whose code the bot runs was
 	// made, if that code matches none of the kept versions (unix s; absent otherwise).
-	CodeRestoredAt int64 `json:"codeRestoredAt,omitempty"`
+	CodeRestoredAt int64    `json:"codeRestoredAt,omitempty"`
+	Site           siteView `json:"site"`
 }
 
 func (s *server) viewBot(b store.Bot, nodeNames map[string]string) botView {
@@ -77,7 +78,7 @@ func (s *server) viewBot(b store.Bot, nodeNames map[string]string) botView {
 	}
 	return botView{ID: b.ID, Name: b.Name, NodeID: b.NodeID, NodeName: nodeNames[b.NodeID], Language: b.Language,
 		Entry: b.Entry, MemoryMB: b.MemoryMB, Enabled: b.Enabled, Status: b.Status, DisplayStatus: ds,
-		CreatedAt: b.CreatedAt, UpdatedAt: b.UpdatedAt}
+		CreatedAt: b.CreatedAt, UpdatedAt: b.UpdatedAt, Site: s.viewSite(b.Site)}
 }
 
 func (s *server) nodeNames() (map[string]string, error) {
@@ -438,7 +439,7 @@ func (s *server) createBot(w http.ResponseWriter, r *http.Request) {
 	}
 	s.hub.ClearInstallLog(b.ID)
 	err := s.hub.Call(callCtx(r), b.NodeID, protocol.TypeDeploy,
-		protocol.DeployReq{Spec: specOf(b), Env: req.Env, Mode: "create"}, nil)
+		protocol.DeployReq{Spec: specOf(b), Env: store.WithSitePort(req.Env, b), Mode: "create"}, nil)
 	if err != nil {
 		// The machine may have begun the bot (e.g. the call timed out): its copy is
 		// tombstoned before the record goes, and deleted now or when the machine reconnects.
@@ -681,7 +682,8 @@ func (s *server) putEnv(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer unlock()
-	if err := s.hub.Call(callCtx(r), b.NodeID, protocol.TypeSetEnv, protocol.SetEnvReq{BotID: b.ID, Env: env}, nil); err != nil {
+	// The bot's site, when on, sets PORT; the user's own value stays stored for when it is off.
+	if err := s.hub.Call(callCtx(r), b.NodeID, protocol.TypeSetEnv, protocol.SetEnvReq{BotID: b.ID, Env: store.WithSitePort(env, b)}, nil); err != nil {
 		callError(w, r, err)
 		return
 	}
@@ -767,7 +769,7 @@ func (s *server) updateBot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, msgOffline)
 		return
 	}
-	env, err := s.st.GetEnv(b.ID)
+	env, err := s.st.AgentEnv(b)
 	if err != nil {
 		internalError(w, r, err)
 		return

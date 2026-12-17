@@ -15,7 +15,10 @@ import (
 )
 
 const (
-	maxTunnels        = 72
+	maxTunnels = 72
+	// maxTCPTunnels bounds the bot-site connections (tcp tunnels) apart from the others, so a
+	// busy site can never take the slots a backup, restore or file transfer needs.
+	maxTCPTunnels     = 512
 	tunnelDialTimeout = 15 * time.Second
 )
 
@@ -42,10 +45,17 @@ func (c *Client) tunnelHandler(kind string) TunnelHandler {
 	return c.tunnels[kind]
 }
 
-// tunnelSlots is the semaphore bounding concurrent tunnels.
-func (c *Client) tunnelSlots() chan struct{} {
+// tunnelSlots is the semaphore bounding concurrent tunnels of kind: tcp tunnels (bot sites)
+// have their own.
+func (c *Client) tunnelSlots(kind string) chan struct{} {
 	c.tunMu.Lock()
 	defer c.tunMu.Unlock()
+	if kind == protocol.TunnelTCP {
+		if c.tcpSem == nil {
+			c.tcpSem = make(chan struct{}, maxTCPTunnels)
+		}
+		return c.tcpSem
+	}
 	if c.tunSem == nil {
 		c.tunSem = make(chan struct{}, maxTunnels)
 	}
@@ -68,7 +78,7 @@ func (c *Client) openTunnel(env protocol.Envelope) (any, error) {
 }
 
 func (c *Client) runTunnel(ctx context.Context, req protocol.TunnelOpenReq, h TunnelHandler) {
-	slots := c.tunnelSlots()
+	slots := c.tunnelSlots(req.Kind)
 	acquired := false
 	select {
 	case slots <- struct{}{}:

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -35,11 +36,15 @@ type Bot struct {
 	Status           protocol.BotStatus
 	CreatedAt        time.Time
 	UpdatedAt        time.Time
+	Site             Site // the bot's own web server, published on a subdomain (SetBotSite)
 }
 
 type Store struct {
 	db  *sql.DB
 	box *secret.Box
+
+	hookMu sync.Mutex
+	hooks  []func() // OnBotsChanged
 }
 
 // Open opens (creating if needed) the database and runs migrations.
@@ -225,19 +230,21 @@ func (s *Store) DeleteNode(id string) error {
 
 // ---- bots ----
 
-const botCols = `id, name, node_id, language, entry, memory_mb, enabled, status, created_at, updated_at`
+const botCols = `id, name, node_id, language, entry, memory_mb, enabled, status, created_at, updated_at, site_enabled, site_slug, site_port`
 
 func scanBot(r scanner) (Bot, error) {
 	var b Bot
-	var en int
+	var en, siteOn int
 	var created, updated int64
-	if err := r.Scan(&b.ID, &b.Name, &b.NodeID, &b.Language, &b.Entry, &b.MemoryMB, &en, &b.Status, &created, &updated); err != nil {
+	if err := r.Scan(&b.ID, &b.Name, &b.NodeID, &b.Language, &b.Entry, &b.MemoryMB, &en, &b.Status, &created, &updated,
+		&siteOn, &b.Site.Slug, &b.Site.Port); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Bot{}, ErrNotFound
 		}
 		return Bot{}, err
 	}
 	b.Enabled = en != 0
+	b.Site.Enabled = siteOn != 0
 	b.CreatedAt, b.UpdatedAt = fromTS(created), fromTS(updated)
 	return b, nil
 }
@@ -255,8 +262,12 @@ func (s *Store) CreateBot(b Bot) error {
 	if status == "" {
 		status = protocol.StatusStopped
 	}
-	_, err := s.db.Exec(`INSERT INTO bots(`+botCols+`) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-		b.ID, b.Name, b.NodeID, string(b.Language), b.Entry, b.MemoryMB, b2i(b.Enabled), string(status), now, now)
+	_, err := s.db.Exec(`INSERT INTO bots(`+botCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		b.ID, b.Name, b.NodeID, string(b.Language), b.Entry, b.MemoryMB, b2i(b.Enabled), string(status), now, now,
+		b2i(b.Site.Enabled), b.Site.Slug, b.Site.Port)
+	if err == nil && b.Site != (Site{}) {
+		s.botsChanged()
+	}
 	return err
 }
 
@@ -324,7 +335,11 @@ func (s *Store) SetBotNode(id, nodeID string, st protocol.BotStatus) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.botsChanged() // a bot site now lives on another machine
+	return nil
 }
 
 func (s *Store) SetBotStatus(id string, st protocol.BotStatus) error {
@@ -332,7 +347,11 @@ func (s *Store) SetBotStatus(id string, st protocol.BotStatus) error {
 }
 
 func (s *Store) DeleteBot(id string) error {
-	return checkAffected(s.db.Exec(`DELETE FROM bots WHERE id=?`, id))
+	if err := checkAffected(s.db.Exec(`DELETE FROM bots WHERE id=?`, id)); err != nil {
+		return err
+	}
+	s.botsChanged() // its site (if any) is gone
+	return nil
 }
 
 // ---- env ----

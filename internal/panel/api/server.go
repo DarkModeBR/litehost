@@ -36,6 +36,9 @@ type Config struct {
 	Jobs           *jobs.Jobs    // per-bot job lock; nil → a fresh one
 	// Backups makes and serves bot backups; nil → one built on the API's store, hub and Jobs.
 	Backups *backups.Service
+	// SiteDomain: bot sites live at <slug>.<SiteDomain> (with Origin's scheme and port);
+	// "" → Origin's host name.
+	SiteDomain string
 }
 
 const (
@@ -105,6 +108,7 @@ func NewServer(cfg Config, st *store.Store, h *hub.Hub, up *uploads.Uploads, lim
 	priv("POST /api/bots/{id}/move", s.moveBot)
 	priv("GET /api/bots/{id}/env", s.getEnv)
 	priv("PUT /api/bots/{id}/env", s.putEnv)
+	priv("PUT /api/bots/{id}/site", s.putSite)
 	priv("POST /api/bots/{id}/update/preview", s.previewUpdate)
 	priv("POST /api/bots/{id}/update", s.updateBot)
 	priv("GET /api/bots/{id}/install-log", s.installLog)

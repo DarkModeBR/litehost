@@ -133,7 +133,7 @@ func (s *server) applyVersion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, uploads.ErrNoVersionZip.Error())
 		return
 	}
-	env, err := s.st.GetEnv(b.ID)
+	env, err := s.st.AgentEnv(b)
 	if err != nil {
 		internalError(w, r, err)
 		return

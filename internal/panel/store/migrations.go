@@ -80,4 +80,8 @@ var migrations = []string{
 		bot_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,
 		backup_at INTEGER NOT NULL
 	);`,
+	`ALTER TABLE bots ADD COLUMN site_enabled INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE bots ADD COLUMN site_slug TEXT NOT NULL DEFAULT '';
+	ALTER TABLE bots ADD COLUMN site_port INTEGER NOT NULL DEFAULT 0;
+	CREATE UNIQUE INDEX bots_site_slug ON bots(site_slug) WHERE site_slug <> '';`,
 }

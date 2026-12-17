@@ -1,10 +1,11 @@
 <script>
-  // Configurações tab: name / RAM / entry (PATCH), restore previous code (R10), typed-name delete
+  // Configurações tab: name / RAM / entry (PATCH), the bot's site (BotSite), restore previous code (R10), typed-name delete
   // (with an offline-only "delete from the panel" when the bot's machine is gone, R28).
   import { untrack } from 'svelte'
   import { api } from '../lib/api.js'
   import { navigate } from '../lib/router.js'
   import { toast } from '../lib/toast.js'
+  import BotSite from './BotSite.svelte'
 
   // busy: offline or installing (no code restore); locked: a restore or move is running (every
   // action here gets a 409 meanwhile).
@@ -125,6 +126,8 @@
       </button>
     </div>
   </form>
+
+  <BotSite {bot} {offline} {locked} {onchange} />
 
   <section class="panel block" aria-labelledby="{uid}-restore">
     <h2 id="{uid}-restore"><i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>Restaurar versão anterior</h2>

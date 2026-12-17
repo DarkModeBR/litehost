@@ -20,6 +20,7 @@ import (
 	"litehost/internal/panel/backups"
 	"litehost/internal/panel/hub"
 	"litehost/internal/panel/jobs"
+	"litehost/internal/panel/sites"
 	"litehost/internal/panel/store"
 	"litehost/internal/panel/uploads"
 	"litehost/internal/panel/webdist"
@@ -32,6 +33,13 @@ func newApp(apiH, spa http.Handler) http.Handler {
 	mux.Handle("/install/", apiH)
 	mux.Handle("/", spa)
 	return mux
+}
+
+// newRoot puts the bot sites in front of everything: a request for <slug>.<siteDomain> goes to
+// that bot's site and never reaches the panel's handlers (sessions, CSP, SPA); any other host
+// gets the panel (newApp).
+func newRoot(siteDomain string, reg *sites.Registry, h *hub.Hub, apiH, spa http.Handler) http.Handler {
+	return sites.Handler(siteDomain, reg, h, newApp(apiH, spa))
 }
 
 func newHTTPServer(addr string, h http.Handler) *http.Server {
@@ -66,6 +74,7 @@ func cmdServe(args []string, stderr io.Writer) error {
 		return notConfigured(err)
 	}
 	var domain, origin string
+	siteDomain := "localhost" // dev: bot sites at http://<slug>.localhost:<port>
 	if *dev {
 		origin = "http://" + *addr
 	} else {
@@ -73,6 +82,7 @@ func cmdServe(args []string, stderr io.Writer) error {
 			return notConfigured(err)
 		}
 		origin = "https://" + domain
+		siteDomain = domain
 	}
 
 	h := hub.New(st, origin)
@@ -87,9 +97,13 @@ func cmdServe(args []string, stderr io.Writer) error {
 	}
 	jb := jobs.New() // one per-bot job lock shared by the API and the backups
 	bk := &backups.Service{St: st, Hub: h, Jobs: jb}
-	apiH := api.NewServer(api.Config{Origin: origin, Dev: *dev, Version: version, Jobs: jb, Backups: bk},
+	reg, err := sites.NewRegistry(st) // enabled bot sites, in memory (kept current by the store)
+	if err != nil {
+		return fmt.Errorf("carregar os sites dos bots: %w", err)
+	}
+	apiH := api.NewServer(api.Config{Origin: origin, Dev: *dev, Version: version, Jobs: jb, Backups: bk, SiteDomain: siteDomain},
 		st, h, up, auth.NewLimiter(5, 15*time.Minute))
-	app := newApp(apiH, webdist.Handler(*dev))
+	app := newRoot(siteDomain, reg, h, apiH, webdist.Handler(*dev))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
@@ -115,8 +129,10 @@ func cmdServe(args []string, stderr io.Writer) error {
 		listen(newHTTPServer(*addr, app), false)
 	} else {
 		m := &autocert.Manager{
-			Prompt:     autocert.AcceptTOS,
-			HostPolicy: autocert.HostWhitelist(domain),
+			Prompt: autocert.AcceptTOS,
+			// The panel's domain and <slug>.<domain> of enabled bot sites only, answered from
+			// memory: no other name ever spends a Let's Encrypt request.
+			HostPolicy: reg.HostPolicy(domain),
 			Cache:      autocert.DirCache(filepath.Join(*data, "acme")),
 		}
 		if err := os.MkdirAll(filepath.Join(*data, "acme"), 0o700); err != nil {

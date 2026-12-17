@@ -62,6 +62,35 @@ Em cada VPS extra (Ubuntu 22.04):
 - **Certificado não emitido / o site não abre:** confira se o DuckDNS aponta para o IP certo da VPS principal e se a porta **80** está liberada na Security List. Veja os logs: `journalctl -u litehost-panel -f`.
 - **Máquina não aparece online:** na VPS dela, rode `systemctl status litehost-agent` e `journalctl -u litehost-agent -f`. Confirme que o domínio do painel abre no navegador.
 - **Quero ver os logs do painel:** `journalctl -u litehost-panel -f`.
+- **O site do bot mostra "não está respondendo":** confira se o bot está ligado e se escuta em `process.env.PORT` / `os.environ['PORT']` no endereço `127.0.0.1` ou `0.0.0.0` (veja "Site do bot" abaixo). O log do bot (aba Console) mostra se ele subiu o servidor.
+
+## Site do bot
+
+Se o bot tem um servidor web próprio (um painel do bot, uma página de status, webhooks, socket.io), o LiteHost publica esse servidor em `https://<nome>.<dominio>`, por exemplo `https://meu-bot.litehost.duckdns.org`. O DuckDNS já resolve os subdomínios para o mesmo IP, então não há nada a configurar fora do painel.
+
+1. No bot, vá em **Configurações → Site do bot** e ligue a chave.
+2. Escolha o **endereço** (de 1 a 32 letras minúsculas, números ou hífens; `www`, `api`, `painel`, `admin` e `mail` são reservados; cada endereço é de um bot só) e a **porta** em que o bot escuta (de 1024 a 65535, padrão 3000; não pode repetir entre bots da mesma máquina com site ligado).
+3. Salve. Se o bot estiver ligado, clique em **Reiniciar bot** no aviso que aparece, para ele usar a porta nova.
+4. Use **Abrir site**. Na primeira visita o painel pede o certificado HTTPS ao Let's Encrypt; isso leva alguns segundos.
+
+**O bot precisa escutar na porta que o painel passa em `PORT`:** `process.env.PORT` no Node.js, `os.environ['PORT']` no Python. Com o site ligado, o painel define `PORT=<porta>` para o bot, no lugar de um `PORT` que você tenha posto em Variáveis (o seu valor volta a valer quando o site for desligado). Escute em `127.0.0.1` (ou `0.0.0.0`), **não** em `localhost`: em versões novas do Node.js, `localhost` pode virar só IPv6 (`::1`) e o painel não alcança o bot.
+
+```js
+app.listen(process.env.PORT, '127.0.0.1')
+```
+
+```python
+app.run(host='127.0.0.1', port=int(os.environ['PORT']))
+```
+
+Como funciona e o que esperar:
+
+- O visitante fala com o painel; o painel leva a conexão até a máquina do bot pelo próprio agente (nenhuma porta nova é aberta nas VPS). WebSocket funciona (socket.io incluído). Cada site aceita até 64 conexões ao mesmo tempo.
+- O bot recebe os cabeçalhos `X-Forwarded-For` (IP do visitante), `X-Forwarded-Proto` (`https`) e `X-Forwarded-Host`, e o `Host` original.
+- O site fica em outro endereço que o painel: o login do painel nunca chega ao bot, e os cookies que o site do bot criar não valem no painel.
+- Bot desligado, reiniciando, sem escutar na porta, ou máquina offline: o visitante vê uma página "Este site não está respondendo agora" (erro 502). Endereço que não existe ou site desligado: página "Site não encontrado" (404).
+- Ao **mover** o bot ou **restaurar em outra máquina**, o site vai junto. Se outro bot da máquina de destino já usar a mesma porta com o site ligado, o painel recusa a mudança e avisa; troque a porta de um dos dois antes.
+- Ligar, desligar ou trocar a porta precisa da máquina do bot online (o painel atualiza o `PORT` dela na hora). Trocar só o endereço não mexe no bot.
 
 ## Atualizar
 

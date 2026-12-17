@@ -45,6 +45,29 @@ var (
 	errInternal = errors.New("Erro interno durante a operação.")
 )
 
+// SitePortError: the bot's site is enabled and an enabled site of another bot on the chosen
+// machine already uses its port (the bot would get the same PORT there).
+type SitePortError struct{ Port int }
+
+func (e *SitePortError) Error() string {
+	return fmt.Sprintf("Outro bot da máquina de destino já usa a porta %d.", e.Port)
+}
+
+// checkSitePort refuses a machine where the bot's enabled site would clash (SitePortError).
+func (s *Service) checkSitePort(bot store.Bot, nodeID string) error {
+	if !bot.Site.Enabled {
+		return nil
+	}
+	taken, err := s.St.SitePortTaken(nodeID, bot.Site.Port, bot.ID)
+	if err != nil {
+		return err
+	}
+	if taken {
+		return &SitePortError{Port: bot.Site.Port}
+	}
+	return nil
+}
+
 // job is a restore or move about to run: the bot as read under its job lock, the machine it
 // goes to, and what to release when it ends.
 type job struct {
@@ -186,6 +209,9 @@ func (s *Service) planRestore(botID, backupID, targetID string) (*job, error) {
 		if err := s.checkRAM(bot, target.ID); err != nil {
 			return fail(err)
 		}
+		if err := s.checkSitePort(bot, target.ID); err != nil {
+			return fail(err)
+		}
 	}
 	return &job{name: "restore", bot: bot, backup: bk, target: target, unlock: unlock, release: s.Protect(bk.ID)}, nil
 }
@@ -269,9 +295,9 @@ func specOf(b store.Bot) protocol.BotSpec {
 }
 
 // restoreArgs are the restore tunnel's args: the panel's spec and env of the bot (a restore
-// reapplies the panel's current variables; backups never carry them).
+// reapplies the panel's current variables, with the site's PORT; backups never carry them).
 func (s *Service) restoreArgs(bot store.Bot, create bool) (protocol.RestoreArgs, error) {
-	env, err := s.St.GetEnv(bot.ID)
+	env, err := s.St.AgentEnv(bot)
 	if err != nil {
 		return protocol.RestoreArgs{}, err
 	}

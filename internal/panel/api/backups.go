@@ -109,7 +109,10 @@ func (s *server) listBackups(w http.ResponseWriter, r *http.Request) {
 
 // backupError maps a backups.Service failure to a response.
 func backupError(w http.ResponseWriter, r *http.Request, err error) {
+	var spe *backups.SitePortError
 	switch {
+	case errors.As(err, &spe):
+		writeError(w, http.StatusConflict, spe.Error())
 	case errors.Is(err, backups.ErrBusy):
 		writeError(w, http.StatusConflict, msgJobBusy)
 	case errors.Is(err, backups.ErrBotOffline):

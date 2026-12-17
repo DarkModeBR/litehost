@@ -19,6 +19,10 @@ func TestMoveCarriesDataAndSwitchesNode(t *testing.T) {
 	if err := e.st.SetEnv(b.ID, map[string]string{"TOKEN": "x"}); err != nil {
 		t.Fatal(err)
 	}
+	// Its site goes along: the bot gets PORT on the new machine too.
+	if err := e.st.SetBotSite(b.ID, store.Site{Enabled: true, Slug: "site", Port: 3000}); err != nil {
+		t.Fatal(err)
+	}
 	e.okBackupOf(srcBackup, b.ID, tgt.node.ID, store.BackupAuto, "", 10) // held where the bot goes
 	data := randBytes(t, 512<<10)
 	fs := e.agent(src, 50)
@@ -45,7 +49,8 @@ func TestMoveCarriesDataAndSwitchesNode(t *testing.T) {
 	if len(confirms) != 1 || !bytes.Equal(restored[confirms[0].TunnelID], data) {
 		t.Fatalf("restore on target: %d confirms", len(confirms))
 	}
-	if a := args[confirms[0].TunnelID]; !a.Create || a.Spec == nil || a.Spec.ID != b.ID || !a.Spec.Enabled || a.Env["TOKEN"] != "x" {
+	if a := args[confirms[0].TunnelID]; !a.Create || a.Spec == nil || a.Spec.ID != b.ID || !a.Spec.Enabled || a.Env["TOKEN"] != "x" ||
+		a.Env["PORT"] != "3000" {
 		t.Fatalf("args %+v", a)
 	}
 	// The bot's backups stay valid (the next backup picks a holder other than its new machine).

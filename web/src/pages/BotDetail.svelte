@@ -298,7 +298,7 @@
       </div>
     {:else if tab === 'env'}
       <div id="panel-env" class="tabpanel" role="tabpanel" aria-labelledby="tab-env">
-        <BotEnv botId={id} locked={relocating} />
+        <BotEnv botId={id} locked={relocating} sitePort={bot.site?.enabled ? bot.site.port : 0} />
       </div>
     {:else if tab === 'backups'}
       <div id="panel-backups" class="tabpanel" role="tabpanel" aria-labelledby="tab-backups">

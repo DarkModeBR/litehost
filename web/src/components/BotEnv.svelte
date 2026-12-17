@@ -7,7 +7,8 @@
   import EnvEditor from './EnvEditor.svelte'
 
   // locked: a restore or move is running (the panel answers 409 to a save meanwhile).
-  let { botId, locked = false } = $props()
+  // sitePort: the bot's site is on and gives it PORT=<sitePort> (0 = off).
+  let { botId, locked = false, sitePort = 0 } = $props()
 
   let rows = $state(null)
   let saved = $state('') // JSON of the last saved env, to know when there are changes
@@ -73,6 +74,16 @@
     </div>
   {:else}
     <EnvEditor bind:rows disabled={saving || locked} />
+    {#if sitePort}
+      <p class="note-site">
+        <i class="bi bi-globe2" aria-hidden="true"></i>
+        <span>
+          O Site do bot está ligado: o bot recebe <code>PORT={sitePort}</code>{current?.env?.PORT !== undefined
+            ? ', no lugar do PORT definido aqui'
+            : ''}. Para mudar a porta, use Configurações → Site do bot.
+        </span>
+      </p>
+    {/if}
     {#if locked}<p class="hint">Disponível quando a restauração ou a mudança de máquina terminar.</p>{/if}
     {#if error}<p class="form-error" role="alert">{error}</p>{/if}
     {#if ok && !dirty}<p class="form-ok" role="status">{ok}</p>{/if}
@@ -85,6 +96,25 @@
 </form>
 
 <style>
+  .note-site {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-sm);
+    background: var(--bg);
+    color: var(--muted);
+    font-size: 0.875rem;
+  }
+  .note-site .bi {
+    flex: none;
+  }
+  .note-site code {
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 0.8rem;
+  }
   .block {
     display: grid;
     gap: 16px;

@@ -65,6 +65,9 @@ func (s *Service) planMove(botID, targetID string) (*job, error) {
 	if err := s.checkRAM(bot, target.ID); err != nil {
 		return fail(err)
 	}
+	if err := s.checkSitePort(bot, target.ID); err != nil {
+		return fail(err)
+	}
 	return &job{name: "move", bot: bot, target: target, unlock: unlock}, nil
 }
 

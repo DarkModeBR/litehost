@@ -96,6 +96,7 @@ type Client struct {
 	tunMu   sync.Mutex
 	tunnels map[string]TunnelHandler // kind → handler (HandleTunnel)
 	tunSem  chan struct{}            // bounds concurrent tunnels
+	tcpSem  chan struct{}            // bounds concurrent tcp (bot site) tunnels
 
 	restores restoreTracker // outcomes of restore tunnels, for restore.confirm
 	files    *Deployer      // serves bot.fs (ServeFiles); guarded by mu
@@ -450,6 +451,12 @@ func (s *session) dispatch(env protocol.Envelope) {
 
 var errBadRequest = errors.New("requisição inválida")
 
+// envWriter is implemented by Ops that can rewrite a bot's env file without restarting it
+// (set-env with noRestart).
+type envWriter interface {
+	WriteEnv(ctx context.Context, id string, env map[string]string) error
+}
+
 func (c *Client) handle(s *session, env protocol.Envelope) (any, error) {
 	switch env.Type { // tunnels and the backup store don't need Ops
 	case protocol.TypeTunnelOpen:
@@ -489,6 +496,9 @@ func (c *Client) handle(s *session, env protocol.Envelope) (any, error) {
 		var req protocol.SetEnvReq
 		if env.Decode(&req) != nil {
 			return nil, errBadRequest
+		}
+		if w, ok := ops.(envWriter); ok && req.NoRestart {
+			return nil, w.WriteEnv(ctx, req.BotID, req.Env)
 		}
 		return nil, ops.SetEnv(ctx, req.BotID, req.Env)
 	case protocol.TypeSetConfig:

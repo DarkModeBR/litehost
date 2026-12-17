@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"litehost/internal/panel/auth"
+	"litehost/internal/panel/hub"
 	"litehost/internal/panel/secret"
+	"litehost/internal/panel/sites"
 	"litehost/internal/panel/store"
 )
 
@@ -51,6 +53,38 @@ func TestAppRouting(t *testing.T) {
 		app.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
 		if rec.Body.String() != want {
 			t.Errorf("%s → %q, want %q", path, rec.Body.String(), want)
+		}
+	}
+}
+
+// TestRootRoutesSitesFirst: a bot site's host never reaches the panel's API or SPA (their
+// sessions and CSP), whatever the path; the panel's own host still does.
+func TestRootRoutesSitesFirst(t *testing.T) {
+	st := testStore(t, t.TempDir())
+	reg, err := sites.NewRegistry(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := hub.New(st, "https://x.duckdns.org")
+	spa := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("SPA")) })
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("API:" + r.URL.Path)) })
+	root := newRoot("x.duckdns.org", reg, h, api, spa)
+	for _, c := range []struct{ host, path, want string }{
+		{"x.duckdns.org", "/", "SPA"},
+		{"x.duckdns.org", "/api/me", "API:/api/me"},
+		{"meubot.x.duckdns.org", "/api/me", ""},
+		{"meubot.x.duckdns.org", "/install/agent.sh", ""},
+		{"meubot.x.duckdns.org", "/", ""},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", c.path, nil)
+		req.Host = c.host
+		root.ServeHTTP(rec, req)
+		if c.want != "" && rec.Body.String() != c.want {
+			t.Errorf("%s%s → %q, want %q", c.host, c.path, rec.Body.String(), c.want)
+		}
+		if c.want == "" && (rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "Site não encontrado")) {
+			t.Errorf("%s%s reached the panel: %d %q", c.host, c.path, rec.Code, rec.Body.String())
 		}
 	}
 }
