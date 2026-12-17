@@ -17,7 +17,9 @@ import (
 
 	"litehost/internal/panel/api"
 	"litehost/internal/panel/auth"
+	"litehost/internal/panel/backups"
 	"litehost/internal/panel/hub"
+	"litehost/internal/panel/jobs"
 	"litehost/internal/panel/store"
 	"litehost/internal/panel/uploads"
 	"litehost/internal/panel/webdist"
@@ -78,12 +80,21 @@ func cmdServe(args []string, stderr io.Writer) error {
 	if err := up.MigrateLegacy(); err != nil {
 		return fmt.Errorf("migrar zips antigos: %w", err)
 	}
-	apiH := api.NewServer(api.Config{Origin: origin, Dev: *dev, Version: version}, st, h, up, auth.NewLimiter(5, 15*time.Minute))
+	if n, err := st.FailRunningBackups(); err != nil {
+		return fmt.Errorf("backups interrompidos: %w", err)
+	} else if n > 0 {
+		slog.Warn("backups interrompidos pelo reinício do painel", "count", n)
+	}
+	jb := jobs.New() // one per-bot job lock shared by the API and the backups
+	bk := &backups.Service{St: st, Hub: h, Jobs: jb}
+	apiH := api.NewServer(api.Config{Origin: origin, Dev: *dev, Version: version, Jobs: jb, Backups: bk},
+		st, h, up, auth.NewLimiter(5, 15*time.Minute))
 	app := newApp(apiH, webdist.Handler(*dev))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	go background(ctx, st, up)
+	go (&backups.Scheduler{Svc: bk, Hour: 4}).Loop(ctx)
 
 	var servers []*http.Server
 	errc := make(chan error, 2)

@@ -22,6 +22,7 @@ import (
 	"litehost/internal/panel/auth"
 	"litehost/internal/panel/hub"
 	"litehost/internal/panel/hub/hubtest"
+	"litehost/internal/panel/jobs"
 	"litehost/internal/panel/secret"
 	"litehost/internal/panel/store"
 	"litehost/internal/panel/uploads"
@@ -43,7 +44,10 @@ type fixture struct {
 	client *http.Client
 	node   store.Node
 	token  string
+	jb     *jobs.Jobs
 }
+
+func (f *fixture) jobs() *jobs.Jobs { return f.jb }
 
 func setup(t *testing.T, maxUpload int64) *fixture {
 	t.Helper()
@@ -80,10 +84,13 @@ func setupWith(t *testing.T, maxUpload int64, mod func(*api.Config)) *fixture {
 	if mod != nil {
 		mod(&cfg)
 	}
+	if cfg.Jobs == nil {
+		cfg.Jobs = jobs.New()
+	}
 	srv := httptest.NewServer(api.NewServer(cfg, st, h, up, auth.NewLimiter(5, 15*time.Minute)))
 	t.Cleanup(srv.Close)
 	jar, _ := cookiejar.New(nil)
-	return &fixture{t: t, st: st, h: h, up: up, srv: srv, client: &http.Client{Jar: jar, Timeout: 10 * time.Second}, node: n, token: tok}
+	return &fixture{t: t, st: st, h: h, up: up, srv: srv, client: &http.Client{Jar: jar, Timeout: 10 * time.Second}, node: n, token: tok, jb: cfg.Jobs}
 }
 
 type resp struct {
@@ -912,7 +919,7 @@ func TestUpdatePreviewCapped(t *testing.T) {
 func TestPatchNode(t *testing.T) {
 	f := setup(t, 1<<20)
 	path := "/api/nodes/" + f.node.ID
-	good := map[string]string{"name": "  Principal ", "description": "  VPS de SP ", "icon": "bi-cpu", "color": "#FF00AA"}
+	good := map[string]string{"name": "  Principal ", "description": "  VPS de SP ", "icon": "bi-cpu", "color": "#FF00AA", "account": ""}
 
 	if r := f.doJSON("PATCH", path, good); r.code != http.StatusUnauthorized {
 		t.Fatalf("no session: %d", r.code)
@@ -948,7 +955,7 @@ func TestPatchNode(t *testing.T) {
 	}
 
 	with := func(k, val string) map[string]string {
-		m := map[string]string{"name": "ok", "description": "", "icon": "bi-hdd", "color": "#000000"}
+		m := map[string]string{"name": "ok", "description": "", "icon": "bi-hdd", "color": "#000000", "account": ""}
 		m[k] = val
 		return m
 	}

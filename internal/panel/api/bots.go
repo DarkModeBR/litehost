@@ -495,11 +495,25 @@ func (s *server) forgetBot(id string) error {
 	return nil
 }
 
+// dropBackups removes every backup of a deleted bot from the machines that hold them (or
+// leaves them marked for removal until those machines come back). Failures are only logged.
+func (s *server) dropBackups(r *http.Request, botID string) {
+	if err := s.bk.DeleteAllForBot(callCtx(r), botID); err != nil {
+		slog.Error("falha ao apagar os backups do bot", "bot", botID, "error", err.Error())
+	}
+}
+
 func (s *server) deleteBot(w http.ResponseWriter, r *http.Request) {
 	b, ok := s.loadBot(w, r)
 	if !ok {
 		return
 	}
+	unlock, locked := s.job.TryLock(b.ID, "delete")
+	if !locked {
+		writeError(w, http.StatusConflict, msgJobBusy)
+		return
+	}
+	defer unlock()
 	if r.URL.Query().Get("force") == "1" { // R28: only for a machine that is gone
 		if s.hub.Online(b.NodeID) {
 			writeError(w, http.StatusConflict, "A máquina está online; apague o bot normalmente.")
@@ -509,6 +523,7 @@ func (s *server) deleteBot(w http.ResponseWriter, r *http.Request) {
 			internalError(w, r, err)
 			return
 		}
+		s.dropBackups(r, b.ID)
 		slog.Warn("bot removido do painel com a máquina offline; os arquivos podem continuar na VPS",
 			"bot", b.ID, "node", b.NodeID)
 		writeOK(w)
@@ -524,6 +539,7 @@ func (s *server) deleteBot(w http.ResponseWriter, r *http.Request) {
 		internalError(w, r, err)
 		return
 	}
+	s.dropBackups(r, b.ID)
 	writeOK(w)
 }
 

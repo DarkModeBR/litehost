@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"litehost/internal/panel/auth"
+	"litehost/internal/panel/backups"
 	"litehost/internal/panel/hub"
 	"litehost/internal/panel/jobs"
 	"litehost/internal/panel/store"
@@ -32,6 +33,8 @@ type Config struct {
 	Version        string
 	LoginDelayUnit time.Duration // progressive delay per recent failure (default 1 s)
 	Jobs           *jobs.Jobs    // per-bot job lock; nil → a fresh one
+	// Backups makes and serves bot backups; nil → one built on the API's store, hub and Jobs.
+	Backups *backups.Service
 }
 
 const (
@@ -52,6 +55,7 @@ type server struct {
 	up  *uploads.Uploads
 	lim *auth.Limiter
 	job *jobs.Jobs
+	bk  *backups.Service
 
 	verifySem chan struct{} // caps concurrent argon2 verifications (R14)
 	createMu  sync.Mutex    // serialises node choice + bot creation
@@ -65,7 +69,10 @@ func NewServer(cfg Config, st *store.Store, h *hub.Hub, up *uploads.Uploads, lim
 	if cfg.Jobs == nil {
 		cfg.Jobs = jobs.New()
 	}
-	s := &server{cfg: cfg, st: st, hub: h, up: up, lim: lim, job: cfg.Jobs, verifySem: make(chan struct{}, 2)}
+	if cfg.Backups == nil {
+		cfg.Backups = &backups.Service{St: st, Hub: h, Jobs: cfg.Jobs}
+	}
+	s := &server{cfg: cfg, st: st, hub: h, up: up, lim: lim, job: cfg.Jobs, bk: cfg.Backups, verifySem: make(chan struct{}, 2)}
 	mux := http.NewServeMux()
 	open := func(pattern string, fn http.HandlerFunc) { mux.Handle(pattern, fn) }
 	priv := func(pattern string, fn http.HandlerFunc) { mux.Handle(pattern, auth.RequireSession(st, fn)) }
@@ -101,6 +108,10 @@ func NewServer(cfg Config, st *store.Store, h *hub.Hub, up *uploads.Uploads, lim
 	priv("GET /api/bots/{id}/versions", s.listVersions)
 	priv("POST /api/bots/{id}/versions/{vid}/preview", s.previewVersion)
 	priv("POST /api/bots/{id}/versions/{vid}/apply", s.applyVersion)
+	priv("GET /api/bots/{id}/backups", s.listBackups)
+	priv("POST /api/bots/{id}/backups", s.startBackup)
+	priv("GET /api/bots/{id}/backups/{bid}/download", s.downloadBackup)
+	priv("DELETE /api/bots/{id}/backups/{bid}", s.deleteBackup)
 
 	priv("GET /api/ws", h.ServeBrowser) // the hub checks Origin itself (R15)
 	open("GET /api/agent/ws", h.ServeAgent)

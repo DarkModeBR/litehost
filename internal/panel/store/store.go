@@ -23,6 +23,7 @@ type Node struct {
 	TotalMB, SwapMB, CPUs                       int
 	CreatedAt, LastSeen                         time.Time
 	IP, Description, Icon, Color                string
+	Account                                     string // the cloud account the VPS belongs to ("" = not set)
 }
 
 type Bot struct {
@@ -116,7 +117,7 @@ func checkAffected(res sql.Result, err error) error {
 
 // ---- nodes ----
 
-const nodeCols = `id, name, token_hash, hostname, agent_version, is_local, total_mb, swap_mb, cpus, created_at, last_seen, ip, description, icon, color`
+const nodeCols = `id, name, token_hash, hostname, agent_version, is_local, total_mb, swap_mb, cpus, created_at, last_seen, ip, description, icon, color, account`
 
 type scanner interface{ Scan(...any) error }
 
@@ -125,7 +126,7 @@ func scanNode(r scanner) (Node, error) {
 	var local int
 	var created, seen int64
 	if err := r.Scan(&n.ID, &n.Name, &n.TokenHash, &n.Hostname, &n.AgentVersion, &local,
-		&n.TotalMB, &n.SwapMB, &n.CPUs, &created, &seen, &n.IP, &n.Description, &n.Icon, &n.Color); err != nil {
+		&n.TotalMB, &n.SwapMB, &n.CPUs, &created, &seen, &n.IP, &n.Description, &n.Icon, &n.Color, &n.Account); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Node{}, ErrNotFound
 		}
@@ -182,10 +183,15 @@ func (s *Store) SetNodeIP(id, ip string) error {
 	return checkAffected(s.db.Exec(`UPDATE nodes SET ip=? WHERE id=?`, ip, id))
 }
 
+// NodeMeta are the owner-editable fields of a node.
+type NodeMeta struct {
+	Name, Description, Icon, Color, Account string
+}
+
 // UpdateNodeMeta sets the owner-editable fields of a node and returns the updated row.
-func (s *Store) UpdateNodeMeta(id, name, description, icon, color string) (Node, error) {
-	if err := checkAffected(s.db.Exec(`UPDATE nodes SET name=?, description=?, icon=?, color=? WHERE id=?`,
-		name, description, icon, color, id)); err != nil {
+func (s *Store) UpdateNodeMeta(id string, m NodeMeta) (Node, error) {
+	if err := checkAffected(s.db.Exec(`UPDATE nodes SET name=?, description=?, icon=?, color=?, account=? WHERE id=?`,
+		m.Name, m.Description, m.Icon, m.Color, m.Account, id)); err != nil {
 		return Node{}, err
 	}
 	return scanNode(s.db.QueryRow(`SELECT `+nodeCols+` FROM nodes WHERE id=?`, id))
@@ -199,7 +205,19 @@ func (s *Store) DeleteNode(id string) error {
 	if n > 0 {
 		return errors.New("Remova os bots desta máquina primeiro.")
 	}
-	return checkAffected(s.db.Exec(`DELETE FROM nodes WHERE id=?`, id))
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := checkAffected(tx.Exec(`DELETE FROM nodes WHERE id=?`, id)); err != nil {
+		return err
+	}
+	// The copies kept on a removed machine are gone with it.
+	if _, err := tx.Exec(`DELETE FROM backups WHERE node_id=?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ---- bots ----

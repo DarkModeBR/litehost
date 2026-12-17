@@ -34,6 +34,7 @@ type nodeView struct {
 	Description  string            `json:"description"`
 	Icon         string            `json:"icon"`
 	Color        string            `json:"color"`
+	Account      string            `json:"account"`
 	CreatedAt    time.Time         `json:"createdAt"`
 	LastSeen     *time.Time        `json:"lastSeen,omitempty"`
 	Online       bool              `json:"online"`
@@ -54,7 +55,7 @@ func usage(bots []store.Bot) (reserved, count map[string]int) {
 
 func (s *server) viewNode(n store.Node, reserved, count map[string]int) nodeView {
 	v := nodeView{ID: n.ID, Name: n.Name, Hostname: n.Hostname, AgentVersion: n.AgentVersion, IsLocal: n.IsLocal,
-		TotalMB: n.TotalMB, SwapMB: n.SwapMB, CPUs: n.CPUs, IP: n.IP, Description: n.Description, Icon: n.Icon, Color: n.Color, CreatedAt: n.CreatedAt,
+		TotalMB: n.TotalMB, SwapMB: n.SwapMB, CPUs: n.CPUs, IP: n.IP, Description: n.Description, Icon: n.Icon, Color: n.Color, Account: n.Account, CreatedAt: n.CreatedAt,
 		Online: s.hub.Online(n.ID), ReservedMB: reserved[n.ID], BotCount: count[n.ID]}
 	if !n.LastSeen.IsZero() {
 		ls := n.LastSeen
@@ -121,10 +122,11 @@ func (s *server) updateNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Name        string `json:"name"`
-		Description string `json:"description"`
-		Icon        string `json:"icon"`
-		Color       string `json:"color"`
+		Name        string  `json:"name"`
+		Description string  `json:"description"`
+		Icon        string  `json:"icon"`
+		Color       string  `json:"color"`
+		Account     *string `json:"account"` // required: the edit form always sends every field
 	}
 	if !decodeJSON(w, r, &body) {
 		return
@@ -147,7 +149,16 @@ func (s *server) updateNode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Cor inválida.")
 		return
 	}
-	n, err := s.st.UpdateNodeMeta(id, name, desc, body.Icon, strings.ToLower(body.Color))
+	var account string
+	if body.Account != nil {
+		account = strings.TrimSpace(*body.Account)
+	}
+	if body.Account == nil || utf8.RuneCountInString(account) > 40 || strings.IndexFunc(account, unicode.IsControl) >= 0 {
+		writeError(w, http.StatusBadRequest, "Conta inválida (até 40 caracteres).")
+		return
+	}
+	n, err := s.st.UpdateNodeMeta(id, store.NodeMeta{Name: name, Description: desc, Icon: body.Icon,
+		Color: strings.ToLower(body.Color), Account: account})
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "Máquina não encontrada.")
 		return
@@ -197,6 +208,7 @@ func (s *server) deleteNode(w http.ResponseWriter, r *http.Request) {
 			internalError(w, r, err)
 			return
 		}
+		s.dropBackups(r, b.ID)
 		slog.Warn("bot removido do painel com a máquina offline; os arquivos podem continuar na VPS",
 			"bot", b.ID, "node", id)
 	}

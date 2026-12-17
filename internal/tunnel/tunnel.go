@@ -185,11 +185,17 @@ type copyResult struct {
 // Pipe is the only reader of both connections while it runs (it drains dst to see its
 // close frame), so it carries exactly one direction; dst's peer must not send data.
 func Pipe(ctx context.Context, src, dst *websocket.Conn) (int64, error) {
+	return PipeProgress(ctx, src, dst, nil)
+}
+
+// PipeProgress is Pipe that also calls progress (if non-nil) with the running total of bytes
+// written to dst after each chunk. progress runs on Pipe's copy goroutine and must be quick.
+func PipeProgress(ctx context.Context, src, dst *websocket.Conn, progress func(total int64)) (int64, error) {
 	ioCtx := context.WithoutCancel(ctx) // cancellation is handled below, with our own reason
 	watch := make(chan error, 1)
 	go func() { watch <- drain(ioCtx, dst) }()
 	done := make(chan copyResult, 1)
-	go func() { done <- copyStream(ioCtx, src, dst) }()
+	go func() { done <- copyStream(ioCtx, src, dst, progress) }()
 
 	select {
 	case r := <-done:
@@ -222,7 +228,7 @@ func Pipe(ctx context.Context, src, dst *websocket.Conn) (int64, error) {
 	}
 }
 
-func copyStream(ctx context.Context, src, dst *websocket.Conn) copyResult {
+func copyStream(ctx context.Context, src, dst *websocket.Conn, progress func(int64)) copyResult {
 	rd := NewReader(ctx, src)
 	w := NewWriter(ctx, dst)
 	buf := make([]byte, copyBuf)
@@ -234,6 +240,9 @@ func copyStream(ctx context.Context, src, dst *websocket.Conn) copyResult {
 				return copyResult{n: n, err: werr, dstWrite: true}
 			}
 			n += int64(nr)
+			if progress != nil {
+				progress(n)
+			}
 		}
 		if rerr == io.EOF {
 			return copyResult{n: n}

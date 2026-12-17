@@ -194,7 +194,46 @@ func (h *Hub) ServeAgent(w http.ResponseWriter, r *http.Request) {
 	for _, ev := range statuses {
 		h.Broadcast(ev)
 	}
+	go h.flushDeletingBackups(ac.ctx, node.ID)
 	h.agentReader(ac)
+}
+
+// flushDeletingBackups removes from a machine that just connected the backups whose removal
+// waited for it (status deleting), then forgets their records. For a bot that no longer
+// exists every backup of it on the machine is removed.
+func (h *Hub) flushDeletingBackups(ctx context.Context, nodeID string) {
+	list, err := h.st.ListBackupsOnNode(nodeID)
+	if err != nil {
+		slog.Warn("falha ao listar backups a apagar", "node", nodeID, "error", err.Error())
+		return
+	}
+	byBot := map[string][]string{}
+	var order []string
+	for _, b := range list {
+		if b.Status != store.BackupDeleting {
+			continue
+		}
+		if _, ok := byBot[b.BotID]; !ok {
+			order = append(order, b.BotID)
+		}
+		byBot[b.BotID] = append(byBot[b.BotID], b.ID)
+	}
+	for _, botID := range order {
+		ids := byBot[botID]
+		req := protocol.BackupDeleteReq{BotID: botID, BackupIDs: ids}
+		if _, err := h.st.GetBot(botID); errors.Is(err, store.ErrNotFound) {
+			req = protocol.BackupDeleteReq{BotID: botID, All: true}
+		}
+		if err := h.Call(ctx, nodeID, protocol.TypeBackupDelete, req, nil); err != nil {
+			slog.Warn("falha ao apagar backups pendentes", "node", nodeID, "bot", botID, "error", err.Error())
+			continue
+		}
+		for _, id := range ids {
+			if err := h.st.DeleteBackupRecord(id); err != nil && !errors.Is(err, store.ErrNotFound) {
+				slog.Warn("falha ao apagar registro de backup", "backup", id, "error", err.Error())
+			}
+		}
+	}
 }
 
 // authAgent identifies the node by the request's bearer token, answering 401/500 itself

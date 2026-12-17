@@ -304,18 +304,21 @@ func TestNodeMetaDefaultsAndUpdate(t *testing.T) {
 	if n.IP != "" || n.Description != "" || n.Icon != "bi-hdd-rack" || n.Color != "#a3a3a3" {
 		t.Fatalf("defaults: %+v", n)
 	}
-	got, err := s.UpdateNodeMeta(n.ID, "Principal", "VPS de SP", "bi-cpu", "#ff00aa")
+	if n.Account != "" {
+		t.Fatalf("account default: %q", n.Account)
+	}
+	got, err := s.UpdateNodeMeta(n.ID, NodeMeta{Name: "Principal", Description: "VPS de SP", Icon: "bi-cpu", Color: "#ff00aa", Account: "Conta 1"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Name != "Principal" || got.Description != "VPS de SP" || got.Icon != "bi-cpu" || got.Color != "#ff00aa" || got.ID != n.ID {
+	if got.Name != "Principal" || got.Description != "VPS de SP" || got.Icon != "bi-cpu" || got.Color != "#ff00aa" || got.ID != n.ID || got.Account != "Conta 1" {
 		t.Fatalf("%+v", got)
 	}
 	ns, _ := s.ListNodes()
-	if len(ns) != 1 || ns[0].Name != "Principal" || ns[0].Icon != "bi-cpu" {
+	if len(ns) != 1 || ns[0].Name != "Principal" || ns[0].Icon != "bi-cpu" || ns[0].Account != "Conta 1" {
 		t.Fatalf("%+v", ns)
 	}
-	if _, err := s.UpdateNodeMeta("zzzzzzzz", "x", "", "bi-x", "#000000"); !errors.Is(err, ErrNotFound) {
+	if _, err := s.UpdateNodeMeta("zzzzzzzz", NodeMeta{Name: "x", Icon: "bi-x", Color: "#000000"}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("got %v", err)
 	}
 }

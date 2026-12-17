@@ -299,3 +299,36 @@ func TestPipeCancelled(t *testing.T) {
 		t.Fatalf("consumer must see an error close, got %#v", err)
 	}
 }
+
+func TestPipeProgressReportsRunningTotal(t *testing.T) {
+	ctx := testCtx(t)
+	f := newPipeFixture(t)
+	data := randBytes(t, 1<<20)
+	go func() {
+		_, _ = NewWriter(ctx, f.producer).Write(data)
+		_ = CloseOK(f.producer)
+	}()
+	var seen []int64
+	done := make(chan error, 1)
+	go func() {
+		n, err := PipeProgress(ctx, f.src, f.dst, func(total int64) { seen = append(seen, total) })
+		if err == nil && n != int64(len(data)) {
+			err = errors.New("wrong count")
+		}
+		done <- err
+	}()
+	if _, err := io.ReadAll(NewReader(ctx, f.consumer)); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) < 2 || seen[len(seen)-1] != int64(len(data)) {
+		t.Fatalf("progress %v", seen)
+	}
+	for i := 1; i < len(seen); i++ {
+		if seen[i] <= seen[i-1] {
+			t.Fatalf("not increasing: %v", seen)
+		}
+	}
+}

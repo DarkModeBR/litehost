@@ -55,4 +55,19 @@ var migrations = []string{
 		current INTEGER NOT NULL DEFAULT 0
 	);
 	CREATE INDEX bot_versions_bot ON bot_versions(bot_id);`,
+	`ALTER TABLE nodes ADD COLUMN account TEXT NOT NULL DEFAULT '';
+	CREATE TABLE backups (
+		id TEXT PRIMARY KEY,
+		bot_id TEXT NOT NULL,
+		node_id TEXT NOT NULL,
+		kind TEXT NOT NULL,
+		status TEXT NOT NULL,
+		size INTEGER NOT NULL DEFAULT 0,
+		version_id TEXT NOT NULL DEFAULT '',
+		same_account INTEGER NOT NULL DEFAULT 0,
+		error TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL
+	);
+	CREATE INDEX backups_bot ON backups(bot_id);
+	CREATE INDEX backups_node ON backups(node_id);`,
 }
