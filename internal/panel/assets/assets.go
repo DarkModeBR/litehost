@@ -7,6 +7,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 	"text/template"
@@ -34,6 +35,22 @@ func AgentBinary() ([]byte, error) {
 		return nil, ErrNoAgentBinary
 	}
 	return b, nil
+}
+
+// OpenAgentBinary opens the embedded agent for streaming without copying it into the heap.
+// The caller must Close it. Returns ErrNoAgentBinary when absent or empty.
+func OpenAgentBinary() (io.ReadSeekCloser, int64, error) {
+	f, err := files.Open("agentbin/litehost-agent")
+	if err != nil {
+		return nil, 0, ErrNoAgentBinary
+	}
+	fi, err := f.Stat()
+	rs, ok := f.(io.ReadSeekCloser)
+	if err != nil || !ok || fi.Size() == 0 {
+		f.Close()
+		return nil, 0, ErrNoAgentBinary
+	}
+	return rs, fi.Size(), nil
 }
 
 var originRe = regexp.MustCompile(`^https?://[A-Za-z0-9.:\-\[\]]+$`)

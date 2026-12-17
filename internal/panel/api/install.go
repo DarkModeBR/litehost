@@ -1,9 +1,7 @@
 package api
 
 import (
-	"bytes"
 	"errors"
-	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
@@ -26,24 +24,21 @@ func (s *server) installScript(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(script))
 }
 
-// installBinary serves the embedded linux/amd64 agent.
+// installBinary streams the embedded linux/amd64 agent straight from the (read-only) embed,
+// without copying it into the heap: slow downloads must not pin a copy each.
 func (s *server) installBinary(w http.ResponseWriter, r *http.Request) {
-	bin, err := assets.AgentBinary()
+	f, size, err := assets.OpenAgentBinary()
 	if errors.Is(err, assets.ErrNoAgentBinary) {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	if err != nil {
-		slog.Error("falha ao ler o binário do agente", "error", err.Error())
-		writeError(w, http.StatusInternalServerError, msgInternal)
-		return
-	}
+	defer f.Close()
 	h := w.Header()
 	h.Set("Content-Type", "application/octet-stream")
 	h.Set("Cache-Control", "no-store")
-	h.Set("Content-Length", strconv.Itoa(len(bin)))
+	h.Set("Content-Length", strconv.FormatInt(size, 10))
 	if r.Method == http.MethodHead {
 		return
 	}
-	http.ServeContent(w, r, "litehost-agent", time.Time{}, bytes.NewReader(bin))
+	http.ServeContent(w, r, "litehost-agent", time.Time{}, f)
 }

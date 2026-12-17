@@ -1,6 +1,7 @@
 package assets
 
 import (
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -21,6 +22,9 @@ func TestAgentScriptHasOrigin(t *testing.T) {
 	}
 	if strings.Contains(s, "{{") {
 		t.Error("unrendered template action")
+	}
+	if last := lastLine(s); last != `main "$@"` {
+		t.Errorf("last line %q, want main \"$@\" (truncated download must not run)", last)
 	}
 	if strings.Count(s, "#!") != 1 {
 		t.Error("provision shebang should be stripped")
@@ -55,5 +59,50 @@ func TestAgentBinaryMissing(t *testing.T) {
 	}
 	if err == nil && len(b) == 0 {
 		t.Fatal("empty binary without error")
+	}
+}
+
+func lastLine(s string) string {
+	lines := strings.Split(strings.TrimRight(s, "\n \t"), "\n")
+	return lines[len(lines)-1]
+}
+
+func TestRenderedScriptsParse(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash não disponível")
+	}
+	s, err := AgentScript("https://x.duckdns.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{"agent.sh": s, "provision.sh": ProvisionScript()} {
+		cmd := exec.Command("bash", "-n")
+		cmd.Stdin = strings.NewReader(body)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("bash -n %s: %v\n%s", name, err, out)
+		}
+	}
+}
+
+func TestProvisionAptLock(t *testing.T) {
+	p := ProvisionScript()
+	for _, want := range []string{`DPkg::Lock::Timeout "600"`, "trap 'rm -f \"$APT_CONF\"' EXIT", "chmod 0755 /var/lib/litehost /var/lib/litehost/bots"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("provision missing %q", want)
+		}
+	}
+}
+
+func TestOpenAgentBinaryMatches(t *testing.T) {
+	b, err := AgentBinary()
+	f, size, oerr := OpenAgentBinary()
+	if (err == nil) != (oerr == nil) {
+		t.Fatalf("AgentBinary err %v vs Open err %v", err, oerr)
+	}
+	if oerr == nil {
+		defer f.Close()
+		if size != int64(len(b)) {
+			t.Fatalf("size %d vs %d", size, len(b))
+		}
 	}
 }

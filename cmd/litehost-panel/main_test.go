@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -160,3 +161,41 @@ func TestServeRequiresSetup(t *testing.T) {
 
 func timeNow() time.Time    { return time.Now() }
 func timeFuture() time.Time { return time.Now().Add(time.Hour) }
+
+func TestOpenStoreModes(t *testing.T) {
+	root := t.TempDir()
+	os.Chmod(root, 0o755)
+	parent := filepath.Join(root, "litehost")
+	data := filepath.Join(parent, "panel")
+	st, err := openStore(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if runtime.GOOS == "windows" {
+		t.Skip("modos POSIX não são verificáveis no Windows (criação verificada acima)")
+	}
+	if m := modeOf(t, parent); m != 0o755 {
+		t.Errorf("parent mode %o, want 755", m)
+	}
+	if m := modeOf(t, data); m != 0o700 {
+		t.Errorf("data mode %o, want 700", m)
+	}
+	os.Chmod(data, 0o755) // an existing, looser data dir is tightened
+	st, err = openStore(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if m := modeOf(t, data); m != 0o700 {
+		t.Errorf("existing data mode %o, want 700", m)
+	}
+}
+
+func modeOf(t *testing.T, p string) os.FileMode {
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Mode().Perm()
+}

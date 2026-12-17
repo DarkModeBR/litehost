@@ -3,6 +3,8 @@
 # Uso: curl -fsSL {{.Origin}}/install/agent.sh | sudo bash -s -- <TOKEN>
 set -euo pipefail
 
+# Tudo dentro de main(), chamado na última linha: um download cortado não executa nada.
+main() {
 ORIGIN={{.QuotedOrigin}}
 CONFIG_JSON={{.QuotedConfig}}
 TOKEN="${1:-}"
@@ -36,7 +38,7 @@ fi
 
 # ---- agente ----
 tmp="$(mktemp /usr/local/bin/.litehost-agent.XXXXXX)"
-trap 'rm -f "$tmp"' EXIT
+trap 'rm -f "${tmp:-}" "${APT_CONF:-}"' EXIT
 curl -fsSL -o "$tmp" "$ORIGIN/install/litehost-agent"
 chmod 0755 "$tmp"
 mv -f "$tmp" /usr/local/bin/litehost-agent
@@ -69,3 +71,6 @@ systemctl enable litehost-agent.service
 systemctl restart litehost-agent.service
 
 echo "Agente instalado. Ele já deve aparecer online no painel."
+}
+
+main "$@"

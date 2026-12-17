@@ -78,7 +78,15 @@ func newFlags(name string, stderr io.Writer) (*flag.FlagSet, *string) {
 
 // openStore creates the data dir (0700) and opens the database with the secret key.
 func openStore(dataDir string) (*store.Store, error) {
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+	// Parents stay world-traversable: /var/lib/litehost is shared with the agent, whose bot
+	// users must reach their directories. Only the data dir itself is private.
+	if err := os.MkdirAll(filepath.Dir(dataDir), 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.Mkdir(dataDir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	if err := os.Chmod(dataDir, 0o700); err != nil {
 		return nil, err
 	}
 	box, err := secret.LoadOrCreateKey(filepath.Join(dataDir, "secret.key"))
