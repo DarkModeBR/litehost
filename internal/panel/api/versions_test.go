@@ -3,6 +3,8 @@ package api_test
 import (
 	"bytes"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -207,5 +209,31 @@ func TestPreviewVersion(t *testing.T) {
 	}
 	if r := f.doJSON("POST", "/api/bots/abcd1234/versions/0123456789abcdef/preview", map[string]any{}); r.code != 404 {
 		t.Fatalf("unknown: %d", r.code)
+	}
+}
+
+func TestLegacyZipStillServedAfterInterruptedMigration(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.addBot("abcd1234", f.node.ID)
+	data := makeZip(t, nodeZip)
+	bots := filepath.Join(f.up.Dir, "bots")
+	if err := os.MkdirAll(filepath.Join(bots, "abcd1234"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bots, "abcd1234.zip"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A crash left a truncated copy behind without a row.
+	if err := os.WriteFile(f.up.VersionPath("abcd1234", "0123456789abcdef"), data[:9], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ { // the second run is a no-op
+		if err := f.up.MigrateLegacy(); err != nil {
+			t.Fatal(err)
+		}
+		r := f.do("GET", "/api/agent/download/abcd1234", nil, map[string]string{"Authorization": "Bearer " + f.token})
+		if r.code != 200 || !bytes.Equal(r.body, data) {
+			t.Fatalf("run %d: %d, %d bytes", i, r.code, len(r.body))
+		}
 	}
 }

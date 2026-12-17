@@ -291,3 +291,72 @@ func TestCleanup(t *testing.T) {
 		t.Fatal("discard kept upload")
 	}
 }
+
+func TestMigrateLegacyConvergesAfterInterruption(t *testing.T) {
+	data := zipBytes(t, nodeProject)
+	setup := func(t *testing.T) (*Uploads, *store.Store, string) {
+		u, st := newUploads(t)
+		addBot(t, st, "abcd1234")
+		if err := os.MkdirAll(filepath.Join(u.Dir, "bots", "abcd1234"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		legacy := filepath.Join(u.Dir, "bots", "abcd1234.zip")
+		if err := os.WriteFile(legacy, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return u, st, legacy
+	}
+	check := func(t *testing.T, u *Uploads, st *store.Store, legacy string) {
+		t.Helper()
+		if err := u.MigrateLegacy(); err != nil {
+			t.Fatal(err)
+		}
+		vs, _ := st.ListVersions("abcd1234")
+		if len(vs) != 1 || !vs[0].Current {
+			t.Fatalf("%+v", vs)
+		}
+		got, err := os.ReadFile(u.VersionPath("abcd1234", vs[0].ID))
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("current zip not served intact: %v", err)
+		}
+		if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("legacy kept")
+		}
+		ents, _ := os.ReadDir(filepath.Join(u.Dir, "bots", "abcd1234"))
+		if len(ents) != 1 {
+			t.Fatalf("stray files: %v", ents)
+		}
+	}
+	t.Run("partial copy left by a crash", func(t *testing.T) {
+		u, st, legacy := setup(t)
+		os.WriteFile(filepath.Join(u.Dir, "bots", "abcd1234", "mig-123.part"), data[:5], 0o600)
+		check(t, u, st, legacy)
+	})
+	t.Run("version file without a row", func(t *testing.T) {
+		u, st, legacy := setup(t)
+		os.WriteFile(u.VersionPath("abcd1234", NewVersionID()), data, 0o600)
+		check(t, u, st, legacy)
+	})
+	t.Run("truncated version file without a row", func(t *testing.T) {
+		u, st, legacy := setup(t)
+		os.WriteFile(u.VersionPath("abcd1234", NewVersionID()), data[:7], 0o600)
+		check(t, u, st, legacy)
+	})
+	t.Run("row added but legacy not yet removed", func(t *testing.T) {
+		u, st, legacy := setup(t)
+		v := store.Version{ID: NewVersionID(), BotID: "abcd1234", CreatedAt: time.Now(), Size: int64(len(data)), FileCount: 2}
+		os.WriteFile(u.VersionPath("abcd1234", v.ID), data, 0o600)
+		if _, err := st.AddVersion(v); err != nil {
+			t.Fatal(err)
+		}
+		check(t, u, st, legacy)
+	})
+	t.Run("row present but its file lost", func(t *testing.T) {
+		u, st, legacy := setup(t)
+		v := store.Version{ID: NewVersionID(), BotID: "abcd1234", CreatedAt: time.Now(), Size: int64(len(data)), FileCount: 2}
+		if _, err := st.AddVersion(v); err != nil {
+			t.Fatal(err)
+		}
+		check(t, u, st, legacy)
+	})
+}

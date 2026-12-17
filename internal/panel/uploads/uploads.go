@@ -214,9 +214,12 @@ func (u *Uploads) RemoveBot(botID string) error {
 	return err
 }
 
-// MigrateLegacy moves a pre-versions <Dir>/bots/<botID>.zip into the bot's versions folder as
-// its current version. It is idempotent: bots that already have versions, or that no longer
-// exist, are left alone.
+// MigrateLegacy turns a pre-versions <Dir>/bots/<botID>.zip into the bot's current version.
+// It is crash-safe and idempotent: the zip is copied (temp name, fsync, rename) into the version
+// folder, then the row is added, and only then is the legacy file removed. Whatever point a crash
+// hits, the next run converges: a bot whose current version file is present just loses a
+// leftover legacy zip; a half-done copy or a version file without a row is discarded and redone.
+// Bots that no longer exist are left alone.
 func (u *Uploads) MigrateLegacy() error {
 	if u.Store == nil {
 		return errors.New("uploads: sem store")
@@ -233,38 +236,118 @@ func (u *Uploads) MigrateLegacy() error {
 		if !ok || !e.Type().IsRegular() || !protocol.ValidBotID(botID) {
 			continue
 		}
-		legacy := filepath.Join(u.bots(), e.Name())
-		if _, err := u.Store.GetBot(botID); err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				continue
-			}
+		if err := u.migrateOne(botID, filepath.Join(u.bots(), e.Name())); err != nil {
 			return err
 		}
-		if _, err := u.Store.CurrentVersion(botID); err == nil {
-			continue // already versioned; the leftover file is stale
-		} else if !errors.Is(err, store.ErrNotFound) {
-			return err
+	}
+	return nil
+}
+
+func (u *Uploads) migrateOne(botID, legacy string) error {
+	if _, err := u.Store.GetBot(botID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
 		}
-		fi, err := os.Stat(legacy)
-		if err != nil {
-			return err
+		return err
+	}
+	cur, err := u.Store.CurrentVersion(botID)
+	if err == nil {
+		if fi, serr := os.Stat(u.VersionPath(botID, cur.ID)); serr == nil && fi.Mode().IsRegular() {
+			return removeIfExists(legacy) // already migrated; the legacy file is a leftover
 		}
+		// A row without its file (e.g. the file was lost): fall through and restore it from the legacy zip.
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	fi, err := os.Stat(legacy)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(u.botDir(botID), 0o700); err != nil {
+		return err
+	}
+	u.dropUnreferenced(botID)
+	v := cur
+	if v.ID == "" {
 		count := 0
 		if l, err := inspect(legacy); err == nil {
 			count = len(l.Files)
 		}
-		v := store.Version{ID: NewVersionID(), BotID: botID, CreatedAt: fi.ModTime(), Size: fi.Size(), FileCount: count, Current: true}
-		if err := os.MkdirAll(u.botDir(botID), 0o700); err != nil {
-			return err
-		}
-		if err := os.Rename(legacy, u.VersionPath(botID, v.ID)); err != nil {
-			return err
-		}
+		v = store.Version{ID: NewVersionID(), BotID: botID, CreatedAt: fi.ModTime(), Size: fi.Size(), FileCount: count, Current: true}
+	}
+	if err := copyDurable(legacy, u.VersionPath(botID, v.ID)); err != nil {
+		return err
+	}
+	if cur.ID == "" {
 		if _, err := u.Store.AddVersion(v); err != nil {
-			os.Rename(u.VersionPath(botID, v.ID), legacy)
-			return err
+			return err // the copy stays; the next run drops it as unreferenced and redoes it
 		}
 	}
+	return removeIfExists(legacy)
+}
+
+// dropUnreferenced removes files in the bot's version folder that no version row names
+// (partial copies and orphans left by an interrupted migration).
+func (u *Uploads) dropUnreferenced(botID string) {
+	vs, err := u.Store.ListVersions(botID)
+	if err != nil {
+		return
+	}
+	known := map[string]bool{}
+	for _, v := range vs {
+		known[v.ID+".zip"] = true
+	}
+	ents, err := os.ReadDir(u.botDir(botID))
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		if e.Type().IsRegular() && !known[e.Name()] {
+			os.Remove(filepath.Join(u.botDir(botID), e.Name()))
+		}
+	}
+}
+
+func removeIfExists(p string) error {
+	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// copyDurable copies src to dst through a temp file in dst's folder: write, fsync, rename, so
+// dst is either absent or complete.
+func copyDurable(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(dst), "mig-*.part")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			tmp.Close()
+			os.Remove(name)
+		}
+	}()
+	if _, err := io.Copy(tmp, in); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(name, dst); err != nil {
+		return err
+	}
+	ok = true
 	return nil
 }
 
