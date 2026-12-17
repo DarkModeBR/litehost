@@ -1,15 +1,17 @@
 <script>
   // Backups tab: the copies of the bot kept on other machines (daily at 04:00, on demand, and
-  // before a restore). Download streams the zip from the holder; delete asks first. Progress of
-  // a running backup arrives as bot.job events.
+  // before a restore). Download streams the zip from the holder; restore opens RestoreDialog
+  // (here or on another machine); delete asks first. Progress of a running backup or restore
+  // arrives as bot.job events.
   import { onMount, untrack } from 'svelte'
   import { api } from '../lib/api.js'
   import { botJobs, nodeOnline, onBotJob, onNodeUpdated } from '../lib/live.js'
   import { formatBytes, formatDate, since } from '../lib/format.js'
-  import { backupState, backupSummary, downloadUrl, groupByDay, jobText, kindIcon, kindLabel } from '../lib/backups.js'
+  import { backupState, backupSummary, downloadUrl, groupByDay, jobLabel, jobText, kindIcon, kindLabel } from '../lib/backups.js'
   import { toast } from '../lib/toast.js'
   import Modal from './Modal.svelte'
   import NodeMark from './NodeMark.svelte'
+  import RestoreDialog from './RestoreDialog.svelte'
 
   let { bot, offline = false } = $props()
 
@@ -24,6 +26,9 @@
   let target = $state(null)
   let deleting = $state(false)
   let deleteError = $state('')
+
+  let restoreOpen = $state(false)
+  let restoreFrom = $state(null)
 
   async function load() {
     try {
@@ -41,6 +46,10 @@
     load()
     const t = setInterval(() => (now = Date.now()), 30000)
     const offJob = onBotJob(bot.id, (j) => {
+      if (j.job === 'restore' || j.job === 'move') {
+        if (j.phase !== 'running') load() // the safety backup's row, holders that changed (toasts: BotDetail)
+        return
+      }
       if (j.job !== 'backup') return
       if (j.phase === 'done') {
         toast.info('Backup concluído.')
@@ -72,8 +81,9 @@
   const summary = $derived(backupSummary(backups))
   const groups = $derived(groupByDay(backups, now))
   const job = $derived($botJobs[bot.id])
-  const live = $derived(job?.job === 'backup' && job.phase === 'running' ? job : null)
-  const running = $derived(!!live || !!summary.running)
+  const jobRunning = $derived(job?.phase === 'running' ? job : null) // any job: backup, restore, move, rollback
+  const live = $derived(jobRunning && (jobRunning.job === 'backup' || jobRunning.job === 'restore') ? jobRunning : null)
+  const running = $derived(!!jobRunning || !!summary.running)
 
   async function backupNow() {
     starting = true
@@ -107,6 +117,11 @@
     } finally {
       deleting = false
     }
+  }
+
+  function askRestore(b) {
+    restoreFrom = b
+    restoreOpen = true
   }
 
   const holder = (b) => nodes[b.nodeId] ?? null
@@ -156,7 +171,7 @@
     <div class="progress panel" role="status" aria-live="polite">
       <span class="spinner" aria-hidden="true"></span>
       <div class="p-text">
-        <strong>Backup em andamento</strong>
+        <strong>{live.job === 'restore' ? 'Restauração em andamento' : 'Backup em andamento'}</strong>
         <span class="muted num">{jobText(live) || 'Preparando…'}</span>
       </div>
       <span class="bar" aria-hidden="true"><span></span></span>
@@ -175,6 +190,16 @@
         {/if}
       </span>
     </p>
+  {/if}
+
+  {#if offline && summary.available > 0 && !running}
+    <div class="recover panel" role="note">
+      <span class="r-icon" aria-hidden="true"><i class="bi bi-life-preserver"></i></span>
+      <p>
+        <strong>A máquina do bot está offline.</strong>
+        <span class="muted">Para colocá-lo de volta no ar, use <em>Restaurar</em> num backup disponível e escolha outra máquina. Quando a antiga voltar, a cópia de lá é apagada sozinha.</span>
+      </p>
+    </div>
   {/if}
 
   {#if loadError}
@@ -226,6 +251,15 @@
               </div>
               <div class="actions">
                 {#if b.status === 'ok'}
+                  <button
+                    class="btn btn-sm"
+                    type="button"
+                    disabled={!b.available || running}
+                    title={!b.available ? 'A máquina que guarda este backup está offline' : running ? `${jobLabel(jobRunning?.job ?? 'backup')} em andamento` : undefined}
+                    onclick={() => askRestore(b)}
+                  >
+                    <i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>Restaurar
+                  </button>
                   {#if b.available}
                     <a class="btn btn-sm" href={downloadUrl(bot.id, b.id)} download>
                       <i class="bi bi-download" aria-hidden="true"></i>Baixar
@@ -249,6 +283,8 @@
     {/each}
   {/if}
 </div>
+
+<RestoreDialog bind:open={restoreOpen} {bot} backup={restoreFrom} />
 
 <Modal bind:open={confirmOpen} title="Apagar backup" icon="bi-trash3" locked={deleting}>
   {#if target}
@@ -394,6 +430,36 @@
     to {
       transform: rotate(360deg);
     }
+  }
+  .recover {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 14px 18px;
+    border-color: rgb(245 158 11 / 0.3);
+    background: linear-gradient(90deg, var(--warn-bg), transparent 70%), var(--surface);
+    animation: rise var(--t) var(--ease);
+  }
+  .recover p {
+    display: grid;
+    gap: 2px;
+    font-size: 0.875rem;
+  }
+  .recover em {
+    color: var(--text);
+    font-style: normal;
+    font-weight: 600;
+  }
+  .r-icon {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 34px;
+    height: 34px;
+    border: 1px solid rgb(245 158 11 / 0.35);
+    border-radius: 10px;
+    color: var(--warn);
+    font-size: 1rem;
   }
   .note-warn a {
     color: inherit;

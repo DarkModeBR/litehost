@@ -1,7 +1,7 @@
 <script>
   import { onMount, untrack } from 'svelte'
   import { api } from '../lib/api.js'
-  import { botStatus, botJobs, nodeOnline, metrics, connected, primeBots, primeNodes, onNodeUpdated } from '../lib/live.js'
+  import { botStatus, botJobs, nodeOnline, metrics, connected, primeBots, primeNodes, onBotJob, onNodeUpdated } from '../lib/live.js'
   import { displayStatus, formatMB, formatPercent, languageIcon, languageLabel, statusTone } from '../lib/format.js'
   import { toast } from '../lib/toast.js'
   import StatusBadge from '../components/StatusBadge.svelte'
@@ -13,6 +13,7 @@
   import BotVersions from '../components/BotVersions.svelte'
   import NodeMark from '../components/NodeMark.svelte'
   import BotBackups from '../components/BotBackups.svelte'
+  import MoveDialog from '../components/MoveDialog.svelte'
   import { jobLabel, jobText } from '../lib/backups.js'
 
   let { id } = $props()
@@ -24,6 +25,7 @@
   let tab = $state('console')
   let pending = $state('') // start | stop | restart
   let updateOpen = $state(false)
+  let moveOpen = $state(false)
   let settingsKey = $state(0) // remount the settings form after an outside change
 
   const TABS = [
@@ -59,9 +61,22 @@
 
   onMount(() => {
     load()
-    return onNodeUpdated((ids) => {
+    const offNodes = onNodeUpdated((ids) => {
       if (bot && ids.includes(bot.nodeId)) loadNode()
     })
+    // A restore or move may change the bot's machine: reload it when one ends.
+    const offJob = onBotJob(id, (j) => {
+      if ((j.job !== 'restore' && j.job !== 'move') || j.phase === 'running') return
+      const what = j.job === 'move' ? 'A mudança de máquina' : 'A restauração'
+      if (j.phase === 'done') toast.info(j.message || `${what} terminou.`)
+      else toast.error(`${what} falhou: ${j.message || 'erro desconhecido.'}`)
+      load()
+      settingsKey++
+    })
+    return () => {
+      offNodes()
+      offJob()
+    }
   })
 
   let wasConnected = false
@@ -80,6 +95,8 @@
   const installing = $derived(raw === 'installing')
   // A long operation running on the bot (backup, restore, move, rollback), from bot.job events.
   const job = $derived($botJobs[id]?.phase === 'running' ? $botJobs[id] : null)
+  // While a restore or move runs, the bot's machine is about to change: commands wait.
+  const relocating = $derived(job?.job === 'restore' || job?.job === 'move')
 
   const VERB = { start: 'Ligando…', stop: 'Desligando…', restart: 'Reiniciando…' }
 
@@ -210,21 +227,25 @@
         </div>
       </div>
 
-      <div class="controls" title={offline ? 'A máquina está offline' : undefined}>
+      <div class="controls" title={offline ? 'A máquina está offline' : relocating ? `${jobLabel(job.job)} em andamento` : undefined}>
         {#if live}
-          <button class="btn" type="button" disabled={!!pending || offline} onclick={() => act('stop')}>
+          <button class="btn" type="button" disabled={!!pending || offline || relocating} onclick={() => act('stop')}>
             <i class="bi bi-stop-fill" aria-hidden="true"></i>{pending === 'stop' ? VERB.stop : 'Desligar'}
           </button>
         {:else}
-          <button class="btn btn-primary" type="button" disabled={!!pending || offline || installing} onclick={() => act('start')}>
+          <button class="btn btn-primary" type="button" disabled={!!pending || offline || installing || relocating} onclick={() => act('start')}>
             <i class="bi bi-play-fill" aria-hidden="true"></i>{pending === 'start' ? VERB.start : 'Ligar'}
           </button>
         {/if}
-        <button class="btn" type="button" disabled={!!pending || offline || installing} onclick={() => act('restart')}>
+        <button class="btn" type="button" disabled={!!pending || offline || installing || relocating} onclick={() => act('restart')}>
           <i class="bi bi-arrow-clockwise" class:spin={pending === 'restart'} aria-hidden="true"></i>{pending === 'restart' ? VERB.restart : 'Reiniciar'}
         </button>
-        <button class="btn" type="button" disabled={offline || installing} onclick={() => (updateOpen = true)}>
+        <button class="btn" type="button" disabled={offline || installing || relocating} onclick={() => (updateOpen = true)}>
           <i class="bi bi-cloud-arrow-up" aria-hidden="true"></i>Atualizar (novo zip)
+        </button>
+        <span class="spacer" aria-hidden="true"></span>
+        <button class="btn" type="button" disabled={!!job} title={job ? `${jobLabel(job.job)} em andamento` : 'Levar o bot e os dados para outra máquina'} onclick={() => (moveOpen = true)}>
+          <i class="bi bi-arrow-left-right" aria-hidden="true"></i>Mover
         </button>
       </div>
     </header>
@@ -270,6 +291,7 @@
     {/if}
 
     <UpdateDialog bind:open={updateOpen} {bot} onupdated={onUpdated} />
+    <MoveDialog bind:open={moveOpen} {bot} sourceOnline={!offline} onbackups={() => (tab = 'backups')} />
   {/if}
 </section>
 
@@ -414,6 +436,9 @@
     gap: 8px;
     padding-top: 18px;
     border-top: 1px solid var(--border);
+  }
+  .spacer {
+    flex: 1;
   }
   .spin {
     animation: spin 0.9s linear infinite;
