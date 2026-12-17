@@ -23,8 +23,10 @@ jobs:
         run: bash scripts/build.sh
         env:
           VERSION: ${{ github.ref_name }}
-      - name: Go tests
-        run: go test ./...
+      - name: Go tests (race detector)
+        run: go test -race ./...
+        env:
+          CGO_ENABLED: '1'
       - name: Web tests
         run: cd web && npx vitest run
       - name: Publish release

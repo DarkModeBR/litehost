@@ -100,10 +100,10 @@ main() {
 
   while :; do
     printf 'Senha do painel (mínimo 12 caracteres; não aparece ao digitar): ' >/dev/tty
-    read -rs pw1 </dev/tty
+    IFS= read -rs pw1 </dev/tty
     printf '\n' >/dev/tty
     printf 'Repita a senha: ' >/dev/tty
-    read -rs pw2 </dev/tty
+    IFS= read -rs pw2 </dev/tty
     printf '\n' >/dev/tty
     if [ "$pw1" != "$pw2" ]; then
       echo "As senhas não conferem. Tente de novo." >/dev/tty
@@ -117,7 +117,7 @@ main() {
 
   # O Let's Encrypt só emite o certificado se o nome apontar para esta máquina e a porta 80 estiver aberta.
   local resolved myip
-  resolved="$(getent hosts "$domain" | awk '{print $1; exit}' || true)"
+  resolved="$(getent ahostsv4 "$domain" | awk '{print $1; exit}' || true)"
   myip="$(curl -fsS --max-time 10 https://api.ipify.org 2>/dev/null || true)"
   if [ -z "$resolved" ] || [ -z "$myip" ] || [ "$resolved" != "$myip" ]; then
     echo "Aviso: $domain aponta para '${resolved:-nada}', mas o IP público desta máquina é '${myip:-desconhecido}'." >&2
@@ -169,6 +169,7 @@ Wants=network-online.target
 [Service]
 User=litehost
 ExecStart=$bin/litehost-panel serve --data $data
+Environment=GOMEMLIMIT=48MiB
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
@@ -213,12 +214,34 @@ Wants=network-online.target
 [Service]
 User=root
 ExecStart=/usr/local/bin/litehost-agent -config /etc/litehost/agent.json
+Environment=GOMEMLIMIT=24MiB
 Restart=always
 RestartSec=3
 
 [Install]
 WantedBy=multi-user.target
 UNIT
+
+  # O agente local conecta em https://$domain. Antes do certificado existir, cada tentativa dele
+  # faria o painel pedir uma nova validação ao Let's Encrypt, que bloqueia o nome por até uma
+  # hora depois de 5 falhas. Por isso só ligamos o agente quando o HTTPS responde (401 = painel
+  # no ar, sem sessão), esperando até ~2 min.
+  echo "==> Esperando o HTTPS do painel responder (até ~2 min)"
+  local code="" try
+  for try in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "https://$domain/api/me" 2>/dev/null || true)"
+    if [ "$code" = "401" ]; then
+      break
+    fi
+    sleep 10
+  done
+  if [ "$code" != "401" ]; then
+    echo "Aviso: https://$domain ainda não respondeu (o certificado HTTPS não foi emitido)." >&2
+    echo "Confira se o DuckDNS aponta para o IP desta máquina e se as portas 80 e 443 estão abertas" >&2
+    echo "na Security List da VCN (console da Oracle) e no firewall. O agente local será ligado mesmo assim." >&2
+    echo "Atenção: depois de 5 falhas o Let's Encrypt bloqueia novas tentativas para este nome por até uma hora;" >&2
+    echo "se isso acontecer, corrija o DNS/portas e espere: o painel emite o certificado sozinho depois." >&2
+  fi
   systemctl daemon-reload
   systemctl enable litehost-agent.service
   systemctl restart litehost-agent.service

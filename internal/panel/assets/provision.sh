@@ -18,6 +18,14 @@ if ! command -v node >/dev/null 2>&1 || [ "$(node -v | cut -d. -f1)" != "v24" ];
   curl -fsSL https://deb.nodesource.com/setup_24.x </dev/null | bash -
   apt-get -o DPkg::Lock::Timeout=600 install -y nodejs </dev/null
 fi
+case "$(node -v 2>/dev/null || true)" in
+  v24.*) ;;
+  *)
+    echo "Erro: o Node.js 24 não foi instalado (node -v: $(node -v 2>/dev/null || echo ausente))." >&2
+    echo "Remova o Node.js antigo (apt-get remove nodejs) e rode o instalador de novo." >&2
+    exit 1
+    ;;
+esac
 
 mkdir -p /etc/systemd/journald.conf.d
 printf '[Journal]\nSystemMaxUse=300M\n' > /etc/systemd/journald.conf.d/litehost.conf

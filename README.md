@@ -26,8 +26,11 @@ bash scripts/build.sh          # Windows: scripts/build.ps1
 go test ./...
 cd web && npx vitest run
 
-# modo dev: painel sem TLS
-go run ./cmd/litehost-panel serve --dev
+# modo dev: painel sem TLS, dados em .devdata/ (ignorado pelo git)
+# 1) configura uma vez; a senha (mínimo 12 caracteres) vai pelo stdin
+printf '%s\n' 'senha-de-dev-1234' | go run ./cmd/litehost-panel setup --domain localhost --data .devdata
+# 2) sobe o painel em http://127.0.0.1:8080
+go run ./cmd/litehost-panel serve --dev --data .devdata
 cd web && npm run dev          # interface com recarregamento
 ```
 

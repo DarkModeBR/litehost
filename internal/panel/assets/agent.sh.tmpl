@@ -33,6 +33,13 @@ if ! grep -q '^VERSION_ID="22.04"' /etc/os-release 2>/dev/null || ! grep -q '^ID
   echo "Aviso: este script foi feito para Ubuntu 22.04; continuando mesmo assim." >&2
 fi
 
+# Confere que o painel serve o binário do agente antes de gastar minutos com o apt.
+if ! curl -fsI -o /dev/null "$ORIGIN/install/litehost-agent"; then
+  echo "Erro: o painel não está servindo o binário do agente ($ORIGIN/install/litehost-agent)." >&2
+  echo "Atualize o painel (o binário do agente vai dentro dele) e tente de novo." >&2
+  exit 1
+fi
+
 # ---- preparação da máquina (provision.sh) ----
 {{.Provision}}
 
@@ -40,6 +47,10 @@ fi
 tmp="$(mktemp /usr/local/bin/.litehost-agent.XXXXXX)"
 trap 'rm -f "${tmp:-}" "${APT_CONF:-}"' EXIT
 curl -fsSL -o "$tmp" "$ORIGIN/install/litehost-agent"
+if [ ! -s "$tmp" ]; then
+  echo "Erro: o download do agente veio vazio." >&2
+  exit 1
+fi
 chmod 0755 "$tmp"
 mv -f "$tmp" /usr/local/bin/litehost-agent
 
@@ -59,6 +70,7 @@ Wants=network-online.target
 [Service]
 User=root
 ExecStart=/usr/local/bin/litehost-agent -config /etc/litehost/agent.json
+Environment=GOMEMLIMIT=24MiB
 Restart=always
 RestartSec=3
 
