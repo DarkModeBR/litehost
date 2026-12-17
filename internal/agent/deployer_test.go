@@ -214,6 +214,7 @@ func TestDeployUpdateKeepsData(t *testing.T) {
 	app := e.lay.AppDir(tid)
 	os.WriteFile(filepath.Join(app, "data.db"), []byte("bot-data"), 0o644)
 	os.WriteFile(filepath.Join(app, "data.db-wal"), []byte("wal"), 0o644)
+	os.WriteFile(filepath.Join(app, "data.db-shm"), []byte("shm"), 0o644)
 	e.zip = mkZip(t, map[string]string{"index.js": "v2", "package.json": "{}", "data.db": "zip-data"})
 	err := e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(true), Mode: "update"})
 	if err != nil {
@@ -227,6 +228,9 @@ func TestDeployUpdateKeepsData(t *testing.T) {
 	}
 	if rd(t, filepath.Join(app, "data.db")) != "bot-data" || rd(t, filepath.Join(app, "index.js")) != "v2" {
 		t.Fatal("data kept / code updated")
+	}
+	if rd(t, filepath.Join(app, "data.db-wal")) != "wal" || rd(t, filepath.Join(app, "data.db-shm")) != "shm" {
+		t.Fatal("wal/shm changed")
 	}
 	pm, _ := LoadManifest(e.lay.PrevManifestPath(tid))
 	if len(pm) != 2 {
@@ -457,5 +461,81 @@ func TestStatePersists(t *testing.T) {
 	s3, _ := LoadState(p)
 	if _, ok := s3.Get(tid); ok {
 		t.Fatal("not deleted")
+	}
+}
+
+func TestUpdateBackupFailureResumesBot(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	create(t, e, true)
+	app := e.lay.AppDir(tid)
+	os.WriteFile(filepath.Join(app, "data.db"), []byte("bot-data"), 0o644)
+	// Establish a rollback point first.
+	e.zip = mkZip(t, map[string]string{"index.js": "v2", "package.json": "{}"})
+	if err := e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(true), Mode: "update"}); err != nil {
+		t.Fatal(err)
+	}
+	prevBefore := rd(t, filepath.Join(e.lay.PrevDir(tid), "index.js"))
+	pmBefore := rd(t, e.lay.PrevManifestPath(tid))
+	e.d.backup = func(a, p string) error { return errors.New("disco cheio") }
+	starts := e.called("systemctl start")
+	e.zip = mkZip(t, map[string]string{"index.js": "v3", "package.json": "{}"})
+	err := e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(true), Mode: "update"})
+	if err == nil {
+		t.Fatal("want error")
+	}
+	if e.called("systemctl start") != starts+1 {
+		t.Fatal("bot not restarted")
+	}
+	if e.d.State.InstallFailed(tid) {
+		t.Fatal("must not be install_failed")
+	}
+	if rd(t, filepath.Join(app, "data.db")) != "bot-data" || rd(t, filepath.Join(app, "index.js")) != "v2" {
+		t.Fatal("app changed")
+	}
+	if rd(t, filepath.Join(e.lay.PrevDir(tid), "index.js")) != prevBefore || rd(t, e.lay.PrevManifestPath(tid)) != pmBefore {
+		t.Fatal("rollback point damaged")
+	}
+	if st := e.statuses(); st[len(st)-1] == protocol.StatusInstallFailed {
+		t.Fatalf("statuses %v", st)
+	}
+}
+
+func TestCreateExistingRejected(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	create(t, e, true)
+	n := len(e.fr.Calls)
+	err := e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(true), Mode: "create"})
+	if err == nil || err.Error() != "Este bot já existe; use a atualização." {
+		t.Fatalf("err %v", err)
+	}
+	if len(e.fr.Calls) != n {
+		t.Fatalf("runner calls: %v", e.fr.Calls[n:])
+	}
+}
+
+func TestRestoreKeepsData(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	create(t, e, true)
+	app := e.lay.AppDir(tid)
+	e.zip = mkZip(t, map[string]string{"index.js": "v2", "package.json": "{}", "v2only.js": "x"})
+	if err := e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(true), Mode: "update"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"data.db", "data.db-wal", "data.db-shm"} {
+		os.WriteFile(filepath.Join(app, n), []byte("new-"+n), 0o644)
+	}
+	if err := e.d.Restore(context.Background(), tid); err != nil {
+		t.Fatal(err)
+	}
+	if rd(t, filepath.Join(app, "index.js")) != "v1" {
+		t.Fatal("code")
+	}
+	if _, err := os.Stat(filepath.Join(app, "v2only.js")); err == nil {
+		t.Fatal("v2only remains")
+	}
+	for _, n := range []string{"data.db", "data.db-wal", "data.db-shm"} {
+		if rd(t, filepath.Join(app, n)) != "new-"+n {
+			t.Fatalf("%s rolled back", n)
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -31,37 +32,87 @@ func exists(base, rel string) bool {
 	return err == nil
 }
 
-func TestBackupRestore(t *testing.T) {
+func TestBackupSkipsIgnored(t *testing.T) {
 	root := t.TempDir()
 	app, prev := filepath.Join(root, "app"), filepath.Join(root, "prev")
-	write(t, app, "a.js", "orig")
-	write(t, app, "data.db", "db")
+	write(t, app, "a.js", "a")
 	write(t, app, "node_modules/x", "nm")
-	write(t, app, "sub/deep.js", "deep")
 	if err := Backup(app, prev); err != nil {
 		t.Fatal(err)
 	}
-	if exists(prev, "node_modules") {
-		t.Error("backup copied node_modules")
+	if exists(prev, "node_modules") || !exists(prev, "a.js") {
+		t.Error("backup content wrong")
 	}
-	write(t, app, "a.js", "edited")
-	write(t, app, "b.js", "new")
-	write(t, app, "sub/extra.js", "e")
-	write(t, app, "sub/node_modules/z", "keep")
-	if err := Restore(prev, app); err != nil {
+	if matches, _ := filepath.Glob(prev + ".tmp-*"); len(matches) != 0 {
+		t.Errorf("temp dirs left: %v", matches)
+	}
+}
+
+func TestBackupFailureKeepsOldPrev(t *testing.T) {
+	root := t.TempDir()
+	app, prev := filepath.Join(root, "app"), filepath.Join(root, "prev")
+	write(t, prev, "old.js", "old")
+	write(t, app, "a.js", "a")
+	// A directory with no read permission is not portable; force a failure
+	// through a missing source dir instead.
+	if err := Backup(filepath.Join(root, "missing"), prev); err == nil {
+		t.Fatal("expected error")
+	}
+	if read(t, prev, "old.js") != "old" {
+		t.Error("old prev damaged")
+	}
+	if matches, _ := filepath.Glob(prev + ".tmp-*"); len(matches) != 0 {
+		t.Errorf("temp dirs left: %v", matches)
+	}
+}
+
+func TestRestoreCodeKeepsData(t *testing.T) {
+	root := t.TempDir()
+	app, prev := filepath.Join(root, "app"), filepath.Join(root, "prev")
+	// v1
+	write(t, app, "index.js", "v1")
+	write(t, app, "old-only.js", "o")
+	m1, _ := HashTree(app)
+	// update to v2: backup v1, code changes, bot writes data
+	if err := Backup(app, prev); err != nil {
 		t.Fatal(err)
 	}
-	if read(t, app, "a.js") != "orig" {
-		t.Error("a.js not restored")
+	write(t, app, "index.js", "v2")
+	write(t, app, "v2-only.js", "n")
+	os.Remove(filepath.Join(app, "old-only.js"))
+	m2, _ := HashTree(app)
+	write(t, app, "data.db", "db")
+	write(t, app, "data.db-wal", "wal")
+	write(t, app, "data.db-shm", "shm")
+	write(t, app, "node_modules/x", "nm")
+	if err := RestoreCode(prev, app, m1, m2); err != nil {
+		t.Fatal(err)
 	}
-	if exists(app, "b.js") || exists(app, "sub/extra.js") {
-		t.Error("new files not removed")
+	if read(t, app, "index.js") != "v1" || read(t, app, "old-only.js") != "o" {
+		t.Error("code not restored")
 	}
-	if read(t, app, "data.db") != "db" || read(t, app, "sub/deep.js") != "deep" {
-		t.Error("data lost")
+	if exists(app, "v2-only.js") {
+		t.Error("v2-only file not removed")
 	}
-	if read(t, app, "node_modules/x") != "nm" || read(t, app, "sub/node_modules/z") != "keep" {
+	if read(t, app, "data.db") != "db" || read(t, app, "data.db-wal") != "wal" || read(t, app, "data.db-shm") != "shm" {
+		t.Error("data rolled back")
+	}
+	if read(t, app, "node_modules/x") != "nm" {
 		t.Error("node_modules touched")
+	}
+}
+
+func TestRestoreCodeDataWinsOverPrevPath(t *testing.T) {
+	root := t.TempDir()
+	app, prev := filepath.Join(root, "app"), filepath.Join(root, "prev")
+	write(t, prev, "cfg.json", "from-prev")
+	write(t, app, "cfg.json", "bot-edited")
+	prevM := Manifest{"cfg.json": "x"}
+	if err := RestoreCode(prev, app, prevM, Manifest{}); err != nil {
+		t.Fatal(err)
+	}
+	if read(t, app, "cfg.json") != "bot-edited" {
+		t.Error("data overwritten")
 	}
 }
 
@@ -103,26 +154,31 @@ func TestSymlinksNeverFollowed(t *testing.T) {
 	if exists(prev, "link.txt") || exists(prev, "linkdir") {
 		t.Error("backup copied a symlink")
 	}
-	if err := Restore(prev, app); err != nil {
+	if err := RestoreCode(prev, app, m, m); err != nil {
 		t.Fatal(err)
 	}
-	if exists(app, "link.txt") || exists(app, "linkdir") {
-		t.Error("restore left symlinks")
+	if !exists(app, "link.txt") || !exists(app, "linkdir") {
+		t.Error("restore must not remove bot symlinks it does not own")
 	}
 	if read(t, outside, "secret.txt") != "secret" || read(t, outside, "dir/inner.txt") != "inner" {
 		t.Error("outside files touched")
 	}
 }
 
-func TestRestoreMissingPrevLeavesAppUntouched(t *testing.T) {
+func TestRestoreCodeMissingPrevFileLeavesAppUntouched(t *testing.T) {
 	root := t.TempDir()
-	app := filepath.Join(root, "app")
+	app, prev := filepath.Join(root, "app"), filepath.Join(root, "prev")
 	write(t, app, "a.js", "orig")
-	write(t, app, "data.db", "db")
-	if err := Restore(filepath.Join(root, "prev"), app); err == nil {
-		t.Fatal("expected error")
+	m, _ := HashTree(app)
+	write(t, prev, "b.js", "b")
+	err := RestoreCode(prev, app, Manifest{"b.js": "x", "gone.js": "y"}, m)
+	if !errors.Is(err, ErrRestorePreflight) {
+		t.Fatalf("err %v", err)
 	}
-	if read(t, app, "a.js") != "orig" || read(t, app, "data.db") != "db" {
+	if read(t, app, "a.js") != "orig" || exists(app, "b.js") {
 		t.Error("app modified")
+	}
+	if err := RestoreCode(filepath.Join(root, "nope"), app, Manifest{}, m); !errors.Is(err, ErrRestorePreflight) {
+		t.Fatalf("err %v", err)
 	}
 }

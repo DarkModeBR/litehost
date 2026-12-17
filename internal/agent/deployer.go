@@ -15,6 +15,8 @@ import (
 // ErrBusy is returned when another operation is running on the same bot.
 var ErrBusy = errors.New("Já existe uma operação em andamento neste bot.")
 
+var errExists = errors.New("Este bot já existe; use a atualização.")
+
 var (
 	errNoBot      = errors.New("Bot não encontrado.")
 	errNoPrev     = errors.New("Não há versão anterior para restaurar.")
@@ -35,6 +37,8 @@ type Deployer struct {
 	mu         sync.Mutex
 	busy       map[string]bool
 	installing map[string]bool
+
+	backup func(appDir, prevDir string) error // test hook; defaults to Backup
 }
 
 func (d *Deployer) lock(id string) (func(), error) {
@@ -205,6 +209,9 @@ func (d *Deployer) create(ctx context.Context, req protocol.DeployReq) error {
 	if _, err := RenderEnvFile(req.Env); err != nil {
 		return err
 	}
+	if _, exists := d.State.Get(id); exists {
+		return errExists
+	}
 	l, closeZip, err := d.openZip(ctx, id)
 	if err != nil {
 		return err
@@ -225,10 +232,11 @@ func (d *Deployer) create(ctx context.Context, req protocol.DeployReq) error {
 				return err
 			}
 		}
-		if _, err := zipx.ExtractTo(l, d.Lay.AppDir(id), nil); err != nil {
+		written, err := zipx.ExtractTo(l, d.Lay.AppDir(id), nil)
+		if err != nil {
 			return err
 		}
-		m, err := HashTree(d.Lay.AppDir(id))
+		m, err := d.hashWritten(id, written)
 		if err != nil {
 			return err
 		}
@@ -272,22 +280,14 @@ func (d *Deployer) update(ctx context.Context, req protocol.DeployReq) error {
 	if err := d.Sys.StopUnit(id); err != nil {
 		return err
 	}
+	app := d.Lay.AppDir(id)
+	// Phase 1: nothing in app/ changes; a failure resumes the bot as it was.
+	oldM, current, err := d.prepareUpdate(id, app)
+	if err != nil {
+		return d.resume(old, fmt.Errorf("Falha ao preparar a atualização; o bot foi mantido na versão atual: %w", err))
+	}
+	// Phase 2: app/ is being modified.
 	err = func() error {
-		app := d.Lay.AppDir(id)
-		if err := Backup(app, d.Lay.PrevDir(id)); err != nil {
-			return err
-		}
-		oldM, err := LoadManifest(d.Lay.ManifestPath(id))
-		if err != nil {
-			return err
-		}
-		if err := oldM.Save(d.Lay.PrevManifestPath(id)); err != nil {
-			return err
-		}
-		current, err := HashTree(app)
-		if err != nil {
-			return err
-		}
 		if req.ReplaceAll {
 			root, err := os.OpenRoot(app)
 			if err != nil {
@@ -309,15 +309,9 @@ func (d *Deployer) update(ctx context.Context, req protocol.DeployReq) error {
 		if err != nil {
 			return err
 		}
-		after, err := HashTree(app)
+		wm, err := d.hashWritten(id, written)
 		if err != nil {
 			return err
-		}
-		wm := Manifest{}
-		for _, p := range written {
-			if h, ok := after[p]; ok {
-				wm[p] = h
-			}
 		}
 		if err := NextManifest(oldM, current, wm).Save(d.Lay.ManifestPath(id)); err != nil {
 			return err
@@ -339,6 +333,60 @@ func (d *Deployer) update(ctx context.Context, req protocol.DeployReq) error {
 		return d.failInstall(id, err)
 	}
 	return d.installAndStart(ctx, spec)
+}
+
+// prepareUpdate reads the current state and takes the backup. The rollback
+// point (prev/ + prev-manifest.json) is replaced only if both are ready.
+func (d *Deployer) prepareUpdate(id, app string) (oldM, current Manifest, err error) {
+	if oldM, err = LoadManifest(d.Lay.ManifestPath(id)); err != nil {
+		return nil, nil, err
+	}
+	if current, err = HashTree(app); err != nil {
+		return nil, nil, err
+	}
+	staging := d.Lay.PrevManifestPath(id) + ".next"
+	if err = oldM.Save(staging); err != nil {
+		return nil, nil, err
+	}
+	defer os.Remove(staging)
+	backup := d.backup
+	if backup == nil {
+		backup = Backup
+	}
+	if err = backup(app, d.Lay.PrevDir(id)); err != nil {
+		return nil, nil, err
+	}
+	if err = os.Rename(staging, d.Lay.PrevManifestPath(id)); err != nil {
+		return nil, nil, err
+	}
+	return oldM, current, nil
+}
+
+// resume restarts a bot that was stopped for an operation that failed before
+// app/ changed; it does not mark the install as failed.
+func (d *Deployer) resume(spec protocol.BotSpec, cause error) error {
+	if spec.Enabled {
+		if err := d.Sys.StartUnit(spec.ID); err != nil {
+			cause = fmt.Errorf("%w (e não foi possível religar o bot: %v)", cause, err)
+		}
+	}
+	d.emitCurrent(spec.ID)
+	return cause
+}
+
+// hashWritten hashes only the files an extraction wrote.
+func (d *Deployer) hashWritten(id string, written []string) (Manifest, error) {
+	all, err := HashTree(d.Lay.AppDir(id))
+	if err != nil {
+		return nil, err
+	}
+	m := Manifest{}
+	for _, p := range written {
+		if h, ok := all[p]; ok {
+			m[p] = h
+		}
+	}
+	return m, nil
 }
 
 // installAndStart is the shared tail: chown, install deps, start if enabled.
@@ -422,20 +470,27 @@ func (d *Deployer) Restore(ctx context.Context, id string) error {
 	if fi, err := os.Lstat(d.Lay.PrevDir(id)); err != nil || !fi.IsDir() {
 		return errNoPrev
 	}
+	if fi, err := os.Lstat(d.Lay.PrevManifestPath(id)); err != nil || !fi.Mode().IsRegular() {
+		return errNoPrev
+	}
 	if err := d.Sys.StopUnit(id); err != nil {
 		return err
 	}
-	err = func() error {
-		if err := Restore(d.Lay.PrevDir(id), d.Lay.AppDir(id)); err != nil {
-			return err
-		}
-		pm, err := LoadManifest(d.Lay.PrevManifestPath(id))
-		if err != nil {
-			return err
-		}
-		return pm.Save(d.Lay.ManifestPath(id))
-	}()
+	prevM, err := LoadManifest(d.Lay.PrevManifestPath(id))
 	if err != nil {
+		return d.resume(spec, fmt.Errorf("Falha ao ler a versão anterior: %w", err))
+	}
+	curM, err := LoadManifest(d.Lay.ManifestPath(id))
+	if err != nil {
+		return d.resume(spec, fmt.Errorf("Falha ao ler o manifesto atual: %w", err))
+	}
+	if err := RestoreCode(d.Lay.PrevDir(id), d.Lay.AppDir(id), prevM, curM); err != nil {
+		if errors.Is(err, ErrRestorePreflight) {
+			return d.resume(spec, fmt.Errorf("Falha ao restaurar; nada foi alterado: %w", err))
+		}
+		return d.failInstall(id, err)
+	}
+	if err := prevM.Save(d.Lay.ManifestPath(id)); err != nil {
 		return d.failInstall(id, err)
 	}
 	return d.installAndStart(ctx, spec)
