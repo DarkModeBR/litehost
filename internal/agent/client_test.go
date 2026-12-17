@@ -61,6 +61,7 @@ func (f *fakeOps) Restore(context.Context, string) error                   { ret
 func (f *fakeOps) Delete(context.Context, string) error                    { return nil }
 func (f *fakeOps) SetEnv(context.Context, string, map[string]string) error { return nil }
 func (f *fakeOps) SetConfig(context.Context, protocol.BotSpec) error       { return nil }
+func (f *fakeOps) PollStatuses(func([]protocol.BotState)) error            { return nil }
 func (f *fakeOps) States(context.Context) []protocol.BotState {
 	return []protocol.BotState{{ID: "abcd1234", Status: protocol.StatusRunning}}
 }

@@ -37,16 +37,27 @@ type Deployer struct {
 	mu         sync.Mutex
 	busy       map[string]bool
 	installing map[string]bool
+	gen        map[string]uint64 // bumped on every status emission; lets PollStatuses spot stale samples
+
+	// emitMu serialises "decide and emit a bot.status": every emitStatus and the status
+	// watcher's report hold it, so a watcher sample can never overtake an operation's own
+	// status. Lock order: emitMu, then mu (never the reverse); mu is never held while emitting.
+	emitMu sync.Mutex
 
 	backup func(appDir, prevDir string) error // test hook; defaults to Backup
+}
+
+// initLocked creates the maps; called with d.mu held.
+func (d *Deployer) initLocked() {
+	if d.busy == nil {
+		d.busy, d.installing, d.gen = map[string]bool{}, map[string]bool{}, map[string]uint64{}
+	}
 }
 
 func (d *Deployer) lock(id string) (func(), error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.busy == nil {
-		d.busy, d.installing = map[string]bool{}, map[string]bool{}
-	}
+	d.initLocked()
 	if d.busy[id] {
 		return nil, ErrBusy
 	}
@@ -61,9 +72,7 @@ func (d *Deployer) lock(id string) (func(), error) {
 
 func (d *Deployer) setInstalling(id string, v bool) {
 	d.mu.Lock()
-	if d.installing == nil {
-		d.installing = map[string]bool{}
-	}
+	d.initLocked()
 	d.installing[id] = v
 	d.mu.Unlock()
 }
@@ -78,19 +87,20 @@ func (d *Deployer) emit(typ string, payload any) {
 }
 
 func (d *Deployer) emitStatus(id string, st protocol.BotStatus) {
+	d.emitMu.Lock()
+	defer d.emitMu.Unlock()
+	d.mu.Lock()
+	d.initLocked()
+	d.gen[id]++
+	d.mu.Unlock()
 	d.emit(protocol.TypeBotStatus, protocol.BotState{ID: id, Status: st})
 }
 
 func (d *Deployer) emitCurrent(id string) { d.emitStatus(id, d.Status(id)) }
 
-// Status is the last known status of a bot.
-func (d *Deployer) Status(id string) protocol.BotStatus {
-	if !protocol.ValidBotID(id) {
-		return protocol.StatusMissing
-	}
-	if _, ok := d.State.Get(id); !ok {
-		return protocol.StatusMissing
-	}
+// ownStatus is the status the deployer itself decides (installing, install_failed), or ""
+// when the unit's state decides.
+func (d *Deployer) ownStatus(id string) protocol.BotStatus {
 	d.mu.Lock()
 	inst := d.installing[id]
 	d.mu.Unlock()
@@ -100,6 +110,20 @@ func (d *Deployer) Status(id string) protocol.BotStatus {
 	if d.State.InstallFailed(id) {
 		return protocol.StatusInstallFailed
 	}
+	return ""
+}
+
+// Status is the last known status of a bot.
+func (d *Deployer) Status(id string) protocol.BotStatus {
+	if !protocol.ValidBotID(id) {
+		return protocol.StatusMissing
+	}
+	if _, ok := d.State.Get(id); !ok {
+		return protocol.StatusMissing
+	}
+	if st := d.ownStatus(id); st != "" {
+		return st
+	}
 	st, err := d.Sys.UnitStatus(id)
 	if err != nil {
 		return protocol.StatusStopped
@@ -107,14 +131,86 @@ func (d *Deployer) Status(id string) protocol.BotStatus {
 	return st
 }
 
-// States reports the status of every known bot.
+// States reports the status of every known bot (the hello snapshot). The units are read
+// with one systemctl call; a bot the batch did not answer for falls back to Status.
 func (d *Deployer) States(ctx context.Context) []protocol.BotState {
 	specs := d.State.All()
-	out := make([]protocol.BotState, 0, len(specs))
+	ids := make([]string, 0, len(specs))
 	for _, s := range specs {
-		out = append(out, protocol.BotState{ID: s.ID, Status: d.Status(s.ID)})
+		ids = append(ids, s.ID)
+	}
+	units, err := d.Sys.UnitStatuses(ids)
+	out := make([]protocol.BotState, 0, len(specs))
+	for _, id := range ids {
+		st := d.ownStatus(id)
+		if st == "" {
+			if u, ok := units[id]; ok && err == nil {
+				st = u
+			} else {
+				st = d.Status(id)
+			}
+		}
+		out = append(out, protocol.BotState{ID: id, Status: st})
 	}
 	return out
+}
+
+// PollStatuses samples every known bot with one systemctl call and passes the samples that
+// are still current to report (R29). The deployer's own state wins over the unit's:
+// install_failed bots are reported as such, and bots busy with an operation (installing,
+// stopping, …) are skipped because the operation reports its own status. A bot whose status
+// was emitted while sampling is skipped too. report runs with emitMu held, so no operation
+// can emit between the staleness check and report; it must not call back into the Deployer.
+func (d *Deployer) PollStatuses(report func([]protocol.BotState)) error {
+	specs := d.State.All()
+	if len(specs) == 0 {
+		return nil
+	}
+	gens := make(map[string]uint64, len(specs))
+	d.mu.Lock()
+	d.initLocked()
+	for _, s := range specs {
+		if !d.busy[s.ID] {
+			gens[s.ID] = d.gen[s.ID]
+		}
+	}
+	d.mu.Unlock()
+	var query []string
+	for _, s := range specs {
+		if _, ok := gens[s.ID]; ok && !d.State.InstallFailed(s.ID) {
+			query = append(query, s.ID)
+		}
+	}
+	units, err := d.Sys.UnitStatuses(query)
+	if err != nil {
+		return err
+	}
+	d.emitMu.Lock()
+	defer d.emitMu.Unlock()
+	var out []protocol.BotState
+	for _, s := range specs {
+		g, ok := gens[s.ID]
+		if !ok {
+			continue
+		}
+		d.mu.Lock()
+		stale := d.busy[s.ID] || d.gen[s.ID] != g
+		d.mu.Unlock()
+		if _, known := d.State.Get(s.ID); stale || !known {
+			continue
+		}
+		st, ok := units[s.ID]
+		if d.State.InstallFailed(s.ID) {
+			st, ok = protocol.StatusInstallFailed, true
+		}
+		if ok {
+			out = append(out, protocol.BotState{ID: s.ID, Status: st})
+		}
+	}
+	if len(out) > 0 {
+		report(out)
+	}
+	return nil
 }
 
 // begin validates the id and takes the per-bot lock.

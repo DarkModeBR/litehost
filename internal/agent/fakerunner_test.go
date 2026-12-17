@@ -60,3 +60,30 @@ func (f *FakeRunner) Stream(ctx context.Context, onLine func(string), name strin
 	}
 	return r.Err
 }
+
+// Set replaces the output and error of the rule for prefix (adding it if absent).
+// Safe to call while the runner is in use.
+func (f *FakeRunner) Set(prefix, out string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.Rules {
+		if f.Rules[i].Prefix == prefix {
+			f.Rules[i].Out, f.Rules[i].Err = out, err
+			return
+		}
+	}
+	f.Rules = append(f.Rules, fakeRule{Prefix: prefix, Out: out, Err: err})
+}
+
+// Count returns how many recorded calls start with prefix. Safe for concurrent use.
+func (f *FakeRunner) Count(prefix string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.Calls {
+		if strings.HasPrefix(c, prefix) {
+			n++
+		}
+	}
+	return n
+}

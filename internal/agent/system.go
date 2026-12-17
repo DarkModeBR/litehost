@@ -128,6 +128,55 @@ func (s *System) UnitStatus(id string) (protocol.BotStatus, error) {
 	return MapStatus(strings.TrimSpace(lines[0]), strings.TrimSpace(lines[1])), nil
 }
 
+// UnitStatuses reads the status of several bots' units with one systemctl call. Output is
+// parsed as Key=Value blocks (one per unit, blank-line separated), so it does not depend on
+// the order systemd prints properties in. Units absent from the output are left out.
+func (s *System) UnitStatuses(ids []string) (map[string]protocol.BotStatus, error) {
+	out := map[string]protocol.BotStatus{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	byUnit := make(map[string]string, len(ids))
+	args := []string{"show", "-p", "Id", "-p", "ActiveState", "-p", "SubState"}
+	for _, id := range ids {
+		if err := checkID(id); err != nil {
+			return nil, err
+		}
+		u := s.Lay.UnitName(id)
+		byUnit[u] = id
+		args = append(args, u)
+	}
+	raw, err := s.R.Run(context.Background(), "systemctl", args...)
+	if err != nil {
+		return nil, err
+	}
+	var unit, active, sub string
+	flush := func() {
+		if id, ok := byUnit[unit]; ok && active != "" {
+			out[id] = MapStatus(active, sub)
+		}
+		unit, active, sub = "", "", ""
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r", ""), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			flush()
+			continue
+		}
+		k, v, _ := strings.Cut(line, "=")
+		switch k {
+		case "Id":
+			unit = v
+		case "ActiveState":
+			active = v
+		case "SubState":
+			sub = v
+		}
+	}
+	flush()
+	return out, nil
+}
+
 // MapStatus converts systemd ActiveState/SubState to a BotStatus.
 func MapStatus(active, sub string) protocol.BotStatus {
 	switch active {

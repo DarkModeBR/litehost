@@ -21,16 +21,18 @@ import (
 )
 
 const (
-	readLimit      = 4 << 20
-	pingEvery      = 30 * time.Second
-	queueSize      = 1024
-	sendBlockMax   = 5 * time.Second
-	metricsEvery   = 5 * time.Second
-	maxZipBytes    = 110 << 20
-	fetchTimeout   = 15 * time.Minute
-	backoffMin     = time.Second
-	backoffMax     = 30 * time.Second
-	backoffResetAt = 60 * time.Second
+	statusEvery     = 5 * time.Second  // status watcher interval while metrics are subscribed
+	statusIdleEvery = 30 * time.Second // … and otherwise (R29)
+	readLimit       = 4 << 20
+	pingEvery       = 30 * time.Second
+	queueSize       = 1024
+	sendBlockMax    = 5 * time.Second
+	metricsEvery    = 5 * time.Second
+	maxZipBytes     = 110 << 20
+	fetchTimeout    = 15 * time.Minute
+	backoffMin      = time.Second
+	backoffMax      = 30 * time.Second
+	backoffResetAt  = 60 * time.Second
 )
 
 // Ops is the set of bot operations the panel can request (implemented by *Deployer).
@@ -46,6 +48,7 @@ type Ops interface {
 	SetEnv(ctx context.Context, id string, env map[string]string) error
 	SetConfig(ctx context.Context, spec protocol.BotSpec) error
 	States(ctx context.Context) []protocol.BotState
+	PollStatuses(report func([]protocol.BotState)) error
 }
 
 // Config is the agent's on-disk configuration.
@@ -77,6 +80,9 @@ type Client struct {
 	Metrics                  *Collector
 	Logs                     *LogManager
 	HelloInfo                func() protocol.Hello
+	// StatusEvery / StatusIdleEvery are the status watcher's intervals while metrics are
+	// subscribed / otherwise (defaults 5 s / 30 s).
+	StatusEvery, StatusIdleEvery time.Duration
 
 	mu     sync.Mutex
 	cur    *session
@@ -150,15 +156,23 @@ func errText(err error) string {
 	return err.Error()
 }
 
+// session is one panel connection. Ownership: out is drained only by writer; mu guards the
+// metrics state; statusMu guards last, the status the panel was last sent for each bot in
+// this session (seeded from the hello snapshot, updated on every enqueued bot.status).
 type session struct {
 	c      *Client
 	conn   *websocket.Conn
 	ctx    context.Context
 	cancel context.CancelFunc
 	out    chan protocol.Envelope
+	kick   chan struct{} // wakes the status watcher (metrics just turned on)
 
-	mu     sync.Mutex
-	ticker context.CancelFunc // metrics loop
+	mu        sync.Mutex
+	ticker    context.CancelFunc // metrics loop
+	metricsOn bool
+
+	statusMu sync.Mutex
+	last     map[string]protocol.BotStatus
 }
 
 func (c *Client) connectOnce(ctx context.Context, wsurl string) error {
@@ -172,7 +186,8 @@ func (c *Client) connectOnce(ctx context.Context, wsurl string) error {
 	}
 	conn.SetReadLimit(readLimit)
 	sctx, cancel := context.WithCancel(ctx)
-	s := &session{c: c, conn: conn, ctx: sctx, cancel: cancel, out: make(chan protocol.Envelope, queueSize)}
+	s := &session{c: c, conn: conn, ctx: sctx, cancel: cancel, out: make(chan protocol.Envelope, queueSize),
+		kick: make(chan struct{}, 1), last: map[string]protocol.BotStatus{}}
 	defer func() {
 		cancel()
 		c.mu.Lock()
@@ -187,6 +202,12 @@ func (c *Client) connectOnce(ctx context.Context, wsurl string) error {
 		_ = conn.CloseNow()
 	}()
 
+	// Become the current session before taking the snapshot, so an event emitted while it
+	// is taken is queued (sent right after the hello) instead of lost. The writer starts only
+	// after the hello is written, so the hello is always the first frame.
+	c.mu.Lock()
+	c.cur = s
+	c.mu.Unlock()
 	var hello protocol.Hello
 	if c.HelloInfo != nil {
 		hello = c.HelloInfo()
@@ -195,6 +216,13 @@ func (c *Client) connectOnce(ctx context.Context, wsurl string) error {
 	if hello.Bots == nil {
 		hello.Bots = []protocol.BotState{}
 	}
+	s.statusMu.Lock()
+	for _, b := range hello.Bots {
+		if _, queued := s.last[b.ID]; !queued { // a queued event reaches the panel after the hello
+			s.last[b.ID] = b.Status
+		}
+	}
+	s.statusMu.Unlock()
 	env, err := protocol.NewEnvelope("", protocol.TypeHello, hello)
 	if err != nil {
 		return err
@@ -202,13 +230,11 @@ func (c *Client) connectOnce(ctx context.Context, wsurl string) error {
 	if err := writeEnv(sctx, conn, env); err != nil {
 		return err
 	}
-	c.mu.Lock()
-	c.cur = s
-	c.mu.Unlock()
 	slog.Info("conectado ao painel")
 
 	go s.writer()
 	go s.pinger()
+	go s.watchStatus()
 	return s.reader()
 }
 
@@ -259,22 +285,93 @@ func (s *session) pinger() {
 	}
 }
 
-// send enqueues env. Replies and bot.status are reliable (block up to 5 s); the rest are dropped when the queue is full.
+// send enqueues env. Replies and bot.status are reliable (block up to 5 s); the rest are
+// dropped when the queue is full. Every enqueued bot.status is recorded in s.last.
 func (s *session) send(env protocol.Envelope) {
 	switch env.Type {
-	case protocol.TypeReply, protocol.TypeBotStatus:
-		t := time.NewTimer(sendBlockMax)
-		defer t.Stop()
-		select {
-		case s.out <- env:
-		case <-s.ctx.Done():
-		case <-t.C:
-			slog.Warn("fila de envio cheia; mensagem descartada", "type", env.Type)
+	case protocol.TypeBotStatus:
+		var st protocol.BotState
+		if env.Decode(&st) != nil {
+			return
 		}
+		s.statusMu.Lock()
+		if s.enqueueReliable(env) {
+			s.last[st.ID] = st.Status
+		}
+		s.statusMu.Unlock()
+	case protocol.TypeReply:
+		s.enqueueReliable(env)
 	default:
 		select {
 		case s.out <- env:
 		default:
+		}
+	}
+}
+
+func (s *session) enqueueReliable(env protocol.Envelope) bool {
+	t := time.NewTimer(sendBlockMax)
+	defer t.Stop()
+	select {
+	case s.out <- env:
+		return true
+	case <-s.ctx.Done():
+	case <-t.C:
+		slog.Warn("fila de envio cheia; mensagem descartada", "type", env.Type)
+	}
+	return false
+}
+
+// reportStatuses sends the watcher's samples that differ from what the panel was last told.
+func (s *session) reportStatuses(states []protocol.BotState) {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	for _, st := range states {
+		if last, ok := s.last[st.ID]; ok && last == st.Status {
+			continue
+		}
+		env, err := protocol.NewEnvelope("", protocol.TypeBotStatus, st)
+		if err == nil && s.enqueueReliable(env) {
+			s.last[st.ID] = st.Status
+		}
+	}
+}
+
+func (s *session) statusInterval() time.Duration {
+	s.mu.Lock()
+	on := s.metricsOn
+	s.mu.Unlock()
+	if on {
+		if s.c.StatusEvery > 0 {
+			return s.c.StatusEvery
+		}
+		return statusEvery
+	}
+	if s.c.StatusIdleEvery > 0 {
+		return s.c.StatusIdleEvery
+	}
+	return statusIdleEvery
+}
+
+// watchStatus polls every bot's status (one systemctl call per tick) and reports changes,
+// so crashes, OOM kills and start-limit failures reach the panel (R29).
+func (s *session) watchStatus() {
+	ops := s.c.Ops
+	if ops == nil {
+		return
+	}
+	for {
+		t := time.NewTimer(s.statusInterval())
+		select {
+		case <-s.ctx.Done():
+			t.Stop()
+			return
+		case <-s.kick:
+			t.Stop()
+		case <-t.C:
+		}
+		if err := ops.PollStatuses(s.reportStatuses); err != nil && s.ctx.Err() == nil {
+			slog.Warn("falha ao ler o status dos bots", "error", err.Error())
 		}
 	}
 }
@@ -429,12 +526,16 @@ func (c *Client) runDeploy(ctx context.Context, ops Ops, id string, run func(con
 }
 
 func (s *session) startMetrics() {
-	if s.c.Metrics == nil {
-		return
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ticker != nil {
+	if !s.metricsOn {
+		s.metricsOn = true
+		select { // poll statuses now, then at the fast interval
+		case s.kick <- struct{}{}:
+		default:
+		}
+	}
+	if s.c.Metrics == nil || s.ticker != nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
@@ -459,6 +560,7 @@ func (s *session) startMetrics() {
 
 func (s *session) stopMetrics() {
 	s.mu.Lock()
+	s.metricsOn = false
 	if s.ticker != nil {
 		s.ticker()
 		s.ticker = nil
