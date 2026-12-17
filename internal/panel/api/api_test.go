@@ -1,0 +1,712 @@
+package api_test
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"litehost/internal/panel/api"
+	"litehost/internal/panel/auth"
+	"litehost/internal/panel/hub"
+	"litehost/internal/panel/hub/hubtest"
+	"litehost/internal/panel/secret"
+	"litehost/internal/panel/store"
+	"litehost/internal/panel/uploads"
+	"litehost/internal/protocol"
+)
+
+const (
+	origin   = "http://127.0.0.1"
+	password = "senha-muito-segura-123"
+)
+
+type fixture struct {
+	t      *testing.T
+	st     *store.Store
+	h      *hub.Hub
+	up     *uploads.Uploads
+	srv    *httptest.Server
+	client *http.Client
+	node   store.Node
+	token  string
+}
+
+func setup(t *testing.T, maxUpload int64) *fixture {
+	t.Helper()
+	dir := t.TempDir()
+	box, err := secret.LoadOrCreateKey(filepath.Join(dir, "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(dir, "panel.db"), box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	ph, err := auth.HashPassword(password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSetting("admin_hash", ph); err != nil {
+		t.Fatal(err)
+	}
+	tok, hash := auth.NewToken()
+	n, err := st.CreateNode("vps1", hash, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := hub.New(st, origin)
+	up := &uploads.Uploads{Dir: filepath.Join(dir, "files")}
+	srv := httptest.NewServer(api.NewServer(api.Config{Origin: origin, Dev: true, MaxUploadBytes: maxUpload, Version: "test"},
+		st, h, up, auth.NewLimiter(5, 15*time.Minute)))
+	t.Cleanup(srv.Close)
+	jar, _ := cookiejar.New(nil)
+	return &fixture{t: t, st: st, h: h, up: up, srv: srv, client: &http.Client{Jar: jar, Timeout: 10 * time.Second}, node: n, token: tok}
+}
+
+type resp struct {
+	code int
+	hdr  http.Header
+	body []byte
+}
+
+func (r resp) json(t *testing.T, v any) {
+	t.Helper()
+	if err := json.Unmarshal(r.body, v); err != nil {
+		t.Fatalf("bad json %q: %v", r.body, err)
+	}
+}
+
+func (r resp) errMsg(t *testing.T) string {
+	t.Helper()
+	var e struct {
+		Error string `json:"error"`
+	}
+	r.json(t, &e)
+	return e.Error
+}
+
+func (f *fixture) do(method, path string, body io.Reader, hdr map[string]string) resp {
+	f.t.Helper()
+	req, err := http.NewRequest(method, f.srv.URL+path, body)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	req.Header.Set("Origin", origin)
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	res, err := f.client.Do(req)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(res.Body)
+	return resp{code: res.StatusCode, hdr: res.Header, body: b}
+}
+
+func (f *fixture) doJSON(method, path string, v any) resp {
+	f.t.Helper()
+	var body io.Reader
+	if v != nil {
+		b, _ := json.Marshal(v)
+		body = bytes.NewReader(b)
+	}
+	return f.do(method, path, body, map[string]string{"Content-Type": "application/json"})
+}
+
+func (f *fixture) login() {
+	f.t.Helper()
+	if r := f.doJSON("POST", "/api/login", map[string]string{"password": password}); r.code != 200 {
+		f.t.Fatalf("login %d %s", r.code, r.body)
+	}
+}
+
+func makeZip(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	for name, body := range files {
+		fw, err := w.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fw.Write([]byte(body))
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+var nodeZip = map[string]string{
+	"bot/package.json": `{"main":"index.js","dependencies":{"discord.js":"^14"}}`,
+	"bot/index.js":     "console.log('oi')",
+}
+
+func (f *fixture) upload(data []byte) resp {
+	f.t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, _ := mw.CreateFormFile("file", "bot.zip")
+	fw.Write(data)
+	mw.Close()
+	return f.do("POST", "/api/uploads", &buf, map[string]string{"Content-Type": mw.FormDataContentType()})
+}
+
+func (f *fixture) uploadID(files map[string]string) string {
+	f.t.Helper()
+	r := f.upload(makeZip(f.t, files))
+	if r.code != 200 {
+		f.t.Fatalf("upload %d %s", r.code, r.body)
+	}
+	var out struct {
+		UploadID string `json:"uploadId"`
+	}
+	r.json(f.t, &out)
+	return out.UploadID
+}
+
+// agent connects a fake agent for node with the given hello and waits until it is online.
+func (f *fixture) agent(nodeID, token string, hello protocol.Hello) *hubtest.Agent {
+	f.t.Helper()
+	a, _, err := hubtest.Dial(f.srv.URL+"/api/agent/ws", token)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(a.Close)
+	if err := a.Hello(hello); err != nil {
+		f.t.Fatal(err)
+	}
+	waitFor(f.t, func() bool { return f.h.Online(nodeID) })
+	return a
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("timeout waiting for condition")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func (f *fixture) addBot(id, nodeID string) {
+	f.t.Helper()
+	if err := f.st.CreateBot(store.Bot{ID: id, Name: "bot " + id, NodeID: nodeID, Language: protocol.LangNode,
+		Entry: "index.js", MemoryMB: 128, Enabled: true, Status: protocol.StatusRunning}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// okAgent answers every command with an empty payload and records them.
+func okAgent(a *hubtest.Agent) {
+	a.Handle(func(env protocol.Envelope) (any, error) { return struct{}{}, nil })
+}
+
+// ---- brief tests ----
+
+func TestUploadSizeLimit(t *testing.T) {
+	f := setup(t, 1024)
+	f.login()
+	big := makeZip(t, map[string]string{"package.json": "{}", "blob.bin": strings.Repeat("ab", 2048)})
+	big = append(big, make([]byte, 2048)...)
+	r := f.upload(big)
+	if r.code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("code %d %s", r.code, r.body)
+	}
+	if msg := r.errMsg(t); !strings.HasPrefix(msg, "O zip passa de") {
+		t.Fatalf("msg %q", msg)
+	}
+}
+
+func TestLoginRateLimit(t *testing.T) {
+	f := setup(t, 1<<20)
+	for i := 0; i < 5; i++ {
+		r := f.doJSON("POST", "/api/login", map[string]string{"password": "errada-errada-errada"})
+		if r.code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: %d %s", i, r.code, r.body)
+		}
+	}
+	r := f.doJSON("POST", "/api/login", map[string]string{"password": password})
+	if r.code != http.StatusTooManyRequests || r.errMsg(t) != "Muitas tentativas; tente novamente mais tarde." {
+		t.Fatalf("6th: %d %s", r.code, r.body)
+	}
+}
+
+func TestCreateBotAuto(t *testing.T) {
+	f := setup(t, 1<<20)
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004})
+	okAgent(a)
+	f.login()
+	up := f.uploadID(nodeZip)
+	r := f.doJSON("POST", "/api/bots", map[string]any{"uploadId": up, "name": "Meu bot", "language": "node",
+		"entry": "index.js", "memoryMb": 128, "nodeId": "auto", "env": map[string]string{"TOKEN": "x"}})
+	if r.code != http.StatusCreated {
+		t.Fatalf("create %d %s", r.code, r.body)
+	}
+	var bot struct {
+		ID, NodeID, Status string
+	}
+	r.json(t, &bot)
+	env, err := a.Expect(protocol.TypeDeploy, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req protocol.DeployReq
+	if err := env.Decode(&req); err != nil {
+		t.Fatal(err)
+	}
+	if req.Spec.Entry != "index.js" || req.Env["TOKEN"] != "x" || len(req.Env) != 1 || req.Mode != "create" ||
+		req.Spec.ID != bot.ID || req.Spec.MemoryMB != 128 || !req.Spec.Enabled || req.Spec.Language != protocol.LangNode {
+		t.Fatalf("deploy %+v", req)
+	}
+	if bot.NodeID != f.node.ID || bot.Status != "installing" {
+		t.Fatalf("bot %+v", bot)
+	}
+	if _, err := os.Stat(f.up.BotZip(bot.ID)); err != nil {
+		t.Fatal("zip not promoted")
+	}
+	if e, _ := f.st.GetEnv(bot.ID); e["TOKEN"] != "x" {
+		t.Fatalf("env %v", e)
+	}
+}
+
+func TestCreateBotNoRoom(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004})
+	f.login()
+	up := f.uploadID(nodeZip)
+	r := f.doJSON("POST", "/api/bots", map[string]any{"uploadId": up, "name": "Grande", "language": "node",
+		"entry": "index.js", "memoryMb": 900, "nodeId": "auto"})
+	var out struct {
+		Error       string `json:"error"`
+		NeedsChoice bool   `json:"needsChoice"`
+	}
+	r.json(t, &out)
+	if r.code != http.StatusConflict || !out.NeedsChoice || out.Error != "Nenhuma máquina tem RAM livre suficiente." {
+		t.Fatalf("%d %s", r.code, r.body)
+	}
+	if bots, _ := f.st.ListBots(); len(bots) != 0 {
+		t.Fatal("bot created")
+	}
+	if _, _, err := f.up.Open(up); err != nil {
+		t.Fatal("upload consumed on 409; user must be able to choose a node")
+	}
+}
+
+func TestAgentDownloadScoped(t *testing.T) {
+	f := setup(t, 1<<20)
+	tokB, hashB := auth.NewToken()
+	nodeB, err := f.st.CreateNode("vps2", hashB, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.addBot("botonbbb", nodeB.ID)
+	data := makeZip(t, nodeZip)
+	id, _, err := f.up.Save(bytes.NewReader(data), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.up.Promote(id, "botonbbb"); err != nil {
+		t.Fatal(err)
+	}
+	get := func(tok, bot string) resp {
+		return f.do("GET", "/api/agent/download/"+bot, nil, map[string]string{"Authorization": "Bearer " + tok})
+	}
+	if r := get(f.token, "botonbbb"); r.code != http.StatusForbidden {
+		t.Fatalf("other node: %d", r.code)
+	}
+	if r := get("nope", "botonbbb"); r.code != http.StatusUnauthorized {
+		t.Fatalf("bad token: %d", r.code)
+	}
+	if r := get(tokB, "..%2f..%2fx"); r.code == http.StatusOK {
+		t.Fatalf("bad id: %d", r.code)
+	}
+	r := get(tokB, "botonbbb")
+	if r.code != 200 || !bytes.Equal(r.body, data) {
+		t.Fatalf("own: %d %d bytes", r.code, len(r.body))
+	}
+}
+
+func TestDisplayStatusOffline(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.addBot("abcd1234", f.node.ID)
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004,
+		Bots: []protocol.BotState{{ID: "abcd1234", Status: protocol.StatusRunning}}})
+	f.login()
+	var bot struct {
+		Status        string `json:"status"`
+		DisplayStatus string `json:"displayStatus"`
+		NodeName      string `json:"nodeName"`
+	}
+	f.do("GET", "/api/bots/abcd1234", nil, nil).json(t, &bot)
+	if bot.DisplayStatus != "running" || bot.NodeName != "vps1" {
+		t.Fatalf("online %+v", bot)
+	}
+	a.Close()
+	waitFor(t, func() bool { return !f.h.Online(f.node.ID) })
+	r := f.do("GET", "/api/bots/abcd1234", nil, nil)
+	r.json(t, &bot)
+	if r.code != 200 || bot.DisplayStatus != "offline" || bot.Status != "running" {
+		t.Fatalf("%d %s", r.code, r.body)
+	}
+	var list []struct {
+		DisplayStatus string `json:"displayStatus"`
+	}
+	f.do("GET", "/api/bots", nil, nil).json(t, &list)
+	if len(list) != 1 || list[0].DisplayStatus != "offline" {
+		t.Fatalf("list %+v", list)
+	}
+}
+
+func TestUpdatePreview(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.addBot("abcd1234", f.node.ID)
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004})
+	got := make(chan protocol.PreviewUpdateReq, 1)
+	a.Handle(func(env protocol.Envelope) (any, error) {
+		if env.Type != protocol.TypePreviewUpdate {
+			return struct{}{}, nil
+		}
+		var req protocol.PreviewUpdateReq
+		env.Decode(&req)
+		got <- req
+		return protocol.PreviewUpdateResp{Conflicts: []string{"data.db"}, DataFiles: []string{"data.db", "x.json"}}, nil
+	})
+	f.login()
+	up := f.uploadID(map[string]string{"package.json": "{}", "index.js": "", "data.db": ""})
+	r := f.doJSON("POST", "/api/bots/abcd1234/update/preview", map[string]string{"uploadId": up})
+	var out struct {
+		Conflicts     []string       `json:"conflicts"`
+		DataFileCount int            `json:"dataFileCount"`
+		Detection     map[string]any `json:"detection"`
+	}
+	r.json(t, &out)
+	if r.code != 200 || len(out.Conflicts) != 1 || out.Conflicts[0] != "data.db" || out.DataFileCount != 2 ||
+		out.Detection["language"] != "node" {
+		t.Fatalf("%d %s", r.code, r.body)
+	}
+	req := <-got
+	if req.BotID != "abcd1234" || len(req.ZipFiles) != 3 {
+		t.Fatalf("req %+v", req)
+	}
+}
+
+func TestRejectsCrossOrigin(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.login()
+	r := f.do("POST", "/api/bots/x/start", nil, map[string]string{"Origin": "https://evil"})
+	if r.code != http.StatusForbidden {
+		t.Fatalf("%d %s", r.code, r.body)
+	}
+}
+
+func TestEnvRejectsBadKey(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.addBot("abcd1234", f.node.ID)
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004})
+	okAgent(a)
+	f.login()
+	r := f.doJSON("PUT", "/api/bots/abcd1234/env", map[string]string{"1X": "y"})
+	if r.code != http.StatusBadRequest || !strings.Contains(r.errMsg(t), "1X") {
+		t.Fatalf("%d %s", r.code, r.body)
+	}
+	r = f.doJSON("PUT", "/api/bots/abcd1234/env", map[string]string{"TOKEN": "a\nb"})
+	if r.code != http.StatusBadRequest || !strings.Contains(r.errMsg(t), "TOKEN") {
+		t.Fatalf("newline: %d %s", r.code, r.body)
+	}
+	val := `a b "c" $d #e \f`
+	r = f.doJSON("PUT", "/api/bots/abcd1234/env", map[string]string{"TOKEN": val})
+	if r.code != 200 {
+		t.Fatalf("good env: %d %s", r.code, r.body)
+	}
+	env, err := a.Expect(protocol.TypeSetEnv, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req protocol.SetEnvReq
+	env.Decode(&req)
+	if req.BotID != "abcd1234" || req.Env["TOKEN"] != val {
+		t.Fatalf("setEnv %+v", req)
+	}
+	var got map[string]string
+	f.do("GET", "/api/bots/abcd1234/env", nil, nil).json(t, &got)
+	if got["TOKEN"] != val {
+		t.Fatalf("stored %v", got)
+	}
+}
+
+// ---- additional coverage ----
+
+func TestLoginCookieAndSession(t *testing.T) {
+	f := setup(t, 1<<20)
+	if r := f.do("GET", "/api/bots", nil, nil); r.code != http.StatusUnauthorized {
+		t.Fatalf("unauth: %d", r.code)
+	}
+	r := f.doJSON("POST", "/api/login", map[string]string{"password": password})
+	if r.code != 200 {
+		t.Fatalf("%d %s", r.code, r.body)
+	}
+	sc := r.hdr.Get("Set-Cookie")
+	for _, want := range []string{auth.SessionCookie + "=", "HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=604800"} {
+		if !strings.Contains(sc, want) {
+			t.Fatalf("cookie %q missing %q", sc, want)
+		}
+	}
+	if strings.Contains(sc, "Secure") {
+		t.Fatal("Secure set in Dev")
+	}
+	r = f.do("GET", "/api/me", nil, nil)
+	if r.code != 200 || r.hdr.Get("Content-Type") != "application/json" || r.hdr.Get("Cache-Control") != "no-store" {
+		t.Fatalf("me %d %v", r.code, r.hdr)
+	}
+	if r := f.do("POST", "/api/logout", nil, nil); r.code != 200 {
+		t.Fatalf("logout %d", r.code)
+	}
+	if r := f.do("GET", "/api/me", nil, nil); r.code != http.StatusUnauthorized {
+		t.Fatalf("after logout %d", r.code)
+	}
+}
+
+func TestPasswordChange(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.login()
+	if r := f.doJSON("POST", "/api/password", map[string]string{"current": "errada-errada", "new": "nova-senha-segura-1"}); r.code != http.StatusForbidden {
+		t.Fatalf("wrong current: %d %s", r.code, r.body)
+	}
+	if r := f.doJSON("POST", "/api/password", map[string]string{"current": password, "new": "curta"}); r.code != 400 {
+		t.Fatalf("short: %d", r.code)
+	}
+	if r := f.doJSON("POST", "/api/password", map[string]string{"current": password, "new": "nova-senha-segura-1"}); r.code != 200 {
+		t.Fatalf("change: %d %s", r.code, r.body)
+	}
+	if r := f.do("GET", "/api/me", nil, nil); r.code != 200 {
+		t.Fatal("new cookie not set")
+	}
+	if r := f.doJSON("POST", "/api/login", map[string]string{"password": "nova-senha-segura-1"}); r.code != 200 {
+		t.Fatalf("login with new: %d", r.code)
+	}
+}
+
+func TestBrowserWSNeedsSession(t *testing.T) {
+	f := setup(t, 1<<20)
+	if r := f.do("GET", "/api/ws", nil, nil); r.code != http.StatusUnauthorized {
+		t.Fatalf("%d", r.code)
+	}
+}
+
+func TestNodesListAndCreate(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.addBot("abcd1234", f.node.ID)
+	f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004, Hostname: "h1"})
+	f.login()
+	r := f.doJSON("POST", "/api/nodes", map[string]string{"name": "  vps2  "})
+	if r.code != http.StatusCreated {
+		t.Fatalf("%d %s", r.code, r.body)
+	}
+	var created struct {
+		Node struct {
+			ID, Name string
+		} `json:"node"`
+		InstallCommand string `json:"installCommand"`
+	}
+	r.json(t, &created)
+	prefix := "curl -fsSL " + origin + "/install/agent.sh | sudo bash -s -- "
+	tok, ok := strings.CutPrefix(created.InstallCommand, prefix)
+	if !ok || created.Node.Name != "vps2" {
+		t.Fatalf("%+v", created)
+	}
+	if n, err := f.st.NodeByTokenHash(auth.HashToken(tok)); err != nil || n.ID != created.Node.ID {
+		t.Fatal("token does not match node")
+	}
+	r = f.do("GET", "/api/nodes", nil, nil)
+	if strings.Contains(string(r.body), "oken") {
+		t.Fatalf("token leaked: %s", r.body)
+	}
+	var nodes []struct {
+		ID         string `json:"id"`
+		Online     bool   `json:"online"`
+		ReservedMB int    `json:"reservedMb"`
+		BotCount   int    `json:"botCount"`
+		TotalMB    int    `json:"totalMb"`
+	}
+	r.json(t, &nodes)
+	if len(nodes) != 2 {
+		t.Fatalf("%s", r.body)
+	}
+	for _, n := range nodes {
+		mine := n.ID == f.node.ID
+		if n.Online != mine || (mine && (n.ReservedMB != 128 || n.BotCount != 1 || n.TotalMB != 1004)) ||
+			(!mine && (n.ReservedMB != 0 || n.BotCount != 0)) {
+			t.Fatalf("%s", r.body)
+		}
+	}
+	if r := f.do("DELETE", "/api/nodes/"+f.node.ID, nil, nil); r.code != http.StatusConflict {
+		t.Fatalf("delete with bots: %d", r.code)
+	}
+	if r := f.do("DELETE", "/api/nodes/"+created.Node.ID, nil, nil); r.code != 200 {
+		t.Fatalf("delete: %d %s", r.code, r.body)
+	}
+	if r := f.do("DELETE", "/api/nodes/zz", nil, nil); r.code != http.StatusNotFound {
+		t.Fatalf("bad id: %d", r.code)
+	}
+}
+
+func TestCreateBotRollbackOnAgentError(t *testing.T) {
+	f := setup(t, 1<<20)
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004})
+	a.Handle(func(env protocol.Envelope) (any, error) { return nil, errors.New("Arquivo de entrada inválido.") })
+	f.login()
+	up := f.uploadID(nodeZip)
+	r := f.doJSON("POST", "/api/bots", map[string]any{"uploadId": up, "name": "X", "language": "node",
+		"entry": "index.js", "memoryMb": 128, "nodeId": f.node.ID, "env": map[string]string{"A": "b"}})
+	if r.code != 400 || r.errMsg(t) != "Arquivo de entrada inválido." {
+		t.Fatalf("%d %s", r.code, r.body)
+	}
+	if bots, _ := f.st.ListBots(); len(bots) != 0 {
+		t.Fatal("bot row kept")
+	}
+	ents, _ := os.ReadDir(filepath.Join(f.up.Dir, "bots"))
+	if len(ents) != 0 {
+		t.Fatal("promoted zip kept")
+	}
+}
+
+func TestCreateBotValidation(t *testing.T) {
+	f := setup(t, 1<<20)
+	okAgent(f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004}))
+	f.login()
+	up := f.uploadID(nodeZip)
+	base := func() map[string]any {
+		return map[string]any{"uploadId": up, "name": "ok", "language": "node", "entry": "index.js", "memoryMb": 128, "nodeId": "auto"}
+	}
+	cases := []func(m map[string]any){
+		func(m map[string]any) { m["uploadId"] = "../../../etc/passwd" },
+		func(m map[string]any) { m["uploadId"] = "0123456789abcdef0123456789abcdef" },
+		func(m map[string]any) { m["name"] = "   " },
+		func(m map[string]any) { m["name"] = strings.Repeat("é", 41) },
+		func(m map[string]any) { m["language"] = "ruby" },
+		func(m map[string]any) { m["memoryMb"] = 31 },
+		func(m map[string]any) { m["memoryMb"] = 901 },
+		func(m map[string]any) { m["entry"] = "" },
+		func(m map[string]any) { m["nodeId"] = "../x" },
+		func(m map[string]any) { m["env"] = map[string]string{"A-B": "x"} },
+	}
+	for i, mod := range cases {
+		m := base()
+		mod(m)
+		r := f.doJSON("POST", "/api/bots", m)
+		if r.code != 400 || r.errMsg(t) == "" {
+			t.Fatalf("case %d: %d %s", i, r.code, r.body)
+		}
+	}
+	if r := f.doJSON("POST", "/api/bots", base()); r.code != 201 {
+		t.Fatalf("valid: %d %s", r.code, r.body)
+	}
+}
+
+func TestDeleteBot(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.addBot("abcd1234", f.node.ID)
+	f.login()
+	if r := f.do("DELETE", "/api/bots/abcd1234", nil, nil); r.code != http.StatusServiceUnavailable ||
+		r.errMsg(t) != "A máquina está offline; tente novamente quando ela voltar." {
+		t.Fatalf("offline: %d %s", r.code, r.body)
+	}
+	if _, err := f.st.GetBot("abcd1234"); err != nil {
+		t.Fatal("row deleted while offline")
+	}
+	okAgent(f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004}))
+	if r := f.do("DELETE", "/api/bots/abcd1234", nil, nil); r.code != 200 {
+		t.Fatalf("%d %s", r.code, r.body)
+	}
+	if _, err := f.st.GetBot("abcd1234"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatal("row kept")
+	}
+}
+
+func TestPatchBot(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.addBot("abcd1234", f.node.ID)
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004})
+	var fail atomic.Bool
+	fail.Store(true)
+	a.Handle(func(env protocol.Envelope) (any, error) {
+		if fail.Load() {
+			return nil, errors.New("Recusado.")
+		}
+		return struct{}{}, nil
+	})
+	f.login()
+	if r := f.doJSON("PATCH", "/api/bots/abcd1234", map[string]any{"memoryMb": 256}); r.code != 400 {
+		t.Fatalf("%d %s", r.code, r.body)
+	}
+	if b, _ := f.st.GetBot("abcd1234"); b.MemoryMB != 128 {
+		t.Fatal("db updated before agent accepted")
+	}
+	fail.Store(false)
+	if r := f.doJSON("PATCH", "/api/bots/abcd1234", map[string]any{"memoryMb": 256, "name": "Novo"}); r.code != 200 {
+		t.Fatalf("%d %s", r.code, r.body)
+	}
+	if b, _ := f.st.GetBot("abcd1234"); b.MemoryMB != 256 || b.Name != "Novo" || b.Entry != "index.js" {
+		t.Fatalf("%+v", b)
+	}
+}
+
+func TestUpdateRestoresStatusOnFailure(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.addBot("abcd1234", f.node.ID)
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004,
+		Bots: []protocol.BotState{{ID: "abcd1234", Status: protocol.StatusRunning}}})
+	a.Handle(func(env protocol.Envelope) (any, error) { return nil, errors.New("Ocupado.") })
+	f.login()
+	up := f.uploadID(nodeZip)
+	r := f.doJSON("POST", "/api/bots/abcd1234/update", map[string]any{"uploadId": up, "overwrite": []string{"data.db"}})
+	if r.code != 400 || r.errMsg(t) != "Ocupado." {
+		t.Fatalf("%d %s", r.code, r.body)
+	}
+	if b, _ := f.st.GetBot("abcd1234"); b.Status != protocol.StatusRunning {
+		t.Fatalf("status %s", b.Status)
+	}
+}
+
+func TestActionsAndInstallLog(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.addBot("abcd1234", f.node.ID)
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004,
+		Bots: []protocol.BotState{{ID: "abcd1234", Status: protocol.StatusRunning}}})
+	okAgent(a)
+	f.login()
+	for _, act := range []string{"stop", "start", "restart", "restore"} {
+		if r := f.do("POST", "/api/bots/abcd1234/"+act, nil, nil); r.code != 200 {
+			t.Fatalf("%s: %d %s", act, r.code, r.body)
+		}
+	}
+	if r := f.do("POST", "/api/bots/nonexist/start", nil, nil); r.code != http.StatusNotFound {
+		t.Fatalf("missing bot: %d", r.code)
+	}
+	a.Send(protocol.TypeLog, protocol.LogLine{BotID: "abcd1234", Source: "install", Line: "npm ok"})
+	waitFor(t, func() bool { return len(f.h.InstallLog("abcd1234")) == 1 })
+	var out struct {
+		Lines []protocol.LogLine `json:"lines"`
+	}
+	f.do("GET", "/api/bots/abcd1234/install-log", nil, nil).json(t, &out)
+	if len(out.Lines) != 1 || out.Lines[0].Line != "npm ok" {
+		t.Fatalf("%+v", out)
+	}
+}

@@ -1,0 +1,186 @@
+// Package api is the panel's HTTP JSON API, used by the browser SPA and by the agents.
+//
+// Every response is JSON ({"error":"<pt-BR>"} on failure) with Cache-Control: no-store.
+// Every id taken from a path or body is validated before it reaches the store, hub or disk.
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"unicode"
+	"unicode/utf8"
+
+	"litehost/internal/panel/auth"
+	"litehost/internal/panel/hub"
+	"litehost/internal/panel/store"
+	"litehost/internal/panel/uploads"
+	"litehost/internal/protocol"
+)
+
+// Config configures the API.
+type Config struct {
+	Origin         string // exact panel origin, e.g. https://x.duckdns.org
+	Dev            bool   // cookies without Secure (plain-HTTP development)
+	MaxUploadBytes int64  // default 100 MB
+	Version        string
+}
+
+const (
+	maxJSONBody      = 1 << 20
+	multipartSlack   = 1 << 20
+	defaultMaxUpload = 100 << 20
+	msgInternal      = "Erro interno."
+	msgBadRequest    = "Requisição inválida."
+	msgOffline       = "A máquina está offline; tente novamente quando ela voltar."
+	msgBotNotFound   = "Bot não encontrado."
+)
+
+type server struct {
+	cfg Config
+	st  *store.Store
+	hub *hub.Hub
+	up  *uploads.Uploads
+	lim *auth.Limiter
+
+	verifySem chan struct{} // caps concurrent argon2 verifications (R14)
+	createMu  sync.Mutex    // serialises node choice + bot creation
+}
+
+// NewServer returns the handler for every /api route.
+func NewServer(cfg Config, st *store.Store, h *hub.Hub, up *uploads.Uploads, lim *auth.Limiter) http.Handler {
+	if cfg.MaxUploadBytes <= 0 {
+		cfg.MaxUploadBytes = defaultMaxUpload
+	}
+	s := &server{cfg: cfg, st: st, hub: h, up: up, lim: lim, verifySem: make(chan struct{}, 2)}
+	mux := http.NewServeMux()
+	open := func(pattern string, fn http.HandlerFunc) { mux.Handle(pattern, fn) }
+	priv := func(pattern string, fn http.HandlerFunc) { mux.Handle(pattern, auth.RequireSession(st, fn)) }
+
+	open("POST /api/login", s.login)
+	priv("POST /api/logout", s.logout)
+	priv("GET /api/me", s.me)
+	priv("POST /api/password", s.changePassword)
+
+	priv("GET /api/nodes", s.listNodes)
+	priv("POST /api/nodes", s.createNode)
+	priv("DELETE /api/nodes/{id}", s.deleteNode)
+
+	priv("POST /api/uploads", s.upload)
+
+	priv("GET /api/bots", s.listBots)
+	priv("POST /api/bots", s.createBot)
+	priv("GET /api/bots/{id}", s.getBot)
+	priv("PATCH /api/bots/{id}", s.patchBot)
+	priv("DELETE /api/bots/{id}", s.deleteBot)
+	for _, a := range []struct{ name, typ string }{
+		{"start", protocol.TypeStart}, {"stop", protocol.TypeStop},
+		{"restart", protocol.TypeRestart}, {"restore", protocol.TypeRestore},
+	} {
+		priv("POST /api/bots/{id}/"+a.name, s.botAction(a.typ))
+	}
+	priv("GET /api/bots/{id}/env", s.getEnv)
+	priv("PUT /api/bots/{id}/env", s.putEnv)
+	priv("POST /api/bots/{id}/update/preview", s.previewUpdate)
+	priv("POST /api/bots/{id}/update", s.updateBot)
+	priv("GET /api/bots/{id}/install-log", s.installLog)
+
+	priv("GET /api/ws", h.ServeBrowser) // the hub checks Origin itself (R15)
+	open("GET /api/agent/ws", h.ServeAgent)
+	open("GET /api/agent/download/{botId}", s.agentDownload)
+
+	open("/api/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, http.StatusNotFound, "Rota não encontrada.")
+	})
+	return auth.CheckOrigin(cfg.Origin, mux)
+}
+
+// ---- response helpers ----
+
+func setJSONHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		slog.Error("falha ao serializar resposta", "error", err.Error())
+		code, b = http.StatusInternalServerError, []byte(`{"error":"`+msgInternal+`"}`)
+	}
+	setJSONHeaders(w)
+	w.WriteHeader(code)
+	_, _ = w.Write(append(b, '\n'))
+}
+
+func writeError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+func writeOK(w http.ResponseWriter) { writeJSON(w, http.StatusOK, map[string]bool{"ok": true}) }
+
+// internalError logs err and answers 500 without exposing its text.
+func internalError(w http.ResponseWriter, r *http.Request, err error) {
+	slog.Error("erro interno na API", "method", r.Method, "path", r.URL.Path, "error", err.Error())
+	writeError(w, http.StatusInternalServerError, msgInternal)
+}
+
+// decodeJSON reads a ≤1 MB JSON body into v; on failure it answers 400 and returns false.
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
+	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeError(w, http.StatusRequestEntityTooLarge, "Requisição grande demais.")
+		} else {
+			writeError(w, http.StatusBadRequest, msgBadRequest)
+		}
+		return false
+	}
+	return true
+}
+
+// callCtx detaches agent calls from the browser request: a browser that goes away mid-call
+// must not make the panel roll back work the agent already accepted. Hub.Call adds a 30 s
+// deadline.
+func callCtx(r *http.Request) context.Context { return context.WithoutCancel(r.Context()) }
+
+// callError maps a Hub.Call failure to a response.
+func callError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, hub.ErrNodeOffline):
+		writeError(w, http.StatusServiceUnavailable, msgOffline)
+	case errors.Is(err, hub.ErrTimeout):
+		writeError(w, http.StatusServiceUnavailable, hub.ErrTimeout.Error())
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		internalError(w, r, err)
+	case strings.HasPrefix(err.Error(), "resposta inválida da máquina"), strings.HasPrefix(err.Error(), "comando desconhecido"):
+		internalError(w, r, err)
+	default: // the agent's own (pt-BR) error reply
+		writeError(w, http.StatusBadRequest, err.Error())
+	}
+}
+
+// ---- validation ----
+
+// validName trims s and checks it is 1–40 runes without control characters.
+func validName(s string) (string, string) {
+	s = strings.TrimSpace(s)
+	n := utf8.RuneCountInString(s)
+	if n == 0 {
+		return "", "Informe um nome."
+	}
+	if n > 40 {
+		return "", "O nome pode ter no máximo 40 caracteres."
+	}
+	if strings.IndexFunc(s, unicode.IsControl) >= 0 {
+		return "", "O nome não pode ter caracteres de controle."
+	}
+	return s, ""
+}

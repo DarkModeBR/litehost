@@ -1,0 +1,153 @@
+package api
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"litehost/internal/panel/auth"
+	"litehost/internal/panel/sched"
+	"litehost/internal/panel/store"
+	"litehost/internal/protocol"
+)
+
+// localExtraReserveMB is kept free on the node that also runs the panel.
+const localExtraReserveMB = 100
+
+type nodeView struct {
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	Hostname     string            `json:"hostname"`
+	AgentVersion string            `json:"agentVersion"`
+	IsLocal      bool              `json:"isLocal"`
+	TotalMB      int               `json:"totalMb"`
+	SwapMB       int               `json:"swapMb"`
+	CPUs         int               `json:"cpus"`
+	CreatedAt    time.Time         `json:"createdAt"`
+	LastSeen     *time.Time        `json:"lastSeen,omitempty"`
+	Online       bool              `json:"online"`
+	ReservedMB   int               `json:"reservedMb"`
+	BotCount     int               `json:"botCount"`
+	Metrics      *protocol.Metrics `json:"metrics,omitempty"`
+}
+
+// usage sums the reserved RAM and bot count per node.
+func usage(bots []store.Bot) (reserved, count map[string]int) {
+	reserved, count = map[string]int{}, map[string]int{}
+	for _, b := range bots {
+		reserved[b.NodeID] += b.MemoryMB
+		count[b.NodeID]++
+	}
+	return reserved, count
+}
+
+func (s *server) viewNode(n store.Node, reserved, count map[string]int) nodeView {
+	v := nodeView{ID: n.ID, Name: n.Name, Hostname: n.Hostname, AgentVersion: n.AgentVersion, IsLocal: n.IsLocal,
+		TotalMB: n.TotalMB, SwapMB: n.SwapMB, CPUs: n.CPUs, CreatedAt: n.CreatedAt,
+		Online: s.hub.Online(n.ID), ReservedMB: reserved[n.ID], BotCount: count[n.ID]}
+	if !n.LastSeen.IsZero() {
+		ls := n.LastSeen
+		v.LastSeen = &ls
+	}
+	if m, ok := s.hub.LatestMetrics(n.ID); ok {
+		v.Metrics = &m
+	}
+	return v
+}
+
+func (s *server) listNodes(w http.ResponseWriter, r *http.Request) {
+	nodes, err := s.st.ListNodes()
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	bots, err := s.st.ListBots()
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	reserved, count := usage(bots)
+	out := make([]nodeView, 0, len(nodes))
+	for _, n := range nodes {
+		out = append(out, s.viewNode(n, reserved, count))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *server) createNode(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name string `json:"name"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	name, msg := validName(body.Name)
+	if msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
+	tok, hash := auth.NewToken()
+	n, err := s.st.CreateNode(name, hash, false)
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"node":           s.viewNode(n, nil, nil),
+		"installCommand": fmt.Sprintf("curl -fsSL %s/install/agent.sh | sudo bash -s -- %s", s.cfg.Origin, tok),
+	})
+}
+
+func (s *server) deleteNode(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !protocol.ValidBotID(id) { // node ids share the bot id format
+		writeError(w, http.StatusNotFound, "Máquina não encontrada.")
+		return
+	}
+	bots, err := s.st.ListBots()
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	for _, b := range bots {
+		if b.NodeID == id {
+			writeError(w, http.StatusConflict, "Remova os bots desta máquina primeiro.")
+			return
+		}
+	}
+	err = s.st.DeleteNode(id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "Máquina não encontrada.")
+		return
+	}
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	writeOK(w)
+}
+
+// nodeLoads builds the scheduler's view of every node.
+func (s *server) nodeLoads() ([]sched.NodeLoad, map[string]store.Node, error) {
+	nodes, err := s.st.ListNodes()
+	if err != nil {
+		return nil, nil, err
+	}
+	bots, err := s.st.ListBots()
+	if err != nil {
+		return nil, nil, err
+	}
+	reserved, _ := usage(bots)
+	byID := make(map[string]store.Node, len(nodes))
+	loads := make([]sched.NodeLoad, 0, len(nodes))
+	for _, n := range nodes {
+		byID[n.ID] = n
+		l := sched.NodeLoad{ID: n.ID, Online: s.hub.Online(n.ID), TotalMB: n.TotalMB, ReservedMB: reserved[n.ID]}
+		if n.IsLocal {
+			l.ExtraReserveMB = localExtraReserveMB
+		}
+		loads = append(loads, l)
+	}
+	return loads, byID, nil
+}

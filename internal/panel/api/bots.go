@@ -1,0 +1,665 @@
+package api
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"litehost/internal/detect"
+	"litehost/internal/panel/sched"
+	"litehost/internal/panel/store"
+	"litehost/internal/panel/uploads"
+	"litehost/internal/protocol"
+	"litehost/internal/zipx"
+)
+
+const (
+	maxEnvKeys     = 100
+	maxEnvValue    = 4096
+	maxEntryBytes  = 255
+	maxOverwrite   = 20000
+	maxOverwriteLn = 4096
+)
+
+// ---- views ----
+
+type detectionView struct {
+	Language          protocol.Language `json:"language"`
+	Ambiguous         bool              `json:"ambiguous"`
+	Entry             string            `json:"entry"`
+	HeavyDeps         []string          `json:"heavyDeps"`
+	SuggestedMemoryMB int               `json:"suggestedMemoryMb"`
+	Warnings          []string          `json:"warnings"`
+}
+
+func viewDetection(d detect.Result) detectionView {
+	return detectionView{Language: d.Language, Ambiguous: d.Ambiguous, Entry: d.Entry,
+		HeavyDeps: nonNil(d.HeavyDeps), SuggestedMemoryMB: d.SuggestedMemoryMB, Warnings: nonNil(d.Warnings)}
+}
+
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+type botView struct {
+	ID            string             `json:"id"`
+	Name          string             `json:"name"`
+	NodeID        string             `json:"nodeId"`
+	NodeName      string             `json:"nodeName"`
+	Language      protocol.Language  `json:"language"`
+	Entry         string             `json:"entry"`
+	MemoryMB      int                `json:"memoryMb"`
+	Enabled       bool               `json:"enabled"`
+	Status        protocol.BotStatus `json:"status"`
+	DisplayStatus protocol.BotStatus `json:"displayStatus"`
+	CreatedAt     time.Time          `json:"createdAt"`
+	UpdatedAt     time.Time          `json:"updatedAt"`
+}
+
+func (s *server) viewBot(b store.Bot, nodeNames map[string]string) botView {
+	ds := b.Status
+	if !s.hub.Online(b.NodeID) {
+		ds = protocol.StatusOffline
+	}
+	return botView{ID: b.ID, Name: b.Name, NodeID: b.NodeID, NodeName: nodeNames[b.NodeID], Language: b.Language,
+		Entry: b.Entry, MemoryMB: b.MemoryMB, Enabled: b.Enabled, Status: b.Status, DisplayStatus: ds,
+		CreatedAt: b.CreatedAt, UpdatedAt: b.UpdatedAt}
+}
+
+func (s *server) nodeNames() (map[string]string, error) {
+	nodes, err := s.st.ListNodes()
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(nodes))
+	for _, n := range nodes {
+		out[n.ID] = n.Name
+	}
+	return out, nil
+}
+
+// writeBot answers with the bot's view (with its node name).
+func (s *server) writeBot(w http.ResponseWriter, r *http.Request, code int, b store.Bot) {
+	names, err := s.nodeNames()
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	writeJSON(w, code, s.viewBot(b, names))
+}
+
+func specOf(b store.Bot) protocol.BotSpec {
+	return protocol.BotSpec{ID: b.ID, Name: b.Name, Language: b.Language, Entry: b.Entry, MemoryMB: b.MemoryMB, Enabled: b.Enabled}
+}
+
+// ---- validation ----
+
+func validEntry(e string) (string, string) {
+	e = strings.TrimSpace(e)
+	switch {
+	case e == "":
+		return "", "Informe o arquivo de entrada."
+	case len(e) > maxEntryBytes:
+		return "", "O caminho do arquivo de entrada é longo demais."
+	case strings.IndexFunc(e, unicode.IsControl) >= 0:
+		return "", "O arquivo de entrada é inválido."
+	}
+	return e, ""
+}
+
+func validMemory(mb int) string {
+	if mb < 32 || mb > 900 {
+		return "A memória deve ficar entre 32 e 900 MB."
+	}
+	return ""
+}
+
+// validEnv checks keys (R2) and values; it returns a pt-BR message naming the bad key.
+func validEnv(env map[string]string) string {
+	if len(env) > maxEnvKeys {
+		return fmt.Sprintf("No máximo %d variáveis de ambiente.", maxEnvKeys)
+	}
+	for k, v := range env {
+		if !protocol.ValidEnvKey(k) {
+			shown := k
+			if utf8.RuneCountInString(shown) > 64 {
+				shown = string([]rune(shown)[:64]) + "…"
+			}
+			return fmt.Sprintf("Nome de variável inválido: %q. Use letras, números e _, sem começar com número.", shown)
+		}
+		if strings.ContainsAny(v, "\n\r\x00") {
+			return fmt.Sprintf("O valor de %s não pode ter quebras de linha nem caracteres nulos.", k)
+		}
+		if len(v) > maxEnvValue {
+			return fmt.Sprintf("O valor de %s passa de %d bytes.", k, maxEnvValue)
+		}
+	}
+	return ""
+}
+
+// openUpload validates and opens a pending upload, answering 400 on failure.
+func (s *server) openUpload(w http.ResponseWriter, r *http.Request, id string) (*zipx.Listing, bool) {
+	_, l, err := s.up.Open(id)
+	if err == nil {
+		return l, true
+	}
+	var ie *uploads.InputError
+	switch {
+	case errors.Is(err, uploads.ErrInvalidUpload):
+		writeError(w, http.StatusBadRequest, uploads.ErrInvalidUpload.Error())
+	case errors.As(err, &ie):
+		writeError(w, http.StatusBadRequest, ie.Msg)
+	default:
+		internalError(w, r, err)
+	}
+	return nil, false
+}
+
+// detectOr400 runs detection, answering 400 when the zip holds no project.
+func detectOr400(w http.ResponseWriter, r *http.Request, l *zipx.Listing) (detect.Result, bool) {
+	res, err := detect.Detect(l)
+	if errors.Is(err, detect.ErrNoProject) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return res, false
+	}
+	if err != nil {
+		internalError(w, r, err)
+		return res, false
+	}
+	return res, true
+}
+
+// loadBot reads the bot named by the {id} path value, answering 404 when absent or malformed.
+func (s *server) loadBot(w http.ResponseWriter, r *http.Request) (store.Bot, bool) {
+	id := r.PathValue("id")
+	if !protocol.ValidBotID(id) {
+		writeError(w, http.StatusNotFound, msgBotNotFound)
+		return store.Bot{}, false
+	}
+	b, err := s.st.GetBot(id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, msgBotNotFound)
+		return b, false
+	}
+	if err != nil {
+		internalError(w, r, err)
+		return b, false
+	}
+	return b, true
+}
+
+// ---- uploads ----
+
+func (s *server) upload(w http.ResponseWriter, r *http.Request) {
+	tooLarge := uploads.TooLargeMsg(s.cfg.MaxUploadBytes)
+	limit := s.cfg.MaxUploadBytes + multipartSlack
+	if r.ContentLength > limit {
+		writeError(w, http.StatusRequestEntityTooLarge, tooLarge)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	mr, err := r.MultipartReader()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, `Envie o zip no campo "file".`)
+		return
+	}
+	var mbe *http.MaxBytesError
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			writeError(w, http.StatusBadRequest, `Envie o zip no campo "file".`)
+			return
+		}
+		if errors.As(err, &mbe) {
+			writeError(w, http.StatusRequestEntityTooLarge, tooLarge)
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusBadRequest, msgBadRequest)
+			return
+		}
+		if part.FormName() != "file" {
+			part.Close()
+			continue
+		}
+		id, l, err := s.up.Save(part, s.cfg.MaxUploadBytes)
+		part.Close()
+		var ie *uploads.InputError
+		switch {
+		case errors.As(err, &mbe):
+			writeError(w, http.StatusRequestEntityTooLarge, tooLarge)
+		case errors.As(err, &ie) && ie.TooLarge:
+			writeError(w, http.StatusRequestEntityTooLarge, ie.Msg)
+		case errors.As(err, &ie):
+			writeError(w, http.StatusBadRequest, ie.Msg)
+		case errors.Is(err, uploads.ErrReceive):
+			writeError(w, http.StatusBadRequest, uploads.ErrReceive.Error())
+		case err != nil:
+			internalError(w, r, err)
+		default:
+			res, ok := detectOr400(w, r, l)
+			if !ok {
+				s.up.Discard(id)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"uploadId": id, "detection": viewDetection(res), "fileCount": len(l.Files)})
+		}
+		return
+	}
+}
+
+// ---- bots ----
+
+func (s *server) listBots(w http.ResponseWriter, r *http.Request) {
+	bots, err := s.st.ListBots()
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	names, err := s.nodeNames()
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	out := make([]botView, 0, len(bots))
+	for _, b := range bots {
+		out = append(out, s.viewBot(b, names))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *server) getBot(w http.ResponseWriter, r *http.Request) {
+	if b, ok := s.loadBot(w, r); ok {
+		s.writeBot(w, r, http.StatusOK, b)
+	}
+}
+
+type createReq struct {
+	UploadID string            `json:"uploadId"`
+	Name     string            `json:"name"`
+	Language protocol.Language `json:"language"`
+	Entry    string            `json:"entry"`
+	MemoryMB int               `json:"memoryMb"`
+	NodeID   string            `json:"nodeId"`
+	Env      map[string]string `json:"env"`
+}
+
+// validate normalises req; it returns a pt-BR message when something is wrong.
+func (req *createReq) validate() string {
+	var msg string
+	if req.Name, msg = validName(req.Name); msg != "" {
+		return msg
+	}
+	if req.Language != protocol.LangNode && req.Language != protocol.LangPython {
+		return "Linguagem inválida; use node ou python."
+	}
+	if req.Entry, msg = validEntry(req.Entry); msg != "" {
+		return msg
+	}
+	if msg = validMemory(req.MemoryMB); msg != "" {
+		return msg
+	}
+	if req.NodeID != "auto" && !protocol.ValidBotID(req.NodeID) {
+		return "Máquina inválida."
+	}
+	if req.Env == nil {
+		req.Env = map[string]string{}
+	}
+	return validEnv(req.Env)
+}
+
+// placeBot chooses the node and inserts the bot row (status installing). It runs under
+// createMu so two concurrent creations see each other's reservation.
+func (s *server) placeBot(w http.ResponseWriter, r *http.Request, req createReq) (store.Bot, bool) {
+	s.createMu.Lock()
+	defer s.createMu.Unlock()
+	loads, byID, err := s.nodeLoads()
+	if err != nil {
+		internalError(w, r, err)
+		return store.Bot{}, false
+	}
+	nodeID := req.NodeID
+	if nodeID == "auto" {
+		id, fits, err := sched.PickNode(loads, req.MemoryMB)
+		if errors.Is(err, sched.ErrNoNodesOnline) {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return store.Bot{}, false
+		}
+		if err != nil {
+			internalError(w, r, err)
+			return store.Bot{}, false
+		}
+		if !fits {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "Nenhuma máquina tem RAM livre suficiente.", "needsChoice": true})
+			return store.Bot{}, false
+		}
+		nodeID = id
+	} else if _, ok := byID[nodeID]; !ok {
+		writeError(w, http.StatusBadRequest, "Máquina não encontrada.")
+		return store.Bot{}, false
+	} else if !s.hub.Online(nodeID) {
+		writeError(w, http.StatusServiceUnavailable, msgOffline)
+		return store.Bot{}, false
+	}
+	b := store.Bot{Name: req.Name, NodeID: nodeID, Language: req.Language, Entry: req.Entry,
+		MemoryMB: req.MemoryMB, Enabled: true, Status: protocol.StatusInstalling}
+	for i := 0; i < 5 && b.ID == ""; i++ {
+		id := protocol.NewBotID()
+		if _, err := s.st.GetBot(id); errors.Is(err, store.ErrNotFound) {
+			b.ID = id
+		} else if err != nil {
+			internalError(w, r, err)
+			return store.Bot{}, false
+		}
+	}
+	if b.ID == "" {
+		internalError(w, r, errors.New("não consegui gerar um id de bot livre"))
+		return store.Bot{}, false
+	}
+	if err := s.st.CreateBot(b); err != nil {
+		internalError(w, r, err)
+		return store.Bot{}, false
+	}
+	return b, true
+}
+
+// dropBot undoes a failed creation: row (env cascades), promoted zip and install log.
+func (s *server) dropBot(id string) {
+	if err := s.st.DeleteBot(id); err != nil && !errors.Is(err, store.ErrNotFound) {
+		slog.Error("falha ao desfazer criação do bot", "bot", id, "error", err.Error())
+	}
+	if err := os.Remove(s.up.BotZip(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Error("falha ao remover zip do bot", "bot", id, "error", err.Error())
+	}
+	s.hub.ClearInstallLog(id)
+}
+
+func (s *server) createBot(w http.ResponseWriter, r *http.Request) {
+	var req createReq
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if !uploads.ValidID(req.UploadID) {
+		writeError(w, http.StatusBadRequest, uploads.ErrInvalidUpload.Error())
+		return
+	}
+	if msg := req.validate(); msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
+	if _, ok := s.openUpload(w, r, req.UploadID); !ok {
+		return
+	}
+	b, ok := s.placeBot(w, r, req)
+	if !ok {
+		return
+	}
+	if err := s.st.SetEnv(b.ID, req.Env); err != nil {
+		s.dropBot(b.ID)
+		internalError(w, r, err)
+		return
+	}
+	if err := s.up.Promote(req.UploadID, b.ID); err != nil {
+		s.dropBot(b.ID)
+		if errors.Is(err, uploads.ErrInvalidUpload) {
+			writeError(w, http.StatusBadRequest, err.Error())
+		} else {
+			internalError(w, r, err)
+		}
+		return
+	}
+	s.hub.ClearInstallLog(b.ID)
+	err := s.hub.Call(callCtx(r), b.NodeID, protocol.TypeDeploy,
+		protocol.DeployReq{Spec: specOf(b), Env: req.Env, Mode: "create"}, nil)
+	if err != nil {
+		s.dropBot(b.ID)
+		callError(w, r, err)
+		return
+	}
+	if nb, err := s.st.GetBot(b.ID); err == nil { // the agent may already have reported a status
+		b = nb
+	}
+	s.writeBot(w, r, http.StatusCreated, b)
+}
+
+func (s *server) botAction(typ string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		b, ok := s.loadBot(w, r)
+		if !ok {
+			return
+		}
+		if err := s.hub.Call(callCtx(r), b.NodeID, typ, protocol.BotRef{BotID: b.ID}, nil); err != nil {
+			callError(w, r, err)
+			return
+		}
+		// Mirror the agent: start/restart enable the bot, stop disables it.
+		enabled := b.Enabled
+		switch typ {
+		case protocol.TypeStart, protocol.TypeRestart:
+			enabled = true
+		case protocol.TypeStop:
+			enabled = false
+		}
+		if enabled != b.Enabled {
+			b.Enabled = enabled
+			if err := s.st.UpdateBot(b); err != nil {
+				slog.Warn("falha ao salvar enabled do bot", "bot", b.ID, "error", err.Error())
+			}
+		}
+		writeOK(w)
+	}
+}
+
+func (s *server) deleteBot(w http.ResponseWriter, r *http.Request) {
+	b, ok := s.loadBot(w, r)
+	if !ok {
+		return
+	}
+	if err := s.hub.Call(callCtx(r), b.NodeID, protocol.TypeDelete, protocol.BotRef{BotID: b.ID}, nil); err != nil {
+		callError(w, r, err)
+		return
+	}
+	if err := s.st.DeleteBot(b.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
+		internalError(w, r, err)
+		return
+	}
+	if err := os.Remove(s.up.BotZip(b.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Warn("falha ao remover zip do bot", "bot", b.ID, "error", err.Error())
+	}
+	s.hub.ClearInstallLog(b.ID)
+	writeOK(w)
+}
+
+func (s *server) patchBot(w http.ResponseWriter, r *http.Request) {
+	b, ok := s.loadBot(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Name     *string `json:"name"`
+		MemoryMB *int    `json:"memoryMb"`
+		Entry    *string `json:"entry"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	var msg string
+	if body.Name != nil {
+		if b.Name, msg = validName(*body.Name); msg != "" {
+			writeError(w, http.StatusBadRequest, msg)
+			return
+		}
+	}
+	if body.Entry != nil {
+		if b.Entry, msg = validEntry(*body.Entry); msg != "" {
+			writeError(w, http.StatusBadRequest, msg)
+			return
+		}
+	}
+	if body.MemoryMB != nil {
+		if msg = validMemory(*body.MemoryMB); msg != "" {
+			writeError(w, http.StatusBadRequest, msg)
+			return
+		}
+		b.MemoryMB = *body.MemoryMB
+	}
+	if err := s.hub.Call(callCtx(r), b.NodeID, protocol.TypeSetConfig, protocol.SetConfigReq{Spec: specOf(b)}, nil); err != nil {
+		callError(w, r, err)
+		return
+	}
+	if err := s.st.UpdateBot(b); err != nil {
+		internalError(w, r, err)
+		return
+	}
+	s.writeBot(w, r, http.StatusOK, b)
+}
+
+func (s *server) getEnv(w http.ResponseWriter, r *http.Request) {
+	b, ok := s.loadBot(w, r)
+	if !ok {
+		return
+	}
+	env, err := s.st.GetEnv(b.ID)
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, env)
+}
+
+func (s *server) putEnv(w http.ResponseWriter, r *http.Request) {
+	b, ok := s.loadBot(w, r)
+	if !ok {
+		return
+	}
+	var env map[string]string
+	if !decodeJSON(w, r, &env) {
+		return
+	}
+	if env == nil {
+		env = map[string]string{}
+	}
+	if msg := validEnv(env); msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
+	if err := s.hub.Call(callCtx(r), b.NodeID, protocol.TypeSetEnv, protocol.SetEnvReq{BotID: b.ID, Env: env}, nil); err != nil {
+		callError(w, r, err)
+		return
+	}
+	if err := s.st.SetEnv(b.ID, env); err != nil {
+		internalError(w, r, err)
+		return
+	}
+	writeOK(w)
+}
+
+func (s *server) previewUpdate(w http.ResponseWriter, r *http.Request) {
+	b, ok := s.loadBot(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		UploadID string `json:"uploadId"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	l, ok := s.openUpload(w, r, body.UploadID)
+	if !ok {
+		return
+	}
+	res, ok := detectOr400(w, r, l)
+	if !ok {
+		return
+	}
+	var out protocol.PreviewUpdateResp
+	if err := s.hub.Call(callCtx(r), b.NodeID, protocol.TypePreviewUpdate,
+		protocol.PreviewUpdateReq{BotID: b.ID, ZipFiles: l.Paths()}, &out); err != nil {
+		callError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"conflicts": nonNil(out.Conflicts),
+		"dataFileCount": len(out.DataFiles), "detection": viewDetection(res)})
+}
+
+func (s *server) updateBot(w http.ResponseWriter, r *http.Request) {
+	b, ok := s.loadBot(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		UploadID   string   `json:"uploadId"`
+		Overwrite  []string `json:"overwrite"`
+		ReplaceAll bool     `json:"replaceAll"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if len(body.Overwrite) > maxOverwrite {
+		writeError(w, http.StatusBadRequest, "Arquivos demais para sobrescrever.")
+		return
+	}
+	for _, p := range body.Overwrite {
+		if p == "" || len(p) > maxOverwriteLn || strings.ContainsRune(p, 0) {
+			writeError(w, http.StatusBadRequest, "Caminho inválido na lista de arquivos a sobrescrever.")
+			return
+		}
+	}
+	if _, ok := s.openUpload(w, r, body.UploadID); !ok {
+		return
+	}
+	if !s.hub.Online(b.NodeID) { // don't replace the zip for nothing
+		writeError(w, http.StatusServiceUnavailable, msgOffline)
+		return
+	}
+	env, err := s.st.GetEnv(b.ID)
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	prev := b.Status
+	if err := s.up.Promote(body.UploadID, b.ID); err != nil {
+		if errors.Is(err, uploads.ErrInvalidUpload) {
+			writeError(w, http.StatusBadRequest, err.Error())
+		} else {
+			internalError(w, r, err)
+		}
+		return
+	}
+	if err := s.st.SetBotStatus(b.ID, protocol.StatusInstalling); err != nil {
+		internalError(w, r, err)
+		return
+	}
+	s.hub.ClearInstallLog(b.ID)
+	err = s.hub.Call(callCtx(r), b.NodeID, protocol.TypeDeploy, protocol.DeployReq{Spec: specOf(b), Env: env,
+		Mode: "update", Overwrite: body.Overwrite, ReplaceAll: body.ReplaceAll}, nil)
+	if err != nil {
+		if serr := s.st.SetBotStatus(b.ID, prev); serr != nil {
+			slog.Error("falha ao restaurar status do bot", "bot", b.ID, "error", serr.Error())
+		}
+		callError(w, r, err)
+		return
+	}
+	b.Status = protocol.StatusInstalling
+	if nb, err := s.st.GetBot(b.ID); err == nil {
+		b = nb
+	}
+	s.writeBot(w, r, http.StatusOK, b)
+}
+
+func (s *server) installLog(w http.ResponseWriter, r *http.Request) {
+	if b, ok := s.loadBot(w, r); ok {
+		writeJSON(w, http.StatusOK, map[string]any{"lines": s.hub.InstallLog(b.ID)})
+	}
+}
