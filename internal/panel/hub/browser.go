@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 
@@ -14,14 +15,16 @@ import (
 const (
 	browserReadLimit = 64 << 10
 	browserQueue     = 256
+	logHeadroom      = 32 // queue slots log lines never take, so status/metrics events still fit
 )
 
 type browserConn struct {
-	conn   *websocket.Conn
-	ctx    context.Context
-	cancel context.CancelFunc
-	out    chan []byte         // pre-marshalled events; drained by the writer goroutine
-	subs   map[string]struct{} // bot IDs whose log this browser follows; guarded by Hub.mu
+	conn    *websocket.Conn
+	ctx     context.Context
+	cancel  context.CancelFunc
+	out     chan []byte         // pre-marshalled events; drained by the writer goroutine
+	subs    map[string]struct{} // bot IDs whose log this browser follows; guarded by Hub.mu
+	dropped map[string]int      // log lines skipped per bot while the queue was full; guarded by Hub.mu
 }
 
 type logSub struct {
@@ -45,7 +48,7 @@ func (h *Hub) ServeBrowser(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(browserReadLimit)
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &browserConn{conn: conn, ctx: ctx, cancel: cancel,
-		out: make(chan []byte, browserQueue), subs: map[string]struct{}{}}
+		out: make(chan []byte, browserQueue), subs: map[string]struct{}{}, dropped: map[string]int{}}
 	h.addBrowser(b)
 	defer h.removeBrowser(b)
 	go b.writer()
@@ -180,6 +183,33 @@ func (h *Hub) sendBrowserLocked(b *browserConn, data []byte) {
 			b.cancel()
 		}
 	}
+}
+
+// sendLogLocked queues a log event for b. Log lines are droppable (M9): while b's queue is
+// nearly full a line is skipped and counted instead of disconnecting the browser, and a
+// marker line reports the gap once there is room again. Called with h.mu held; every sender
+// holds h.mu, so the room seen by len(b.out) can only grow until the send.
+func (h *Hub) sendLogLocked(b *browserConn, nodeID string, l *protocol.LogLine, data []byte) {
+	full := func() bool { return len(b.out) >= browserQueue-logHeadroom }
+	if n := b.dropped[l.BotID]; n > 0 {
+		if full() {
+			b.dropped[l.BotID] = n + 1
+			return
+		}
+		marker, err := json.Marshal(Event{Type: "log", NodeID: nodeID, BotID: l.BotID, Log: &protocol.LogLine{
+			BotID: l.BotID, Source: l.Source, Time: l.Time,
+			Line: fmt.Sprintf("… %d linha(s) omitida(s): a conexão com o navegador estava lenta …", n),
+		}})
+		if err == nil {
+			b.out <- marker
+		}
+		delete(b.dropped, l.BotID)
+	}
+	if full() {
+		b.dropped[l.BotID]++
+		return
+	}
+	b.out <- data
 }
 
 // Broadcast sends ev to every connected browser. It never blocks on a slow browser.

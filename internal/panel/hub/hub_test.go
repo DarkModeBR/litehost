@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -629,5 +630,67 @@ func TestReplyFromOtherNodeIgnored(t *testing.T) {
 	_ = a.Reply(env.ID, nil, "")
 	if err := <-errc; err != nil {
 		t.Fatalf("real reply: %v", err)
+	}
+}
+
+func TestLogBurstDropsLinesNotBrowser(t *testing.T) {
+	f := setup(t)
+	f.addBot(t, "bot00001", f.node.ID, protocol.StatusRunning)
+	a := f.connect(t, f.node.ID, f.token)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(f.srv.URL, "http")+"/api/ws",
+		&websocket.DialOptions{HTTPHeader: http.Header{"Origin": {origin}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	sub, _ := json.Marshal(map[string]string{"type": "logs.subscribe", "botId": "bot00001"})
+	if err := c.Write(ctx, websocket.MessageText, sub); err != nil {
+		t.Fatal(err)
+	}
+	expectEnv(t, a, protocol.TypeLogsSub)
+	// The browser reads nothing while a long replay arrives.
+	big := strings.Repeat("x", 8<<10)
+	for i := 0; i < 3000; i++ {
+		if err := a.Send(protocol.TypeLog, protocol.LogLine{BotID: "bot00001", Source: "bot", Line: big}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	f.h.Broadcast(hub.Event{Type: "bot.status", BotID: "bot00001", Status: protocol.StatusFailed})
+	// Now the browser catches up: it must still be connected, get the status, a marker for
+	// the skipped lines, and the lines sent after the burst.
+	var sawStatus, sawMarker bool
+	sent := false
+	rctx, rcancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer rcancel()
+	for {
+		_, data, err := c.Reader(rctx)
+		if err != nil {
+			t.Fatalf("browser disconnected (status %v marker %v): %v", sawStatus, sawMarker, err)
+		}
+		var ev hub.Event
+		if b, err := io.ReadAll(data); err != nil || json.Unmarshal(b, &ev) != nil {
+			t.Fatal("bad event")
+		}
+		switch {
+		case ev.Type == "bot.status":
+			sawStatus = true
+		case ev.Type == "log" && strings.Contains(ev.Log.Line, "omitida(s)"):
+			sawMarker = true
+		case ev.Type == "log" && ev.Log.Line == "fim":
+			if !sawStatus || !sawMarker {
+				t.Fatalf("status %v marker %v", sawStatus, sawMarker)
+			}
+			return
+		}
+		if !sent && sawStatus {
+			sent = true
+			go func() {
+				time.Sleep(300 * time.Millisecond)
+				_ = a.Send(protocol.TypeLog, protocol.LogLine{BotID: "bot00001", Source: "bot", Line: "fim"})
+			}()
+		}
 	}
 }

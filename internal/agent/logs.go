@@ -20,8 +20,10 @@ const (
 )
 
 // JournalArgs returns the journalctl arguments that follow a bot's unit.
-func JournalArgs(unit string) []string {
-	return []string{"-u", unit, "-n", "500", "-f", "-o", "cat", "--no-pager"}
+func JournalArgs(unit string) []string { return journalArgs(unit, "500") }
+
+func journalArgs(unit, lines string) []string {
+	return []string{"-u", unit, "-n", lines, "-f", "-o", "cat", "--no-pager"}
 }
 
 // LogManager streams bot logs to the panel, one journalctl process per subscribed bot.
@@ -58,13 +60,13 @@ func (m *LogManager) emitLine(id, source, line string, ms int64) {
 	}
 }
 
-// Subscribe starts streaming id's logs. Idempotent; invalid ids are ignored.
+// Subscribe starts streaming id's logs. Idempotent; invalid ids are ignored. It registers
+// the subscription before anything slow (the status check runs in the stream goroutine), so
+// a following Unsubscribe always finds it (M1). For an install_failed bot it replays the
+// install tail and then follows only new journal output, so the bot's output appears as
+// soon as a fixed version installs (I3).
 func (m *LogManager) Subscribe(id string) {
 	if !protocol.ValidBotID(id) {
-		return
-	}
-	if m.Status != nil && m.Status(id) == protocol.StatusInstallFailed {
-		m.emitInstallLog(id)
 		return
 	}
 	m.mu.Lock()
@@ -81,9 +83,16 @@ func (m *LogManager) Subscribe(id string) {
 	m.mu.Unlock()
 
 	go func() {
-		_ = m.R.Stream(ctx, func(line string) {
-			m.emitLine(id, "bot", line, time.Now().UnixMilli())
-		}, "journalctl", append([]string{}, JournalArgs(m.Lay.UnitName(id))...)...)
+		args := JournalArgs(m.Lay.UnitName(id))
+		if m.Status != nil && m.Status(id) == protocol.StatusInstallFailed {
+			m.emitInstallLog(id)
+			args = journalArgs(m.Lay.UnitName(id), "0")
+		}
+		if ctx.Err() == nil {
+			_ = m.R.Stream(ctx, func(line string) {
+				m.emitLine(id, "bot", line, time.Now().UnixMilli())
+			}, "journalctl", args...)
+		}
 		cancel()
 		m.mu.Lock()
 		if m.subs[id] == sub {

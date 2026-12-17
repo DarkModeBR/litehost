@@ -464,7 +464,7 @@ func (h *Hub) onLog(ac *agentConn, env protocol.Envelope) {
 	}
 	if ls := h.logSubs[l.BotID]; ls != nil {
 		for b := range ls.browsers {
-			h.sendBrowserLocked(b, data)
+			h.sendLogLocked(b, ac.nodeID, &l, data)
 		}
 	}
 }

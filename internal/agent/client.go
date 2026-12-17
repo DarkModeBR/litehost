@@ -398,8 +398,22 @@ func (s *session) reader() error {
 			s.reply("", nil, errors.New("requisição inválida"))
 			continue
 		}
-		go s.dispatch(env)
+		if inlineCommand(env.Type) {
+			s.dispatch(env) // keeps subscribe/unsubscribe in the order the panel sent them (M1)
+		} else {
+			go s.dispatch(env)
+		}
 	}
+}
+
+// inlineCommand reports whether typ is handled in the reader itself. Only cheap commands
+// qualify: they register or cancel state and never block on a child process.
+func inlineCommand(typ string) bool {
+	switch typ {
+	case protocol.TypeLogsSub, protocol.TypeLogsUnsub, protocol.TypeMetricsSub, protocol.TypeMetricsUnsub:
+		return true
+	}
+	return false
 }
 
 func (s *session) reply(id string, payload any, err error) {

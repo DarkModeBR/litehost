@@ -49,16 +49,48 @@ func TestLogSubscribeInstallFailed(t *testing.T) {
 	p := lay.InstallLogPath(id)
 	os.MkdirAll(filepath.Dir(p), 0o755)
 	os.WriteFile(p, []byte(sb.String()), 0o644)
-	fr := &FakeRunner{}
+	br := &logBlockRunner{started: make(chan struct{}, 4), ended: make(chan struct{}, 4)}
 	cc := &logCollector{}
-	m := &LogManager{R: fr, Lay: lay, Emit: cc.emit, Status: func(string) protocol.BotStatus { return protocol.StatusInstallFailed }}
+	m := &LogManager{R: br, Lay: lay, Emit: cc.emit, Status: func(string) protocol.BotStatus { return protocol.StatusInstallFailed }}
 	m.Subscribe(id)
+	// I3: the install tail is replayed AND the journal is followed, so the bot's output
+	// shows up once a fixed zip installs, without reloading the page.
+	select {
+	case <-br.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("journal follower not started for an install_failed bot")
+	}
 	got := cc.snapshot()
 	if len(got) != 500 || got[0].Line != "line 101" || got[499].Line != "line 600" || got[0].Source != "install" || got[0].BotID != id || got[0].Time == 0 {
-		t.Fatalf("got %d lines, first %+v last %+v", len(got), got[0], got[len(got)-1])
+		t.Fatalf("got %d lines", len(got))
 	}
-	if len(fr.Calls) != 0 {
-		t.Fatalf("journalctl must not run: %v", fr.Calls)
+	br.mu.Lock()
+	call := br.calls[0]
+	br.mu.Unlock()
+	// Only new output: the old version's last lines would read as if the failed install ran.
+	if call != "journalctl -u litehost-bot-abcd1234.service -n 0 -f -o cat --no-pager" {
+		t.Fatalf("call %q", call)
+	}
+	m.Unsubscribe(id)
+	<-br.ended
+}
+
+// subscribeDone subscribes id and waits until the (immediately ending) stream is gone.
+func subscribeDone(t *testing.T, m *LogManager, id string) {
+	t.Helper()
+	m.Subscribe(id)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		m.mu.Lock()
+		_, live := m.subs[id]
+		m.mu.Unlock()
+		if !live {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("subscription did not end")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -67,7 +99,7 @@ func TestLogInstallMissingAndSymlink(t *testing.T) {
 	id := "abcd1234"
 	cc := &logCollector{}
 	m := &LogManager{R: &FakeRunner{}, Lay: lay, Emit: cc.emit, Status: func(string) protocol.BotStatus { return protocol.StatusInstallFailed }}
-	m.Subscribe(id)
+	subscribeDone(t, m, id)
 	if len(cc.snapshot()) != 0 {
 		t.Fatal("missing file must emit nothing")
 	}
@@ -78,7 +110,7 @@ func TestLogInstallMissingAndSymlink(t *testing.T) {
 	if err := os.Symlink(target, p); err != nil {
 		t.Skip("symlink unsupported")
 	}
-	m.Subscribe(id)
+	subscribeDone(t, m, id)
 	if len(cc.snapshot()) != 0 {
 		t.Fatal("symlink must not be followed")
 	}

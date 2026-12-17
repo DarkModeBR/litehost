@@ -346,9 +346,19 @@ func TestClientLogsSubscribeAfterTeardownUnsubscribes(t *testing.T) {
 	if _, err := c.handle(s, env); err != nil {
 		t.Fatal(err)
 	}
+	time.Sleep(50 * time.Millisecond)
 	select {
-	case <-br.ended:
-	case <-time.After(2 * time.Second):
+	case <-br.started: // a stream that did start must have been stopped
+		select {
+		case <-br.ended:
+		case <-time.After(2 * time.Second):
+			t.Fatal("subscription leaked past teardown")
+		}
+	default:
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.subs) != 0 {
 		t.Fatal("subscription leaked past teardown")
 	}
 }
@@ -437,5 +447,41 @@ func TestClientDeployFailureWrittenToInstallLog(t *testing.T) {
 	defer ops.mu.Unlock()
 	if len(ops.appended) != 1 || ops.appended[0] != "abcd1234: Erro: boom" {
 		t.Fatalf("appended %v", ops.appended)
+	}
+}
+
+func TestClientLogsSubscribeUnsubscribeKeepOrder(t *testing.T) {
+	srv, conns, _ := testPanel(t)
+	br := &logBlockRunner{started: make(chan struct{}, 4), ended: make(chan struct{}, 4)}
+	// A slow status check (systemctl show) must not let the unsubscribe overtake the subscribe.
+	slowStatus := func(string) protocol.BotStatus { time.Sleep(50 * time.Millisecond); return protocol.StatusRunning }
+	c := &Client{PanelURL: srv.URL, Token: "tok", Version: "t1", Ops: &fakeOps{},
+		Logs: &LogManager{R: br, Lay: testLayout(t), Emit: func(protocol.Envelope) {}, Status: slowStatus}}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = c.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	conn := nextConn(t, conns)
+	readEnv(t, conn)
+	sendCmd(t, conn, "s", protocol.TypeLogsSub, `{"botId":"abcd1234"}`)
+	sendCmd(t, conn, "u", protocol.TypeLogsUnsub, `{"botId":"abcd1234"}`)
+	if a, b := readEnv(t, conn), readEnv(t, conn); a.ID != "s" || b.ID != "u" {
+		t.Fatalf("replies out of order: %q %q", a.ID, b.ID)
+	}
+	time.Sleep(150 * time.Millisecond)
+	select {
+	case <-br.started: // it may start, but it must have been stopped
+		select {
+		case <-br.ended:
+		case <-time.After(2 * time.Second):
+			t.Fatal("journalctl left running after logs.unsubscribe")
+		}
+	default:
+	}
+	c.Logs.mu.Lock()
+	n := len(c.Logs.subs)
+	c.Logs.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("subscription leaked: %d", n)
 	}
 }
