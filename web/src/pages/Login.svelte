@@ -32,7 +32,7 @@
 
 <main class="login">
   <div class="backdrop" aria-hidden="true"></div>
-  <form class="card" onsubmit={submit} novalidate>
+  <form class="login-card" onsubmit={submit} novalidate>
     <div class="head">
       <span class="mark" aria-hidden="true"><i class="bi bi-hdd-stack-fill"></i></span>
       <h1>LiteHost</h1>
@@ -94,7 +94,7 @@
     mask-image: radial-gradient(ellipse 60% 55% at 50% 45%, #000 30%, transparent 100%);
     pointer-events: none;
   }
-  .card {
+  .login-card {
     position: relative;
     display: grid;
     gap: 20px;

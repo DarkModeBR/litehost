@@ -25,10 +25,10 @@
     line-height: 1.4;
     white-space: nowrap;
   }
-  .ok { color: var(--ok-ink); background: var(--ok-bg); border-color: rgb(34 197 94 / 0.2); }
-  .warn { color: var(--warn-ink); background: var(--warn-bg); border-color: rgb(245 158 11 / 0.2); }
-  .busy { color: var(--busy-ink); background: var(--busy-bg); border-color: rgb(59 130 246 / 0.22); }
-  .bad { color: var(--bad-ink); background: var(--bad-bg); border-color: rgb(239 68 68 / 0.22); }
-  .idle,
-  .off { color: var(--idle-ink); background: var(--idle-bg); border-color: rgb(115 115 115 / 0.22); }
+  /* Scoped to the badge: the dot inside shares the tone class and must stay solid (app.css .dot). */
+  .badge.ok { color: var(--ok-ink); background: var(--ok-bg); border-color: rgb(34 197 94 / 0.2); }
+  .badge.warn { color: var(--warn-ink); background: var(--warn-bg); border-color: rgb(245 158 11 / 0.2); }
+  .badge.busy { color: var(--busy-ink); background: var(--busy-bg); border-color: rgb(59 130 246 / 0.22); }
+  .badge.bad { color: var(--bad-ink); background: var(--bad-bg); border-color: rgb(239 68 68 / 0.22); }
+  .badge:is(.idle, .off) { color: var(--idle-ink); background: var(--idle-bg); border-color: rgb(115 115 115 / 0.22); }
 </style>

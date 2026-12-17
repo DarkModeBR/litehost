@@ -104,7 +104,7 @@
       <div>
         <strong>Máquina offline</strong>
         {#if node.lastSeen}
-          <p>Visto por último em {formatDate(node.lastSeen)}. Os bots desta máquina aparecem como offline até ela voltar.</p>
+          <p>Os bots desta máquina aparecem como offline até ela voltar.</p>
         {:else}
           <p>O agente ainda não se conectou. Rode o comando de instalação nesta VPS.</p>
         {/if}

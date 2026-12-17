@@ -158,14 +158,19 @@
     gap: 6px;
     color: var(--muted);
   }
+  /* Above the card link only where the buttons are; the gaps and the chevron open the bot. */
   .actions {
     position: relative;
     z-index: 1;
+    pointer-events: none;
     display: flex;
     align-items: center;
     gap: 6px;
     padding-top: 14px;
     border-top: 1px solid var(--border);
+  }
+  .actions .btn {
+    pointer-events: auto;
   }
   .open {
     margin-left: auto;

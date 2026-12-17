@@ -79,3 +79,19 @@ describe('checkNodeMeta', () => {
     expect(checkNodeMeta().error).toBe('Informe um nome.')
   })
 })
+
+describe('icon picker options and pt-BR labels', () => {
+  test('every curated icon has a pt-BR label', async () => {
+    const { NODE_ICON_LABELS, iconLabel } = await import('./nodes.js')
+    expect(Object.keys(NODE_ICON_LABELS).sort()).toEqual([...NODE_ICONS].sort())
+    expect(iconLabel('bi-motherboard')).toBe('Placa-mãe')
+    expect(iconLabel('bi-cpu-fill')).toBe('Ícone atual da máquina')
+  })
+  test("the machine's own non-curated icon stays first, whatever is selected", async () => {
+    const { iconOptions } = await import('./nodes.js')
+    expect(iconOptions('bi-cpu-fill')).toEqual(['bi-cpu-fill', ...NODE_ICONS])
+    expect(iconOptions('bi-cloud')).toBe(NODE_ICONS)
+    expect(iconOptions(undefined)).toBe(NODE_ICONS)
+    expect(iconOptions('x" onclick="y')).toBe(NODE_ICONS)
+  })
+})

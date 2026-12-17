@@ -47,6 +47,47 @@ export const NODE_COLORS = [
   { value: '#f97316', label: 'Laranja' },
 ]
 
+// pt-BR names for the picker's titles and screen readers.
+export const NODE_ICON_LABELS = {
+  'bi-hdd-rack': 'Rack de servidores',
+  'bi-hdd-network': 'Disco em rede',
+  'bi-server': 'Servidor',
+  'bi-cpu': 'Processador',
+  'bi-memory': 'Memória',
+  'bi-cloud': 'Nuvem',
+  'bi-cloud-fill': 'Nuvem preenchida',
+  'bi-broadcast-pin': 'Antena',
+  'bi-router': 'Roteador',
+  'bi-pc-display': 'Computador',
+  'bi-terminal': 'Terminal',
+  'bi-lightning-charge': 'Raio',
+  'bi-rocket-takeoff': 'Foguete',
+  'bi-shield-check': 'Escudo',
+  'bi-globe2': 'Globo',
+  'bi-database': 'Banco de dados',
+  'bi-box-seam': 'Caixa',
+  'bi-gear-wide-connected': 'Engrenagem',
+  'bi-stars': 'Estrelas',
+  'bi-fire': 'Fogo',
+  'bi-gem': 'Diamante',
+  'bi-heart-pulse': 'Coração',
+  'bi-diagram-3': 'Diagrama',
+  'bi-motherboard': 'Placa-mãe',
+}
+
+/** iconLabel('bi-cpu') → 'Processador'; an icon outside the list is the machine's own. */
+export function iconLabel(cls) {
+  return NODE_ICON_LABELS[cls] ?? 'Ícone atual da máquina'
+}
+
+/**
+ * iconOptions(original) → the picker's icons: the curated list, plus the machine's own icon
+ * first when the API holds one outside it, so it stays selectable after trying others.
+ */
+export function iconOptions(original) {
+  return validIcon(original) && !NODE_ICONS.includes(original) ? [original, ...NODE_ICONS] : NODE_ICONS
+}
+
 const ICON_RE = /^bi-[a-z0-9-]{1,40}$/ // api.iconRe
 const COLOR_RE = /^#[0-9a-fA-F]{6}$/ // api.colorRe
 const CONTROL_RE = /\p{Cc}/u // Go's unicode.IsControl

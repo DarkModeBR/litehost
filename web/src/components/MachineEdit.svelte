@@ -3,11 +3,12 @@
   import { api } from '../lib/api.js'
   import { toast } from '../lib/toast.js'
   import {
-    NODE_ICONS,
     NODE_COLORS,
     NODE_NAME_MAX,
     NODE_DESC_MAX,
     checkNodeMeta,
+    iconLabel,
+    iconOptions,
     nodeIcon,
     nodeColor,
   } from '../lib/nodes.js'
@@ -36,11 +37,10 @@
     }
   })
 
-  // An icon set elsewhere (any bi-* the API accepts) stays selectable.
-  const icons = $derived(icon && !NODE_ICONS.includes(icon) ? [icon, ...NODE_ICONS] : NODE_ICONS)
+  // An icon set elsewhere (any bi-* the API accepts) stays selectable while trying others.
+  const icons = $derived(iconOptions(node?.icon))
   const custom = $derived(!NODE_COLORS.some((c) => c.value === color))
   const descLen = $derived([...description].length)
-  const label = (cls) => cls.replace(/^bi-/, '').replace(/-/g, ' ')
 
   async function save(e) {
     e.preventDefault()
@@ -107,10 +107,10 @@
         <legend class="label">Ícone</legend>
         <div class="icons">
           {#each icons as cls (cls)}
-            <label class="icon-opt" title={label(cls)}>
+            <label class="icon-opt" title={iconLabel(cls)}>
               <input class="sr-only" type="radio" name="{uid}-icon" value={cls} bind:group={icon} />
               <i class="bi {cls}" aria-hidden="true"></i>
-              <span class="sr-only">{label(cls)}</span>
+              <span class="sr-only">{iconLabel(cls)}</span>
             </label>
           {/each}
         </div>
