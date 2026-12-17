@@ -396,3 +396,42 @@ func TestManifestJSON(t *testing.T) {
 		}
 	}
 }
+
+// A restored panel must not act on the tombstones of the day of its snapshot: they may name
+// copies that are live by now (a move that finished after the snapshot), which the hub would
+// delete. Restore clears them, and says which.
+func TestRestoreClearsTombstones(t *testing.T) {
+	dir, st := panelDir(t)
+	if _, err := st.AddTombstone("bot00001", "node0002"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddTombstone("bot00009", "node0003"); err != nil {
+		t.Fatal(err)
+	}
+	zp := snapshotFile(t, st, dir)
+	dst := t.TempDir()
+	m, err := Restore(zp, dst, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(m.DroppedTombstones, ",") != "bot00001@node0002,bot00009@node0003" {
+		t.Fatalf("dropped %v", m.DroppedTombstones)
+	}
+	box, err := secret.LoadOrCreateKey(filepath.Join(dst, "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs, err := store.Open(filepath.Join(dst, "panel.db"), box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rs.Close()
+	for _, n := range []string{"node0002", "node0003"} {
+		if ids, err := rs.ListTombstones(n); err != nil || len(ids) != 0 {
+			t.Fatalf("%s: %v %v", n, ids, err)
+		}
+	}
+	if b, err := rs.GetBot("bot00001"); err != nil || b.Name != "Meu bot" {
+		t.Fatalf("bot %+v %v", b, err)
+	}
+}

@@ -121,6 +121,15 @@ func cmdAddNode(args []string, stdout, stderr io.Writer) error {
 				if err := st.SetNodeToken(node.ID, hash); err != nil {
 					return err
 				}
+				// The machine's disk is new: the backups it held (and the old copies it was to
+				// delete) are gone with the old one. Their records would only fail at restore.
+				n, err := st.ForgetNodeCopies(node.ID)
+				if err != nil {
+					return err
+				}
+				if n > 0 {
+					fmt.Fprintf(stderr, "%d backup(s) guardado(s) nesta máquina sumiram com o disco antigo e saíram da lista.\n", n)
+				}
 				fmt.Fprintln(stdout, token)
 				return nil
 			}

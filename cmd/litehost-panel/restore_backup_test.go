@@ -10,6 +10,7 @@ import (
 
 	"litehost/internal/panel/auth"
 	"litehost/internal/panel/panelbackup"
+	"litehost/internal/panel/store"
 )
 
 // backupOf sets up a panel in a new dir and returns a backup zip of it.
@@ -202,5 +203,58 @@ func TestAddNodeReuseLocal(t *testing.T) {
 	}
 	if _, _, err := runCmd(t, "", "add-node", "--name", "x", "--reuse-local", "--data", dir); err == nil {
 		t.Fatal("--reuse-local without --local accepted")
+	}
+}
+
+// --reuse-local is for a panel machine reinstalled from scratch: the backups it held went with
+// its old disk, so their records go (a restore from them could only fail); backups held by
+// other machines stay.
+func TestAddNodeReuseLocalDropsItsBackups(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	if _, _, err := runCmd(t, "senha-de-teste-123\n", "setup", "--domain", "x.duckdns.org", "--data", dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runCmd(t, "", "add-node", "--name", "principal", "--local", "--data", dir); err != nil {
+		t.Fatal(err)
+	}
+	st := testStore(t, dir)
+	nodes, _ := st.ListNodes()
+	local := nodes[0]
+	other, err := st.CreateNode("outra", "hash-outra", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateBot(store.Bot{ID: "bot00001", Name: "b", NodeID: other.ID, Language: "node", Entry: "index.js", MemoryMB: 128}); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []store.Backup{
+		{ID: "0000000000000001", BotID: "bot00001", NodeID: local.ID, Kind: store.BackupAuto, Status: store.BackupOK},
+		{ID: "0000000000000002", BotID: "bot00001", NodeID: other.ID, Kind: store.BackupAuto, Status: store.BackupOK},
+	} {
+		if err := st.CreateBackup(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.AddTombstone("bot00002", local.ID); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	_, errOut, err := runCmd(t, "", "add-node", "--name", "principal", "--local", "--reuse-local", "--data", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(errOut, "1 backup") {
+		t.Fatalf("stderr %q", errOut)
+	}
+	st = testStore(t, dir)
+	defer st.Close()
+	if _, err := st.GetBackup("0000000000000001"); err == nil {
+		t.Fatal("record of a backup held on the reinstalled machine kept")
+	}
+	if _, err := st.GetBackup("0000000000000002"); err != nil {
+		t.Fatalf("backup held elsewhere dropped: %v", err)
+	}
+	if ids, _ := st.ListTombstones(local.ID); len(ids) != 0 {
+		t.Fatalf("tombstones %v", ids)
 	}
 }

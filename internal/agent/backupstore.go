@@ -30,7 +30,25 @@ var (
 	errBackupNoDisk   = errors.New("Sem espaço em disco na máquina que guarda os backups.")
 	errBackupMissing  = errors.New("A cópia do backup não chegou à máquina de destino.")
 	errStillWriting   = errors.New("O backup ainda está sendo gravado na máquina de destino; tempo esgotado.")
+	errBackupReserve  = errors.New("Pouco espaço livre na máquina que guarda os backups: a cópia parou para não encher o disco dos bots dessa máquina.")
 )
+
+const (
+	// minHolderReserve / holderReservePct: a put always leaves max(1 GB, 10% of the disk) free
+	// on the holder, whose own bots run on the same disk.
+	minHolderReserve = 1 << 30
+	holderReservePct = 10
+	// reserveCheckEvery: free space is measured again at least this often (bytes written).
+	reserveCheckEvery = 8 << 20
+)
+
+// holderReserve is the free space a put never goes below on a disk of total bytes.
+func holderReserve(total uint64) uint64 {
+	return max(total/100*holderReservePct, minHolderReserve)
+}
+
+// diskStatFunc reports the free and total bytes of the filesystem holding path.
+type diskStatFunc func(path string) (free, total uint64, err error)
 
 // storeFile is what Put writes to (test hook: BackupStore.create).
 type storeFile interface {
@@ -57,6 +75,7 @@ type BackupStore struct {
 
 	confirmWait time.Duration                        // test hook; defaults to 60 s
 	create      func(name string) (storeFile, error) // test hook; defaults to an 0600 file
+	diskStat    diskStatFunc                         // test hook; defaults to the real filesystem
 }
 
 // putTracker follows the puts of a store, in flight and recently finished, so a confirm can
@@ -206,7 +225,7 @@ func (s *BackupStore) put(botID, backupID string, r io.Reader) (n int64, err err
 		return 0, errBackupExists
 	}
 	part := final + ".part"
-	n, err = writePart(part, r, s.create)
+	n, err = writePart(part, r, s.create, s.diskStat)
 	if err == nil {
 		err = os.Rename(part, final)
 		if err != nil {
@@ -221,9 +240,11 @@ func (s *BackupStore) put(botID, backupID string, r io.Reader) (n int64, err err
 	return n, nil
 }
 
-// writePart writes r to part (0600; create is a test hook) and syncs it. On any error the
-// file is removed; a failure of r is returned as it is, a local write failure in pt-BR.
-func writePart(part string, r io.Reader, create func(name string) (storeFile, error)) (n int64, err error) {
+// writePart writes r to part (0600; create and stat are test hooks) and syncs it. It never
+// lets the filesystem's free space drop below holderReserve: checked before the file is
+// created and again while it is written (errBackupReserve). On any error the file is removed;
+// a failure of r is returned as it is, a local write failure in pt-BR.
+func writePart(part string, r io.Reader, create func(name string) (storeFile, error), stat diskStatFunc) (n int64, err error) {
 	if create == nil {
 		create = func(name string) (storeFile, error) {
 			f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
@@ -237,6 +258,13 @@ func writePart(part string, r io.Reader, create func(name string) (storeFile, er
 			return f, nil
 		}
 	}
+	if stat == nil {
+		stat = diskStat
+	}
+	rw := &reserveWriter{dir: filepath.Dir(part), stat: stat}
+	if err := rw.measure(0); err != nil {
+		return 0, err
+	}
 	f, err := create(part)
 	if err != nil {
 		return 0, writeFailure(err)
@@ -246,7 +274,8 @@ func writePart(part string, r io.Reader, create func(name string) (storeFile, er
 			_ = os.Remove(part)
 		}
 	}()
-	n, err = io.Copy(f, taggedReader{r})
+	rw.w = f
+	n, err = io.Copy(rw, taggedReader{r})
 	if err == nil {
 		err = f.Sync()
 	}
@@ -258,9 +287,50 @@ func writePart(part string, r io.Reader, create func(name string) (storeFile, er
 		if errors.As(err, &re) {
 			return n, re.error
 		}
+		if errors.Is(err, errBackupReserve) {
+			return n, errBackupReserve
+		}
 		return n, writeFailure(err)
 	}
 	return n, nil
+}
+
+// reserveWriter writes to w while the filesystem of dir keeps more than holderReserve free.
+// It estimates the free space from the last measure minus what it wrote since, and measures
+// again when the estimate would cross the reserve or every reserveCheckEvery bytes.
+type reserveWriter struct {
+	w     io.Writer
+	dir   string
+	stat  diskStatFunc
+	free  uint64 // at the last measure
+	total uint64
+	since int64 // bytes written since the last measure
+}
+
+// measure reads the free space and fails with errBackupReserve when writing next more bytes
+// would leave less than the reserve.
+func (rw *reserveWriter) measure(next int) error {
+	free, total, err := rw.stat(rw.dir)
+	if err != nil {
+		return writeFailure(err)
+	}
+	rw.free, rw.total, rw.since = free, total, 0
+	if free < holderReserve(total)+uint64(next) {
+		return errBackupReserve
+	}
+	return nil
+}
+
+func (rw *reserveWriter) Write(p []byte) (int, error) {
+	used := uint64(rw.since) + uint64(len(p))
+	if rw.since >= reserveCheckEvery || used > rw.free || rw.free-used < holderReserve(rw.total) {
+		if err := rw.measure(len(p)); err != nil {
+			return 0, err
+		}
+	}
+	n, err := rw.w.Write(p)
+	rw.since += int64(n)
+	return n, err
 }
 
 // writeFailure turns a local write error into the pt-BR reason the panel shows.

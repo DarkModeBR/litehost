@@ -74,6 +74,10 @@ func cmdRestoreBackup(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(stderr, "Backup do painel de %s restaurado em %s (domínio %s).\n", backupWhen(m), *data, m.Domain)
+	if n := len(m.DroppedTombstones); n > 0 {
+		fmt.Fprintf(stderr, "%d remoção(ões) pendente(s) de cópias antigas de bots foram descartadas (%s): o painel restaurado não apaga nada que possa estar em uso; apague à mão o que sobrar.\n",
+			n, strings.Join(m.DroppedTombstones, ", "))
+	}
 	if *force {
 		fmt.Fprintln(stderr, "Os arquivos anteriores ficaram guardados com o sufixo .antes-restauracao-<data>.")
 	}

@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -41,6 +42,10 @@ type Manifest struct {
 	PanelVersion string    `json:"panelVersion,omitempty"`
 	CreatedAt    time.Time `json:"createdAt"`
 	Domain       string    `json:"domain"`
+
+	// DroppedTombstones (Restore only, never in the zip): the pending bot-copy deletions
+	// ("<bot>@<machine>") the restored database carried and Restore cleared.
+	DroppedTombstones []string `json:"-"`
 }
 
 const (
@@ -395,6 +400,11 @@ func Restore(zipPath, dataDir string, force bool) (Manifest, error) {
 	} else if m.Domain != domain {
 		return Manifest{}, fmt.Errorf("O domínio do manifest.json (%s) não confere com o do banco (%s).", m.Domain, domain)
 	}
+	dropped, err := clearTombstones(filepath.Join(staging, dbName))
+	if err != nil {
+		return Manifest{}, err
+	}
+	m.DroppedTombstones = dropped
 	if err := swapIn(staging, dataDir); err != nil {
 		return Manifest{}, err
 	}
@@ -495,6 +505,51 @@ func verify(dbPath, keyPath string) (string, error) {
 		}
 	}
 	return domain, nil
+}
+
+// clearTombstones empties bot_tombstones in the restored database (before it is swapped in)
+// and returns what it held as "<bot>@<machine>". Those were the copies to delete on the day of
+// the snapshot; by now the bot may live on that machine again (a move that finished after the
+// snapshot, a move back), and the hub would delete the live copy. Leaving an orphan copy on a
+// machine is the safe side: the panel never deletes what it does not know.
+func clearTombstones(dbPath string) ([]string, error) {
+	db, err := sql.Open("sqlite", "file:"+url.PathEscape(dbPath)+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	rows, err := db.Query(`SELECT bot_id, node_id FROM bot_tombstones ORDER BY bot_id, node_id`)
+	if err != nil {
+		if strings.Contains(err.Error(), "no such table") { // a database from before tombstones
+			return nil, nil
+		}
+		return nil, fmt.Errorf("Falha ao ler o banco do backup: %v", err)
+	}
+	var out []string
+	for rows.Next() {
+		var bot, node string
+		if err := rows.Scan(&bot, &node); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("Falha ao ler o banco do backup: %v", err)
+		}
+		out = append(out, bot+"@"+node)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("Falha ao ler o banco do backup: %v", err)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	if _, err := db.Exec(`DELETE FROM bot_tombstones`); err != nil {
+		return nil, fmt.Errorf("Falha ao preparar o banco do backup: %v", err)
+	}
+	for _, t := range out {
+		bot, node, _ := strings.Cut(t, "@")
+		slog.Warn("marca de remoção do backup descartada; a cópia do bot fica na máquina", "bot", bot, "node", node)
+	}
+	return out, nil
 }
 
 // journalName is written in the data dir for the length of a restore's swap: if the machine

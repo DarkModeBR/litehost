@@ -277,6 +277,29 @@ func (s *Store) RemoveNode(id string) (retired bool, err error) {
 	return n > 0, tx.Commit()
 }
 
+// ForgetNodeCopies forgets the backups a machine holds and its tombstones: its disk is new
+// (the panel's machine reinstalled), so those files and copies no longer exist there. It
+// returns how many backup records went.
+func (s *Store) ForgetNodeCopies(nodeID string) (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`DELETE FROM backups WHERE node_id=?`, nodeID)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`DELETE FROM bot_tombstones WHERE node_id=?`, nodeID); err != nil {
+		return 0, err
+	}
+	return n, tx.Commit()
+}
+
 // execer is a *sql.DB or *sql.Tx.
 type execer interface {
 	Exec(query string, args ...any) (sql.Result, error)

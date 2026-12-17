@@ -32,6 +32,7 @@ type PanelStore struct {
 
 	confirmWait time.Duration                        // test hook; defaults to 60 s
 	create      func(name string) (storeFile, error) // test hook; defaults to an 0600 file
+	diskStat    diskStatFunc                         // test hook; defaults to the real filesystem
 }
 
 func validPanelName(name string) error {
@@ -75,7 +76,7 @@ func (s *PanelStore) put(name string, r io.Reader) (int64, error) {
 		return 0, errBackupExists
 	}
 	s.removeStaleParts(name)
-	return writePart(s.part(name), r, s.create)
+	return writePart(s.part(name), r, s.create, s.diskStat)
 }
 
 // removeStaleParts drops the .part files of puts other than keep that are not in flight.
