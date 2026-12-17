@@ -35,7 +35,8 @@ const (
 
 // Ops is the set of bot operations the panel can request (implemented by *Deployer).
 type Ops interface {
-	Deploy(ctx context.Context, req protocol.DeployReq) error
+	PrepareDeploy(req protocol.DeployReq) (run func(ctx context.Context) error, err error)
+	Status(id string) protocol.BotStatus
 	PreviewUpdate(ctx context.Context, botID string, zipFiles []string) (protocol.PreviewUpdateResp, error)
 	Start(ctx context.Context, id string) error
 	Stop(ctx context.Context, id string) error
@@ -339,14 +340,14 @@ func (c *Client) handle(s *session, env protocol.Envelope) (any, error) {
 		if env.Decode(&req) != nil {
 			return nil, errBadRequest
 		}
+		run, err := ops.PrepareDeploy(req)
+		if err != nil {
+			return nil, err
+		}
 		c.mu.Lock()
 		bg := c.runCtx
 		c.mu.Unlock()
-		go func() {
-			if err := ops.Deploy(bg, req); err != nil {
-				slog.Error("deploy falhou", "bot", req.Spec.ID, "error", err.Error())
-			}
-		}()
+		go c.runDeploy(bg, ops, req.Spec.ID, run)
 		return struct{}{}, nil
 	case protocol.TypePreviewUpdate:
 		var req protocol.PreviewUpdateReq
@@ -391,6 +392,10 @@ func (c *Client) handle(s *session, env protocol.Envelope) (any, error) {
 	case protocol.TypeLogsSub:
 		if c.Logs != nil && protocol.ValidBotID(ref.BotID) {
 			c.Logs.Subscribe(ref.BotID)
+			// teardown cancels s.ctx before UnsubscribeAll; undo a subscribe that raced it
+			if s.ctx.Err() != nil {
+				c.Logs.Unsubscribe(ref.BotID)
+			}
 		}
 		return nil, nil
 	case protocol.TypeLogsUnsub:
@@ -400,6 +405,27 @@ func (c *Client) handle(s *session, env protocol.Envelope) (any, error) {
 		return nil, nil
 	}
 	return nil, errors.New("comando desconhecido")
+}
+
+// runDeploy runs a prepared deploy and surfaces any failure to the panel.
+func (c *Client) runDeploy(ctx context.Context, ops Ops, id string, run func(context.Context) error) {
+	err := run(ctx)
+	if err == nil {
+		return
+	}
+	slog.Error("deploy falhou", "bot", id, "error", err.Error())
+	if env, e := protocol.NewEnvelope("", protocol.TypeLog, protocol.LogLine{
+		BotID: id, Source: "install", Line: "Erro: " + err.Error(), Time: time.Now().UnixMilli(),
+	}); e == nil {
+		c.Emit(env)
+	}
+	st := ops.Status(id)
+	if st == protocol.StatusMissing {
+		st = protocol.StatusInstallFailed
+	}
+	if env, e := protocol.NewEnvelope("", protocol.TypeBotStatus, protocol.BotState{ID: id, Status: st}); e == nil {
+		c.Emit(env)
+	}
 }
 
 func (s *session) startMetrics() {

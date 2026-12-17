@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,20 +24,28 @@ type fakeOps struct {
 	deployGo  chan struct{}
 	deployed  chan struct{}
 	deployCtx context.Context
+	prepErr   error
+	runErr    error
 }
 
-func (f *fakeOps) Deploy(ctx context.Context, req protocol.DeployReq) error {
-	f.mu.Lock()
-	f.deployCtx = ctx
-	f.mu.Unlock()
-	if f.deployGo != nil {
-		<-f.deployGo
+func (f *fakeOps) PrepareDeploy(req protocol.DeployReq) (func(context.Context) error, error) {
+	if f.prepErr != nil {
+		return nil, f.prepErr
 	}
-	if f.deployed != nil {
-		close(f.deployed)
-	}
-	return nil
+	return func(ctx context.Context) error {
+		f.mu.Lock()
+		f.deployCtx = ctx
+		f.mu.Unlock()
+		if f.deployGo != nil {
+			<-f.deployGo
+		}
+		if f.deployed != nil {
+			close(f.deployed)
+		}
+		return f.runErr
+	}, nil
 }
+func (f *fakeOps) Status(string) protocol.BotStatus { return protocol.StatusMissing }
 func (f *fakeOps) PreviewUpdate(context.Context, string, []string) (protocol.PreviewUpdateResp, error) {
 	return protocol.PreviewUpdateResp{}, nil
 }
@@ -256,5 +265,60 @@ func TestLoadConfig(t *testing.T) {
 	_ = os.WriteFile(p, []byte(`{"panelUrl":"https://x"}`), 0o600)
 	if _, err := LoadConfig(p); err == nil {
 		t.Fatal("expected error for missing token")
+	}
+}
+
+func TestClientDeployPrepareErrorIsReplied(t *testing.T) {
+	srv, conns, _ := testPanel(t)
+	startClient(t, srv.URL, &fakeOps{prepErr: ErrBusy})
+	c := nextConn(t, conns)
+	readEnv(t, c)
+	sendCmd(t, c, "4", protocol.TypeDeploy, `{"spec":{"id":"abcd1234"},"mode":"create"}`)
+	e := readEnv(t, c)
+	if e.ID != "4" || e.Error != ErrBusy.Error() {
+		t.Fatalf("reply: %+v", e)
+	}
+}
+
+func TestClientDeployRunErrorSurfaced(t *testing.T) {
+	srv, conns, _ := testPanel(t)
+	startClient(t, srv.URL, &fakeOps{runErr: errors.New("boom")})
+	c := nextConn(t, conns)
+	readEnv(t, c)
+	sendCmd(t, c, "5", protocol.TypeDeploy, `{"spec":{"id":"abcd1234"},"mode":"create"}`)
+	var gotLog, gotStatus bool
+	for i := 0; i < 3; i++ {
+		e := readEnv(t, c)
+		switch e.Type {
+		case protocol.TypeLog:
+			var l protocol.LogLine
+			_ = e.Decode(&l)
+			gotLog = l.BotID == "abcd1234" && l.Source == "install" && l.Line == "Erro: boom"
+		case protocol.TypeBotStatus:
+			var st protocol.BotState
+			_ = e.Decode(&st)
+			gotStatus = st.ID == "abcd1234" && st.Status == protocol.StatusInstallFailed
+		}
+	}
+	if !gotLog || !gotStatus {
+		t.Fatalf("log=%v status=%v", gotLog, gotStatus)
+	}
+}
+
+func TestClientLogsSubscribeAfterTeardownUnsubscribes(t *testing.T) {
+	br := &logBlockRunner{started: make(chan struct{}, 4), ended: make(chan struct{}, 4)}
+	m := &LogManager{R: br, Lay: testLayout(t), Emit: func(protocol.Envelope) {}, Status: func(string) protocol.BotStatus { return protocol.StatusRunning }}
+	c := &Client{Ops: &fakeOps{}, Logs: m}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // session already torn down
+	s := &session{c: c, ctx: ctx, cancel: cancel}
+	env, _ := protocol.NewEnvelope("1", protocol.TypeLogsSub, protocol.BotRef{BotID: "abcd1234"})
+	if _, err := c.handle(s, env); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-br.ended:
+	case <-time.After(2 * time.Second):
+		t.Fatal("subscription leaked past teardown")
 	}
 }

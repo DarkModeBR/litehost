@@ -563,3 +563,23 @@ func TestRestoreAfterBotDeletedAndModifiedCode(t *testing.T) {
 		t.Fatal("bot data overwritten")
 	}
 }
+
+func TestPrepareDeployBusyHasNoSideEffects(t *testing.T) {
+	e := newDep(t, &FakeRunner{}, nil)
+	d := e.d
+	req := protocol.DeployReq{Spec: protocol.BotSpec{ID: "abcd1234", Name: "x", Language: protocol.LangNode, Entry: "index.js", MemoryMB: 128}, Mode: "create"}
+	run, err := d.PrepareDeploy(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.PrepareDeploy(req); !errors.Is(err, ErrBusy) {
+		t.Fatalf("want ErrBusy, got %v", err)
+	}
+	if _, ok := d.State.Get("abcd1234"); ok {
+		t.Fatal("state touched by Prepare")
+	}
+	if len(e.events) != 0 || len(e.fr.Calls) != 0 {
+		t.Fatal("Prepare had side effects")
+	}
+	_ = run // the lock is held until run is called
+}

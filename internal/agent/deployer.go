@@ -175,21 +175,63 @@ func (d *Deployer) openZip(ctx context.Context, id string) (*zipx.Listing, func(
 	return l, func() { f.Close(); done() }, nil
 }
 
+// PrepareDeploy performs every synchronous check (id, mode, env/unit rendering,
+// existing-bot check, per-bot lock) and returns an error without side effects.
+// On success the returned run does the work (fetch, extract, install, start) and
+// releases the lock; it must be called exactly once.
+func (d *Deployer) PrepareDeploy(req protocol.DeployReq) (func(ctx context.Context) error, error) {
+	id := req.Spec.ID
+	if req.Mode != "create" && req.Mode != "update" {
+		if !protocol.ValidBotID(id) {
+			return nil, fmt.Errorf("id de bot inválido: %q", id)
+		}
+		return nil, fmt.Errorf("modo de envio inválido: %q", req.Mode)
+	}
+	unlock, err := d.begin(id)
+	if err != nil {
+		return nil, err
+	}
+	fail := func(err error) (func(context.Context) error, error) {
+		unlock()
+		return nil, err
+	}
+	spec := req.Spec
+	if _, err := RenderUnit(spec, d.Lay); err != nil {
+		return fail(err)
+	}
+	if req.Mode == "create" {
+		if _, err := RenderEnvFile(req.Env); err != nil {
+			return fail(err)
+		}
+		if _, exists := d.State.Get(id); exists {
+			return fail(errExists)
+		}
+	} else {
+		if _, ok := d.State.Get(id); !ok {
+			return fail(errNoBot)
+		}
+		if req.Env != nil {
+			if _, err := RenderEnvFile(req.Env); err != nil {
+				return fail(err)
+			}
+		}
+	}
+	return func(ctx context.Context) error {
+		defer unlock()
+		if req.Mode == "create" {
+			return d.create(ctx, req)
+		}
+		return d.update(ctx, req)
+	}, nil
+}
+
 // Deploy creates or updates a bot. It is synchronous.
 func (d *Deployer) Deploy(ctx context.Context, req protocol.DeployReq) error {
-	id := req.Spec.ID
-	unlock, err := d.begin(id)
+	run, err := d.PrepareDeploy(req)
 	if err != nil {
 		return err
 	}
-	defer unlock()
-	switch req.Mode {
-	case "create":
-		return d.create(ctx, req)
-	case "update":
-		return d.update(ctx, req)
-	}
-	return fmt.Errorf("modo de envio inválido: %q", req.Mode)
+	return run(ctx)
 }
 
 // failInstall records and announces a failed install/deploy step.
