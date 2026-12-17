@@ -24,8 +24,11 @@ type Scheduler struct {
 	Svc  *Service
 	Hour int // 0–23; the daily backups start at Hour:00
 
-	// AfterBots, if set, runs after each round of bot backups (the panel's own backup).
+	// AfterBots, if set, runs after each daily round of bot backups (the panel's own backup).
 	AfterBots func(ctx context.Context)
+	// AfterCatchUp, if set, runs after the catch-up at start (the panel's own backup, which
+	// decides by itself whether it is due).
+	AfterCatchUp func(ctx context.Context)
 
 	// test hooks
 	run  func(ctx context.Context, botID, kind string) (store.Backup, error)
@@ -96,16 +99,17 @@ func (sc *Scheduler) Loop(ctx context.Context) {
 }
 
 // CatchUp backs up, at once, the bots whose newest successful auto backup is older than
-// 26 h (or that have none).
+// 26 h (or that have none), then runs AfterCatchUp.
 func (sc *Scheduler) CatchUp(ctx context.Context) {
 	stale, err := sc.staleBots()
 	if err != nil {
 		slog.Error("falha ao verificar backups atrasados", "error", err.Error())
-		return
-	}
-	if len(stale) > 0 {
+	} else if len(stale) > 0 {
 		slog.Info("fazendo backups atrasados", "bots", len(stale))
-		sc.Round(ctx, stale)
+		sc.round(ctx, stale, false)
+	}
+	if sc.AfterCatchUp != nil && ctx.Err() == nil {
+		sc.AfterCatchUp(ctx)
 	}
 }
 
@@ -137,7 +141,9 @@ func (sc *Scheduler) staleBots() ([]string, error) {
 
 // Round backs up the given bots (nil = every bot) one at a time. A bot busy with another job
 // is retried once after the others. AfterBots runs at the end.
-func (sc *Scheduler) Round(ctx context.Context, botIDs []string) {
+func (sc *Scheduler) Round(ctx context.Context, botIDs []string) { sc.round(ctx, botIDs, true) }
+
+func (sc *Scheduler) round(ctx context.Context, botIDs []string, after bool) {
 	if botIDs == nil {
 		bots, err := sc.Svc.St.ListBots()
 		if err != nil {
@@ -170,7 +176,7 @@ func (sc *Scheduler) Round(ctx context.Context, botIDs []string) {
 			slog.Warn("backup automático falhou", "bot", id, "error", err.Error())
 		}
 	}
-	if sc.AfterBots != nil && ctx.Err() == nil {
+	if after && sc.AfterBots != nil && ctx.Err() == nil {
 		sc.AfterBots(ctx)
 	}
 }

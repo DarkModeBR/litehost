@@ -24,6 +24,7 @@ import (
 	"litehost/internal/panel/hub"
 	"litehost/internal/panel/hub/hubtest"
 	"litehost/internal/panel/jobs"
+	"litehost/internal/panel/panelbackup"
 	"litehost/internal/panel/secret"
 	"litehost/internal/panel/store"
 	"litehost/internal/panel/uploads"
@@ -81,7 +82,8 @@ func setupWith(t *testing.T, maxUpload int64, mod func(*api.Config)) *fixture {
 	}
 	h := hub.New(st, origin)
 	up := &uploads.Uploads{Dir: filepath.Join(dir, "files"), Store: st}
-	cfg := api.Config{Origin: origin, Dev: true, MaxUploadBytes: maxUpload, Version: "test", LoginDelayUnit: time.Millisecond}
+	cfg := api.Config{Origin: origin, Dev: true, MaxUploadBytes: maxUpload, Version: "test", LoginDelayUnit: time.Millisecond,
+		PanelBackup: &panelbackup.Service{St: st, Hub: h, DataDir: dir}}
 	if mod != nil {
 		mod(&cfg)
 	}

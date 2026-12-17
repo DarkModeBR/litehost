@@ -29,6 +29,7 @@ var (
 	errBackupBusy     = errors.New("Este backup já está sendo gravado.")
 	errBackupNoDisk   = errors.New("Sem espaço em disco na máquina que guarda os backups.")
 	errBackupMissing  = errors.New("A cópia do backup não chegou à máquina de destino.")
+	errStillWriting   = errors.New("O backup ainda está sendo gravado na máquina de destino; tempo esgotado.")
 )
 
 // storeFile is what Put writes to (test hook: BackupStore.create).
@@ -52,12 +53,18 @@ type putState struct {
 type BackupStore struct {
 	Dir string
 
-	mu      sync.Mutex
-	puts    map[string]*putState // key: botId/backupId
-	changed chan struct{}        // closed (and replaced) whenever a put starts
+	tracker putTracker // key: botId/backupId
 
 	confirmWait time.Duration                        // test hook; defaults to 60 s
 	create      func(name string) (storeFile, error) // test hook; defaults to an 0600 file
+}
+
+// putTracker follows the puts of a store, in flight and recently finished, so a confirm can
+// wait for one (also one whose tunnel has not started yet) and get its result.
+type putTracker struct {
+	mu      sync.Mutex
+	puts    map[string]*putState
+	changed chan struct{} // closed (and replaced) whenever a put starts
 }
 
 func validBackupRef(botID, backupID string) error {
@@ -89,36 +96,77 @@ func (s *BackupStore) mkdirs(botID string) error {
 	return nil
 }
 
-// startPut registers an in-flight put of key, refusing a second concurrent one.
-func (s *BackupStore) startPut(key string) (*putState, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.puts == nil {
-		s.puts = map[string]*putState{}
+// start registers an in-flight put of key, refusing a second concurrent one.
+func (t *putTracker) start(key string) (*putState, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.puts == nil {
+		t.puts = map[string]*putState{}
 	}
 	now := time.Now()
-	for k, st := range s.puts {
+	for k, st := range t.puts {
 		if !st.finished.IsZero() && now.Sub(st.finished) > putResultTTL {
-			delete(s.puts, k)
+			delete(t.puts, k)
 		}
 	}
-	if st, ok := s.puts[key]; ok && st.finished.IsZero() {
+	if st, ok := t.puts[key]; ok && st.finished.IsZero() {
 		return nil, errBackupBusy
 	}
 	st := &putState{done: make(chan struct{})}
-	s.puts[key] = st
-	if s.changed != nil {
-		close(s.changed)
-		s.changed = nil
+	t.puts[key] = st
+	if t.changed != nil {
+		close(t.changed)
+		t.changed = nil
 	}
 	return st, nil
 }
 
-func (s *BackupStore) finishPut(st *putState, n int64, err error) {
-	s.mu.Lock()
+func (t *putTracker) finish(st *putState, n int64, err error) {
+	t.mu.Lock()
 	st.n, st.err, st.finished = n, err, time.Now()
-	s.mu.Unlock()
+	t.mu.Unlock()
 	close(st.done)
+}
+
+// inFlight reports whether a put of key is being written now.
+func (t *putTracker) inFlight(key string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	st, ok := t.puts[key]
+	return ok && st.finished.IsZero()
+}
+
+// await waits, until ctx ends, for the put of key to finish (also one that has not started
+// yet) and returns its error. It returns nil at once when no put of key is known but
+// present() says its result is already on disk (a put from before an agent restart).
+func (t *putTracker) await(ctx context.Context, key string, present func() bool) error {
+	for {
+		t.mu.Lock()
+		st := t.puts[key]
+		if t.changed == nil {
+			t.changed = make(chan struct{})
+		}
+		changed := t.changed
+		t.mu.Unlock()
+		if st != nil {
+			select {
+			case <-st.done:
+			case <-ctx.Done():
+				return errStillWriting
+			}
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			return st.err
+		}
+		if present() {
+			return nil
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return errBackupMissing
+		}
+	}
 }
 
 // Put stores the backup read from r. On any error (r failing, disk full, …) the partial
@@ -127,12 +175,12 @@ func (s *BackupStore) Put(botID, backupID string, r io.Reader) (int64, error) {
 	if err := validBackupRef(botID, backupID); err != nil {
 		return 0, err
 	}
-	st, err := s.startPut(botID + "/" + backupID)
+	st, err := s.tracker.start(botID + "/" + backupID)
 	if err != nil {
 		return 0, err
 	}
 	n, err := s.put(botID, backupID, r)
-	s.finishPut(st, n, err)
+	s.tracker.finish(st, n, err)
 	return n, err
 }
 
@@ -158,7 +206,24 @@ func (s *BackupStore) put(botID, backupID string, r io.Reader) (n int64, err err
 		return 0, errBackupExists
 	}
 	part := final + ".part"
-	create := s.create
+	n, err = writePart(part, r, s.create)
+	if err == nil {
+		err = os.Rename(part, final)
+		if err != nil {
+			_ = os.Remove(part)
+			return n, writeFailure(err)
+		}
+	}
+	if err != nil {
+		return n, err
+	}
+	syncDir(s.botDir(botID))
+	return n, nil
+}
+
+// writePart writes r to part (0600; create is a test hook) and syncs it. On any error the
+// file is removed; a failure of r is returned as it is, a local write failure in pt-BR.
+func writePart(part string, r io.Reader, create func(name string) (storeFile, error)) (n int64, err error) {
 	if create == nil {
 		create = func(name string) (storeFile, error) {
 			f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
@@ -188,9 +253,6 @@ func (s *BackupStore) put(botID, backupID string, r io.Reader) (n int64, err err
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
-	if err == nil {
-		err = os.Rename(part, final)
-	}
 	if err != nil {
 		var re readErr
 		if errors.As(err, &re) {
@@ -198,7 +260,6 @@ func (s *BackupStore) put(botID, backupID string, r io.Reader) (n int64, err err
 		}
 		return n, writeFailure(err)
 	}
-	syncDir(s.botDir(botID))
 	return n, nil
 }
 
@@ -288,38 +349,11 @@ func (s *BackupStore) Confirm(ctx context.Context, botID, backupID string, size 
 	}
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	key := botID + "/" + backupID
-	for {
-		s.mu.Lock()
-		st := s.puts[key]
-		if s.changed == nil {
-			s.changed = make(chan struct{})
-		}
-		changed := s.changed
-		s.mu.Unlock()
-		if st != nil {
-			select {
-			case <-st.done:
-			case <-ctx.Done():
-				return errors.New("O backup ainda está sendo gravado na máquina de destino; tempo esgotado.")
-			}
-			s.mu.Lock()
-			err := st.err
-			s.mu.Unlock()
-			if err != nil {
-				return err
-			}
-			return s.checkSize(botID, backupID, size)
-		}
-		if _, err := os.Lstat(s.path(botID, backupID)); err == nil {
-			return s.checkSize(botID, backupID, size) // put finished long ago (agent restarted)
-		}
-		select {
-		case <-changed:
-		case <-ctx.Done():
-			return errBackupMissing
-		}
+	present := func() bool { _, err := os.Lstat(s.path(botID, backupID)); return err == nil }
+	if err := s.tracker.await(ctx, botID+"/"+backupID, present); err != nil {
+		return err
 	}
+	return s.checkSize(botID, backupID, size)
 }
 
 func (s *BackupStore) checkSize(botID, backupID string, size int64) error {

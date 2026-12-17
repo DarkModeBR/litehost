@@ -21,6 +21,7 @@ import (
 	"litehost/internal/panel/backups"
 	"litehost/internal/panel/hub"
 	"litehost/internal/panel/jobs"
+	"litehost/internal/panel/panelbackup"
 	"litehost/internal/panel/store"
 	"litehost/internal/panel/uploads"
 	"litehost/internal/protocol"
@@ -39,6 +40,9 @@ type Config struct {
 	// SiteDomain: bot sites live at <slug>.<SiteDomain> (with Origin's scheme and port);
 	// "" → Origin's host name.
 	SiteDomain string
+	// PanelBackup makes and serves the panel's own backup; its nil Jobs and Backups are filled
+	// with the API's. nil → the /api/panel-backup routes answer 503.
+	PanelBackup *panelbackup.Service
 }
 
 const (
@@ -60,6 +64,7 @@ type server struct {
 	lim *auth.Limiter
 	job *jobs.Jobs
 	bk  *backups.Service
+	pb  *panelbackup.Service
 
 	verifySem chan struct{} // caps concurrent argon2 verifications (R14)
 	createMu  sync.Mutex    // serialises node choice + bot creation
@@ -76,8 +81,16 @@ func NewServer(cfg Config, st *store.Store, h *hub.Hub, up *uploads.Uploads, lim
 	if cfg.Backups == nil {
 		cfg.Backups = &backups.Service{St: st, Hub: h, Jobs: cfg.Jobs}
 	}
+	if pb := cfg.PanelBackup; pb != nil {
+		if pb.Jobs == nil {
+			pb.Jobs = cfg.Jobs
+		}
+		if pb.Backups == nil {
+			pb.Backups = cfg.Backups
+		}
+	}
 	h.SetJobs(cfg.Jobs) // the tombstone cleanup must see the same job lock as the API
-	s := &server{cfg: cfg, st: st, hub: h, up: up, lim: lim, job: cfg.Jobs, bk: cfg.Backups, verifySem: make(chan struct{}, 2)}
+	s := &server{cfg: cfg, st: st, hub: h, up: up, lim: lim, job: cfg.Jobs, bk: cfg.Backups, pb: cfg.PanelBackup, verifySem: make(chan struct{}, 2)}
 	mux := http.NewServeMux()
 	open := func(pattern string, fn http.HandlerFunc) { mux.Handle(pattern, fn) }
 	priv := func(pattern string, fn http.HandlerFunc) {
@@ -129,6 +142,10 @@ func NewServer(cfg Config, st *store.Store, h *hub.Hub, up *uploads.Uploads, lim
 	priv("POST /api/bots/{id}/files/rename", s.renameFile)
 	priv("GET /api/bots/{id}/files/download", s.downloadFile)
 	priv("POST /api/bots/{id}/files/upload", s.uploadFile)
+
+	priv("GET /api/panel-backup", s.panelBackupStatus)
+	priv("POST /api/panel-backup", s.startPanelBackup)
+	priv("GET /api/panel-backup/download", s.downloadPanelBackup)
 
 	priv("GET /api/ws", h.ServeBrowser) // the hub checks Origin itself (R15)
 	open("GET /api/agent/ws", h.ServeAgent)

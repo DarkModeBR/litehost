@@ -92,6 +92,8 @@ type Client struct {
 
 	// Store holds the backups this machine keeps for other machines' bots (ServeBackups).
 	Store *BackupStore
+	// PanelStore holds the backups of the panel this machine keeps (ServePanelBackups).
+	PanelStore *PanelStore
 
 	tunMu   sync.Mutex
 	tunnels map[string]TunnelHandler // kind → handler (HandleTunnel)
@@ -466,6 +468,8 @@ func (c *Client) handle(s *session, env protocol.Envelope) (any, error) {
 		return c.handleBackupCmd(s.ctx, env)
 	case protocol.TypeRestoreConfirm:
 		return c.handleRestoreConfirm(s.ctx, env)
+	case protocol.TypePanelBackupConfirm:
+		return c.handlePanelConfirm(s.ctx, env)
 	case protocol.TypeFS:
 		return c.handleFS(s.ctx, env)
 	}

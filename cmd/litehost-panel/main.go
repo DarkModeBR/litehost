@@ -37,7 +37,8 @@ Comandos:
   serve              inicia o painel (--data, --dev, --addr)
   setup              configura domínio e senha (--domain, --data, --force); senha via stdin
   reset-password     troca a senha e encerra as sessões (--data); senha via stdin
-  add-node           cria uma máquina e imprime o token (--name, --local, --data)
+  add-node           cria uma máquina e imprime o token (--name, --local, --reuse-local, --data)
+  restore-backup <z> repõe um backup do painel com o painel parado (--data, --force)
   provision-script   imprime o script de preparação da máquina
   extract-agent <p>  grava o binário do agente em <p>
   version            mostra a versão`
@@ -56,6 +57,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return cmdResetPassword(rest, stdin, stderr)
 	case "add-node":
 		return cmdAddNode(rest, stdout, stderr)
+	case "restore-backup":
+		return cmdRestoreBackup(rest, stdout, stderr)
 	case "provision-script":
 		return cmdProvisionScript(stdout)
 	case "extract-agent":
@@ -76,17 +79,22 @@ func newFlags(name string, stderr io.Writer) (*flag.FlagSet, *string) {
 	return fs, fs.String("data", defaultData, "diretório de dados")
 }
 
-// openStore creates the data dir (0700) and opens the database with the secret key.
-func openStore(dataDir string) (*store.Store, error) {
+// ensureDataDir creates the data dir (0700, also when it existed looser).
+func ensureDataDir(dataDir string) error {
 	// Parents stay world-traversable: /var/lib/litehost is shared with the agent, whose bot
 	// users must reach their directories. Only the data dir itself is private.
 	if err := os.MkdirAll(filepath.Dir(dataDir), 0o755); err != nil {
-		return nil, err
+		return err
 	}
 	if err := os.Mkdir(dataDir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		return nil, err
+		return err
 	}
-	if err := os.Chmod(dataDir, 0o700); err != nil {
+	return os.Chmod(dataDir, 0o700)
+}
+
+// openStore creates the data dir (0700) and opens the database with the secret key.
+func openStore(dataDir string) (*store.Store, error) {
+	if err := ensureDataDir(dataDir); err != nil {
 		return nil, err
 	}
 	box, err := secret.LoadOrCreateKey(filepath.Join(dataDir, "secret.key"))

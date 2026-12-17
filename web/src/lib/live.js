@@ -1,6 +1,6 @@
 // One shared WebSocket to /api/ws with auto-reconnect (1 s doubling to a 15 s cap; the delay
 // resets only after a connection stayed up for more than 5 s).
-// Events: bot.status, node.status, node.updated, bot.job, metrics, log. Log subscriptions survive
+// Events: bot.status, node.status, node.updated, bot.job, panel.backup, metrics, log. Log subscriptions survive
 // reconnects. Unknown or malformed events are ignored.
 import { writable } from 'svelte/store'
 import { api } from './api.js'
@@ -10,6 +10,7 @@ export const nodeOnline = writable({}) // {[nodeId]: bool}
 export const metrics = writable({}) // {[nodeId]: {node: NodeMetrics, bots: BotMetrics[]}}
 export const nodeRev = writable({}) // {[nodeId]: count of node.updated events seen}
 export const botJobs = writable({}) // {[botId]: {job, phase, message, bytes}} the latest bot.job event
+export const panelBackup = writable({}) // {phase, message, bytes} the latest panel.backup event ({} = none)
 export const connected = writable(false)
 
 const MIN_DELAY = 1000
@@ -26,7 +27,7 @@ export function delayAfterClose(delay, upMs) {
 }
 
 /**
- * Applies a hub event to plain state; returns the changed key (botStatus|nodeOnline|metrics|nodeRev|botJobs)
+ * Applies a hub event to plain state; returns the changed key (botStatus|nodeOnline|metrics|nodeRev|botJobs|panelBackup)
  * or null for anything unknown or malformed (the state is then left untouched).
  */
 export function applyEvent(state, ev) {
@@ -60,6 +61,15 @@ export function applyEvent(state, ev) {
         bytes: Number.isFinite(ev.bytes) ? ev.bytes : 0,
       }
       return 'botJobs'
+    case 'panel.backup':
+      // Progress of the panel's own backup (Configurações → Backup do painel).
+      if (!JOB_PHASES.includes(ev.phase)) return null
+      state.panelBackup = {
+        phase: ev.phase,
+        message: typeof ev.message === 'string' ? ev.message : '',
+        bytes: Number.isFinite(ev.bytes) ? ev.bytes : 0,
+      }
+      return 'panelBackup'
     default:
       return null
   }
@@ -67,8 +77,8 @@ export function applyEvent(state, ev) {
 
 const JOB_PHASES = ['running', 'done', 'failed']
 
-const state = { botStatus: {}, nodeOnline: {}, metrics: {}, nodeRev: {}, botJobs: {} }
-const stores = { botStatus, nodeOnline, metrics, nodeRev, botJobs }
+const state = { botStatus: {}, nodeOnline: {}, metrics: {}, nodeRev: {}, botJobs: {}, panelBackup: {} }
+const stores = { botStatus, nodeOnline, metrics, nodeRev, botJobs, panelBackup }
 
 function publish(key) {
   stores[key].set({ ...state[key] })
@@ -221,5 +231,20 @@ export function onBotJob(botId, fn) {
     const cur = all?.[botId]
     if (prev !== null && cur && cur !== prev) fn(cur)
     prev = cur ?? undefined
+  })
+}
+
+/**
+ * onPanelBackup(fn) calls fn(event) for every panel.backup event (not for the state present at
+ * subscribe time, nor when the live state is cleared). Returns the unsubscribe fn.
+ */
+export function onPanelBackup(fn) {
+  let first = true
+  return panelBackup.subscribe((cur) => {
+    if (first) {
+      first = false
+      return
+    }
+    if (cur && cur.phase) fn(cur)
   })
 }

@@ -56,6 +56,8 @@ const (
 	TypeBackupConfirm  = "backup.confirm"
 	TypeRestoreConfirm = "restore.confirm"
 	TypeFS             = "bot.fs"
+	// TypePanelBackupConfirm is the commit point of a panel-put tunnel (PanelBackupConfirmReq).
+	TypePanelBackupConfirm = "panel.backup.confirm"
 )
 
 // agent → panel
@@ -72,7 +74,8 @@ func IsAgentCommand(typ string) bool {
 	switch typ {
 	case TypeDeploy, TypePreviewUpdate, TypeStart, TypeStop, TypeRestart, TypeDelete,
 		TypeRestore, TypeSetEnv, TypeSetConfig, TypeLogsSub, TypeLogsUnsub,
-		TypeMetricsSub, TypeMetricsUnsub, TypeTunnelOpen, TypeBackupDelete, TypeBackupConfirm, TypeRestoreConfirm, TypeFS:
+		TypeMetricsSub, TypeMetricsUnsub, TypeTunnelOpen, TypeBackupDelete, TypeBackupConfirm, TypeRestoreConfirm, TypeFS,
+		TypePanelBackupConfirm:
 		return true
 	}
 	return false
@@ -181,6 +184,22 @@ type BackupConfirmReq struct {
 	BotID    string `json:"botId"`
 	BackupID string `json:"backupId"`
 	Size     int64  `json:"size"`
+}
+
+// PanelPutArgs are the args of a TunnelPanelPut tunnel: the name (AAAAMMDD-HHMMSS, see
+// ValidPanelBackupName) under which the holder keeps this backup of the panel, as
+// /var/lib/litehost/panel-backups/<Name>.zip.
+type PanelPutArgs struct {
+	Name string `json:"name"`
+}
+
+// PanelBackupConfirmReq is the commit point of a panel-put: the agent waits (up to 60 s) for
+// the put of Name to finish and, only if it holds exactly Size bytes, makes it a final copy
+// (keeping the newest 7) and replies {}; otherwise it drops the partial file and replies
+// with the reason.
+type PanelBackupConfirmReq struct {
+	Name string `json:"name"`
+	Size int64  `json:"size"`
 }
 
 // RestoreSwappedPrefix starts a restore's error once the backup's files were already swapped
@@ -346,6 +365,7 @@ type Metrics struct {
 var (
 	tunnelIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	backupIDRe = regexp.MustCompile(`^[0-9a-f]{16}$`)
+	panelBkRe  = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}$`)
 	botIDRe    = regexp.MustCompile(`^[a-z0-9]{8}$`)
 	envKeyRe   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
@@ -379,6 +399,9 @@ func NewBackupID() string {
 
 // ValidBackupID reports whether id is 16 lowercase hex chars.
 func ValidBackupID(id string) bool { return backupIDRe.MatchString(id) }
+
+// ValidPanelBackupName reports whether name is a panel backup name: AAAAMMDD-HHMMSS.
+func ValidPanelBackupName(name string) bool { return panelBkRe.MatchString(name) }
 
 const idAlphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
 

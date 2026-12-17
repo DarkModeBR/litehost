@@ -60,6 +60,35 @@ func (c *Client) ServeBackups(d *Deployer, s *BackupStore) {
 	})
 }
 
+// ServePanelBackups wires the panel's own backups into the client: the panel-put tunnel kind
+// and the panel.backup.confirm command. Call it before Run: partial files a previous run left
+// are removed, since nothing can be in flight yet.
+func (c *Client) ServePanelBackups(s *PanelStore) {
+	c.PanelStore = s
+	s.removeParts()
+	c.HandleTunnel(protocol.TunnelPanelPut, func(ctx context.Context, req protocol.TunnelOpenReq, conn *websocket.Conn) error {
+		var a protocol.PanelPutArgs
+		if json.Unmarshal(req.Args, &a) != nil {
+			return errBadRequest
+		}
+		_, err := s.Put(a.Name, tunnel.NewReader(ctx, conn))
+		return err
+	})
+}
+
+// handlePanelConfirm serves panel.backup.confirm.
+func (c *Client) handlePanelConfirm(ctx context.Context, env protocol.Envelope) (any, error) {
+	s := c.PanelStore
+	if s == nil {
+		return nil, errors.New("agente não configurado")
+	}
+	var req protocol.PanelBackupConfirmReq
+	if env.Decode(&req) != nil {
+		return nil, errBadRequest
+	}
+	return struct{}{}, s.Confirm(ctx, req.Name, req.Size)
+}
+
 // restoreTunnel spools the zip the panel sends into the agent's tmp dir, then restores it.
 // The panel pipes the zip in and closes the tunnel as soon as it is sent, so the outcome
 // travels through restore.confirm instead: it is recorded under the tunnel id when the

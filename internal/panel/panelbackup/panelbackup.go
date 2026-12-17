@@ -1,0 +1,498 @@
+// Package panelbackup backs up the panel itself — its database, the key that opens the bots'
+// variables and the HTTPS certificates — to a machine in another cloud account every day, and
+// restores such a backup on a new machine (litehost-panel restore-backup).
+//
+// A backup is a zip with manifest.json, panel.db (a VACUUM INTO copy of the live database),
+// secret.key and acme/* (the certificate cache). It is streamed: the database copy goes to a
+// temporary file in the data dir and from there into the zip writer, so memory stays small
+// whatever the database's size.
+package panelbackup
+
+import (
+	"archive/zip"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"litehost/internal/panel/secret"
+)
+
+// FormatVersion is the version of the backup zip's layout (manifest.json "version").
+const FormatVersion = 1
+
+// PanelVersion is the panel build recorded in new manifests (set by main).
+var PanelVersion = "dev"
+
+// Manifest describes a panel backup (manifest.json).
+type Manifest struct {
+	Version      int       `json:"version"`
+	PanelVersion string    `json:"panelVersion,omitempty"`
+	CreatedAt    time.Time `json:"createdAt"`
+	Domain       string    `json:"domain"`
+}
+
+const (
+	dbName       = "panel.db"
+	keyName      = "secret.key"
+	manifestName = "manifest.json"
+	acmeDir      = "acme"
+
+	keySize        = 32
+	maxManifest    = 64 << 10
+	maxAcmeFile    = 1 << 20
+	maxAcmeTotal   = 64 << 20
+	maxDB          = 8 << 30
+	maxEntries     = 10000
+	copyBuffer     = 32 << 10
+	spaceFactorNum = 12 // free space needed = 1.2 × what is copied
+	spaceFactorDen = 10
+)
+
+var (
+	// ErrExists: the data dir already has a panel.db and force was not given.
+	ErrExists = errors.New("Já existe um painel nesta pasta (panel.db). Use --force para substituir: os arquivos atuais ficam guardados com o sufixo .antes-restauracao-<data>.")
+
+	errNoDiskSnapshot = errors.New("Espaço em disco insuficiente para copiar o banco do painel.")
+	errNoDiskRestore  = errors.New("Espaço em disco insuficiente para restaurar o backup do painel.")
+	errNotBackup      = errors.New("O arquivo não é um backup do painel LiteHost.")
+)
+
+// diskFree returns the bytes free for writes on the filesystem holding path (test hook).
+var diskFree = statFree
+
+// CheckSpace reports whether dataDir has room for the temporary copy of the database that a
+// snapshot makes (1.2 × panel.db and its WAL).
+func CheckSpace(dataDir string) error {
+	var need uint64
+	for _, name := range []string{dbName, dbName + "-wal"} {
+		if fi, err := os.Stat(filepath.Join(dataDir, name)); err == nil {
+			need += uint64(fi.Size())
+		}
+	}
+	need = need * spaceFactorNum / spaceFactorDen
+	free, err := diskFree(dataDir)
+	if err != nil {
+		return fmt.Errorf("Não foi possível ver o espaço livre em disco: %v", err)
+	}
+	if free < need {
+		return errNoDiskSnapshot
+	}
+	return nil
+}
+
+// Snapshot writes a backup zip of the panel whose database is db and whose files are in
+// dataDir to w: the database is copied with VACUUM INTO to a temporary file in dataDir (removed
+// on every path) and streamed from there. Nothing is written to w when the copy itself fails.
+func Snapshot(ctx context.Context, db *sql.DB, dataDir string, w io.Writer) error {
+	if err := CheckSpace(dataDir); err != nil {
+		return err
+	}
+	tmp, err := os.MkdirTemp(dataDir, ".snapshot-")
+	if err != nil {
+		return fmt.Errorf("Falha ao preparar a cópia do banco do painel: %v", err)
+	}
+	defer os.RemoveAll(tmp)
+	dbCopy := filepath.Join(tmp, dbName)
+	if _, err := db.ExecContext(ctx, `VACUUM INTO ?`, dbCopy); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, syscall.ENOSPC) || strings.Contains(err.Error(), "full") {
+			return errNoDiskSnapshot
+		}
+		return fmt.Errorf("Falha ao copiar o banco do painel: %v", err)
+	}
+	var domain string
+	if err := db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key='domain'`).Scan(&domain); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("Falha ao ler o domínio do painel: %v", err)
+	}
+	m, _ := json.MarshalIndent(Manifest{Version: FormatVersion, PanelVersion: PanelVersion, CreatedAt: time.Now().UTC(), Domain: domain}, "", "  ")
+
+	zw := zip.NewWriter(w)
+	buf := make([]byte, copyBuffer)
+	add := func(name, path string, body []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		hdr := &zip.FileHeader{Name: name, Method: zip.Deflate, Modified: time.Now()}
+		hdr.SetMode(0o600)
+		zf, err := zw.CreateHeader(hdr)
+		if err != nil {
+			return err
+		}
+		if body != nil {
+			_, err = zf.Write(body)
+			return err
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		_, err = io.CopyBuffer(zf, ctxReader{ctx, f}, buf)
+		return err
+	}
+	if err := add(manifestName, "", m); err != nil {
+		return err
+	}
+	if err := add(dbName, dbCopy, nil); err != nil {
+		return err
+	}
+	if err := os.Remove(dbCopy); err != nil { // free the space before the rest is sent
+		return err
+	}
+	if err := add(keyName, filepath.Join(dataDir, keyName), nil); err != nil {
+		return err
+	}
+	acme := filepath.Join(dataDir, acmeDir)
+	err = filepath.WalkDir(acme, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if !d.Type().IsRegular() { // dirs are implied by their files; links and devices skipped
+			return nil
+		}
+		rel, err := filepath.Rel(acme, p)
+		if err != nil {
+			return err
+		}
+		return add(acmeDir+"/"+filepath.ToSlash(rel), p, nil)
+	})
+	if err != nil {
+		return err
+	}
+	return zw.Close()
+}
+
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+// allowedName reports whether a zip entry may be restored: panel.db, secret.key,
+// manifest.json, or a file under acme/ with a clean relative path.
+func allowedName(name string) bool {
+	switch name {
+	case dbName, keyName, manifestName:
+		return true
+	}
+	rest, ok := strings.CutPrefix(name, acmeDir+"/")
+	return ok && rest != "" && !strings.ContainsAny(rest, `\:`) && fs.ValidPath(rest)
+}
+
+// entryLimit is the largest a restored entry may be.
+func entryLimit(name string) int64 {
+	switch name {
+	case dbName:
+		return maxDB
+	case keyName:
+		return keySize
+	case manifestName:
+		return maxManifest
+	}
+	return maxAcmeFile
+}
+
+// checkEntries validates every entry of the zip before anything is written: only allowed
+// names, regular files, no duplicates, sizes within limits, and the three required files.
+func checkEntries(files []*zip.File) (map[string]*zip.File, error) {
+	if len(files) > maxEntries {
+		return nil, errNotBackup
+	}
+	out := make(map[string]*zip.File, len(files))
+	var acme uint64
+	for _, f := range files {
+		if !allowedName(f.Name) || !f.Mode().IsRegular() {
+			return nil, fmt.Errorf("O backup tem um arquivo que não pode ser restaurado: %q.", f.Name)
+		}
+		if _, dup := out[f.Name]; dup {
+			return nil, fmt.Errorf("O backup tem o arquivo %q repetido.", f.Name)
+		}
+		if f.UncompressedSize64 > uint64(entryLimit(f.Name)) {
+			return nil, fmt.Errorf("O arquivo %q do backup é grande demais.", f.Name)
+		}
+		if strings.HasPrefix(f.Name, acmeDir+"/") {
+			if acme += f.UncompressedSize64; acme > maxAcmeTotal {
+				return nil, errors.New("Os certificados do backup são grandes demais.")
+			}
+		}
+		out[f.Name] = f
+	}
+	for _, need := range []string{manifestName, dbName, keyName} {
+		if out[need] == nil {
+			return nil, fmt.Errorf("O backup não tem o arquivo %s.", need)
+		}
+	}
+	return out, nil
+}
+
+func parseManifest(f *zip.File) (Manifest, error) {
+	rc, err := f.Open()
+	if err != nil {
+		return Manifest{}, errNotBackup
+	}
+	defer rc.Close()
+	var m Manifest
+	b, err := io.ReadAll(io.LimitReader(rc, maxManifest+1))
+	if err != nil || len(b) > maxManifest || json.Unmarshal(b, &m) != nil || m.Version < 1 {
+		return Manifest{}, errors.New("O manifest.json do backup é inválido.")
+	}
+	if m.Version > FormatVersion {
+		return Manifest{}, errors.New("Este backup foi feito por uma versão mais nova do LiteHost; atualize o painel antes de restaurar.")
+	}
+	return m, nil
+}
+
+// ReadManifest returns the manifest of a panel backup zip.
+func ReadManifest(zipPath string) (Manifest, error) {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return Manifest{}, errNotBackup
+	}
+	defer zr.Close()
+	for _, f := range zr.File {
+		if f.Name == manifestName {
+			return parseManifest(f)
+		}
+	}
+	return Manifest{}, fmt.Errorf("O backup não tem o arquivo %s.", manifestName)
+}
+
+// Restore puts the panel backup zipPath in dataDir: it validates every entry, unpacks into a
+// temporary dir inside dataDir, checks that panel.db opens, passes PRAGMA integrity_check and
+// that secret.key opens its sealed values, and only then swaps the files in. It refuses when
+// dataDir already has a panel.db, unless force: the current files (panel.db with its -wal and
+// -shm, secret.key, acme/) are then kept as <name>.antes-restauracao-<AAAAMMDD-HHMMSS>.
+// Files are written 0600 and dirs 0700; when run as root they get dataDir's owner.
+// The panel must not be running (the caller checks).
+func Restore(zipPath, dataDir string, force bool) (Manifest, error) {
+	dbPath := filepath.Join(dataDir, dbName)
+	if _, err := os.Lstat(dbPath); err == nil && !force {
+		return Manifest{}, ErrExists
+	}
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return Manifest{}, errNotBackup
+	}
+	defer zr.Close()
+	files, err := checkEntries(zr.File)
+	if err != nil {
+		return Manifest{}, err
+	}
+	m, err := parseManifest(files[manifestName])
+	if err != nil {
+		return Manifest{}, err
+	}
+	var need uint64
+	for _, f := range files {
+		need += f.UncompressedSize64
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return Manifest{}, err
+	}
+	if err := os.Chmod(dataDir, 0o700); err != nil {
+		return Manifest{}, err
+	}
+	if free, err := diskFree(dataDir); err == nil && free < need*spaceFactorNum/spaceFactorDen {
+		return Manifest{}, errNoDiskRestore
+	}
+	staging, err := os.MkdirTemp(dataDir, ".restore-")
+	if err != nil {
+		return Manifest{}, err
+	}
+	defer os.RemoveAll(staging)
+	if err := os.Chmod(staging, 0o700); err != nil {
+		return Manifest{}, err
+	}
+	for name, f := range files {
+		if name == manifestName {
+			continue
+		}
+		if err := extract(f, staging); err != nil {
+			return Manifest{}, err
+		}
+	}
+	domain, err := verify(filepath.Join(staging, dbName), filepath.Join(staging, keyName))
+	if err != nil {
+		return Manifest{}, err
+	}
+	if m.Domain == "" {
+		m.Domain = domain
+	} else if m.Domain != domain {
+		return Manifest{}, fmt.Errorf("O domínio do manifest.json (%s) não confere com o do banco (%s).", m.Domain, domain)
+	}
+	if err := swapIn(staging, dataDir); err != nil {
+		return Manifest{}, err
+	}
+	return m, nil
+}
+
+// extract writes one validated entry under dir (0600 files, 0700 dirs), enforcing its size
+// limit on the bytes actually read.
+func extract(f *zip.File, dir string) (err error) {
+	dst := filepath.Join(dir, filepath.FromSlash(f.Name))
+	if err := mkdirs(dir, filepath.Dir(dst)); err != nil {
+		return err
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return errNotBackup
+	}
+	defer rc.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := out.Close(); err == nil {
+			err = cerr
+		}
+	}()
+	limit := entryLimit(f.Name)
+	n, err := io.CopyBuffer(out, io.LimitReader(rc, limit+1), make([]byte, copyBuffer))
+	if err != nil {
+		if errors.Is(err, syscall.ENOSPC) {
+			return errNoDiskRestore
+		}
+		return fmt.Errorf("Falha ao extrair %s do backup: %v", f.Name, err)
+	}
+	if n > limit {
+		return fmt.Errorf("O arquivo %q do backup é grande demais.", f.Name)
+	}
+	if f.Name == keyName && n != keySize {
+		return errors.New("A chave secret.key do backup é inválida.")
+	}
+	return out.Sync()
+}
+
+// mkdirs creates dst and its parents up to root with mode 0700.
+func mkdirs(root, dst string) error {
+	rel, err := filepath.Rel(root, dst)
+	if err != nil || rel == "." {
+		return err
+	}
+	p := root
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		p = filepath.Join(p, part)
+		if err := os.Mkdir(p, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// verify opens the restored database: it must pass PRAGMA integrity_check, be a panel's
+// (have its domain setting) and its sealed values must open with the restored key. It
+// returns the panel's domain.
+func verify(dbPath, keyPath string) (string, error) {
+	box, err := secret.LoadOrCreateKey(keyPath)
+	if err != nil {
+		return "", errors.New("A chave secret.key do backup é inválida.")
+	}
+	db, err := sql.Open("sqlite", "file:"+url.PathEscape(dbPath)+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	var res string
+	if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&res); err != nil || res != "ok" {
+		return "", errors.New("O banco panel.db do backup está corrompido (integrity_check falhou).")
+	}
+	var domain string
+	if err := db.QueryRow(`SELECT value FROM settings WHERE key='domain'`).Scan(&domain); err != nil || domain == "" {
+		return "", errors.New("O banco do backup não é de um painel LiteHost configurado (sem domínio).")
+	}
+	var sealed []byte
+	switch err := db.QueryRow(`SELECT value FROM bot_env LIMIT 1`).Scan(&sealed); {
+	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
+		return "", fmt.Errorf("Falha ao ler o banco do backup: %v", err)
+	default:
+		if _, err := box.Open(sealed); err != nil {
+			return "", errors.New("A chave secret.key do backup não abre as variáveis dos bots guardadas no banco.")
+		}
+	}
+	return domain, nil
+}
+
+// swapIn moves the current panel files aside (<name>.antes-restauracao-<ts>) and the staged
+// ones into dataDir, panel.db last. On failure it puts the old files back as well as it can.
+func swapIn(staging, dataDir string) error {
+	stamp := time.Now().Format("20060102-150405")
+	type moved struct{ from, to string }
+	var aside, in []moved
+	undo := func() {
+		for i := len(in) - 1; i >= 0; i-- {
+			_ = os.RemoveAll(in[i].to)
+		}
+		for i := len(aside) - 1; i >= 0; i-- {
+			_ = os.Rename(aside[i].to, aside[i].from)
+		}
+	}
+	for _, name := range []string{dbName, dbName + "-wal", dbName + "-shm", dbName + "-journal", keyName, acmeDir} {
+		p := filepath.Join(dataDir, name)
+		if _, err := os.Lstat(p); err != nil {
+			continue
+		}
+		to := p + ".antes-restauracao-" + stamp
+		for i := 2; ; i++ {
+			if _, err := os.Lstat(to); errors.Is(err, fs.ErrNotExist) {
+				break
+			}
+			to = fmt.Sprintf("%s.antes-restauracao-%s-%d", p, stamp, i)
+		}
+		if err := os.Rename(p, to); err != nil {
+			undo()
+			return fmt.Errorf("Falha ao guardar %s: %v", name, err)
+		}
+		aside = append(aside, moved{p, to})
+	}
+	for _, name := range []string{keyName, acmeDir, dbName} {
+		from := filepath.Join(staging, name)
+		if _, err := os.Lstat(from); err != nil {
+			continue // no acme/ in the backup
+		}
+		to := filepath.Join(dataDir, name)
+		if err := os.Rename(from, to); err != nil {
+			undo()
+			return fmt.Errorf("Falha ao colocar %s no lugar: %v", name, err)
+		}
+		in = append(in, moved{from, to})
+		if err := chownLike(dataDir, to); err != nil {
+			undo()
+			return fmt.Errorf("Falha ao ajustar o dono de %s: %v", name, err)
+		}
+	}
+	syncDir(dataDir)
+	return nil
+}
+
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		d.Close()
+	}
+}

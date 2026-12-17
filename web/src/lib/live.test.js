@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest'
-import { nextDelay, applyEvent, delayAfterClose, bumpedNodes, onNodeUpdated, nodeRev, botJobs, onBotJob } from './live.js'
+import { nextDelay, applyEvent, delayAfterClose, bumpedNodes, onNodeUpdated, nodeRev, botJobs, onBotJob, panelBackup, onPanelBackup } from './live.js'
 
 test('reconnect backoff doubles from 1 s up to a 15 s cap', () => {
   const seq = [1000]
@@ -112,4 +112,27 @@ test('onBotJob fires for new events of that bot only', () => {
   botJobs.set({ b0000001: { job: 'rollback', phase: 'done', message: '', bytes: 0 } })
   off()
   expect(seen).toEqual(['running', 'running', 'done'])
+})
+
+test('panel.backup keeps the latest progress of the panel backup', () => {
+  const s = { botStatus: {}, nodeOnline: {}, metrics: {}, nodeRev: {}, botJobs: {}, panelBackup: {} }
+  expect(applyEvent(s, { type: 'panel.backup', phase: 'running', message: 'Copiando o painel…', bytes: 10 })).toBe('panelBackup')
+  expect(s.panelBackup).toEqual({ phase: 'running', message: 'Copiando o painel…', bytes: 10 })
+  applyEvent(s, { type: 'panel.backup', phase: 'done' })
+  expect(s.panelBackup).toEqual({ phase: 'done', message: '', bytes: 0 })
+  for (const ev of [{ type: 'panel.backup' }, { type: 'panel.backup', phase: 'boom' }, { type: 'panel.backup', phase: 7 }]) {
+    expect(applyEvent(s, ev)).toBe(null)
+  }
+  expect(s.panelBackup.phase).toBe('done')
+})
+
+test('onPanelBackup fires for new events only', () => {
+  const seen = []
+  panelBackup.set({ phase: 'done', message: '', bytes: 0 })
+  const off = onPanelBackup((j) => seen.push(j.phase))
+  panelBackup.set({ phase: 'running', message: '', bytes: 0 })
+  panelBackup.set({ phase: 'failed', message: 'x', bytes: 0 })
+  panelBackup.set({}) // cleared on logout: not an event
+  off()
+  expect(seen).toEqual(['running', 'failed'])
 })

@@ -822,12 +822,13 @@ func TestSchedulerCatchUpAfter26h(t *testing.T) {
 
 	var mu sync.Mutex
 	var ran []string
-	after := 0
+	after, afterCatchUp := 0, 0
 	waits := make(chan time.Duration, 4)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sc := &Scheduler{Svc: e.svc, Hour: 4,
-		AfterBots: func(context.Context) { mu.Lock(); after++; mu.Unlock() },
+		AfterBots:    func(context.Context) { mu.Lock(); after++; mu.Unlock() },
+		AfterCatchUp: func(context.Context) { mu.Lock(); afterCatchUp++; mu.Unlock() },
 		run: func(_ context.Context, botID, kind string) (store.Backup, error) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -861,11 +862,30 @@ func TestSchedulerCatchUpAfter26h(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	sort.Strings(ran)
-	if strings.Join(ran, ",") != "failddd1,neverccc,staleaaa" || after != 1 {
-		t.Fatalf("ran %v, after %d", ran, after)
+	// The catch-up round runs AfterCatchUp (the panel backup decides if it is due), not the
+	// daily AfterBots.
+	if strings.Join(ran, ",") != "failddd1,neverccc,staleaaa" || after != 0 || afterCatchUp != 1 {
+		t.Fatalf("ran %v, after %d, afterCatchUp %d", ran, after, afterCatchUp)
 	}
 	if d1, d2 := <-waits, <-waits; d1 != startDelay || d2 != 18*time.Hour { // 10:00 → next day 04:00
 		t.Fatalf("waited %v then %v", d1, d2)
+	}
+}
+
+// With no bot due, the catch-up still hands over to AfterCatchUp; a daily round always ends
+// with AfterBots.
+func TestSchedulerHooks(t *testing.T) {
+	e := newEnv(t)
+	calls := []string{}
+	sc := &Scheduler{Svc: e.svc, Hour: 4,
+		AfterBots:    func(context.Context) { calls = append(calls, "bots") },
+		AfterCatchUp: func(context.Context) { calls = append(calls, "catchup") },
+		run:          func(context.Context, string, string) (store.Backup, error) { return store.Backup{}, nil },
+	}
+	sc.CatchUp(context.Background())
+	sc.Round(context.Background(), nil)
+	if strings.Join(calls, ",") != "catchup,bots" {
+		t.Fatalf("calls %v", calls)
 	}
 }
 

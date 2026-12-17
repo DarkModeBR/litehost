@@ -69,6 +69,9 @@ func Open(path string, box *secret.Box) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// DB is the underlying database, for the panel backup's VACUUM INTO snapshot.
+func (s *Store) DB() *sql.DB { return s.db }
+
 func (s *Store) migrate() error {
 	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY)`); err != nil {
 		return err
@@ -150,6 +153,12 @@ func (s *Store) CreateNode(name, tokenHash string, isLocal bool) (Node, error) {
 		return Node{}, err
 	}
 	return scanNode(s.db.QueryRow(`SELECT `+nodeCols+` FROM nodes WHERE id=?`, id))
+}
+
+// SetNodeToken replaces a node's agent token (hash): the agent holding the old token can no
+// longer connect. Used when the panel's own machine is reinstalled from a panel backup.
+func (s *Store) SetNodeToken(id, tokenHash string) error {
+	return checkAffected(s.db.Exec(`UPDATE nodes SET token_hash=? WHERE id=?`, tokenHash, id))
 }
 
 func (s *Store) NodeByTokenHash(h string) (Node, error) {

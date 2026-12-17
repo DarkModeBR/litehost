@@ -49,6 +49,7 @@ func run(cfgPath string) error {
 	}
 	client.Ops = dep
 	client.ServeBackups(dep, &agent.BackupStore{Dir: filepath.Join(lay.DataRoot, "backups")})
+	client.ServePanelBackups(&agent.PanelStore{Dir: filepath.Join(lay.DataRoot, "panel-backups")})
 	client.ServeFiles(dep)
 	client.ServeSites(dep)
 	client.Logs = &agent.LogManager{R: r, Lay: lay, Emit: client.Emit, Status: dep.Status}

@@ -50,7 +50,7 @@ var ErrNodeOffline = errors.New("A máquina está offline.")
 // ErrTimeout is returned by Call when the agent does not answer before the deadline.
 var ErrTimeout = errors.New("A máquina não respondeu a tempo.")
 
-// Event is what browsers receive. Types: "bot.status", "node.status", "node.updated" (node data changed; refetch GET /api/nodes), "bot.job", "metrics", "log".
+// Event is what browsers receive. Types: "bot.status", "node.status", "node.updated" (node data changed; refetch GET /api/nodes), "bot.job", "panel.backup" (progress of the panel's own backup: Phase, Message, Bytes), "metrics", "log".
 type Event struct {
 	Type    string             `json:"type"`
 	NodeID  string             `json:"nodeId,omitempty"`

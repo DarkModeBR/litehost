@@ -20,6 +20,7 @@ import (
 	"litehost/internal/panel/backups"
 	"litehost/internal/panel/hub"
 	"litehost/internal/panel/jobs"
+	"litehost/internal/panel/panelbackup"
 	"litehost/internal/panel/sites"
 	"litehost/internal/panel/store"
 	"litehost/internal/panel/uploads"
@@ -60,6 +61,16 @@ func cmdServe(args []string, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	// The data dir's lock: no restore-backup can swap the files while the panel serves (and a
+	// second panel on the same dir does not start). Taken before the database is opened.
+	if err := ensureDataDir(*data); err != nil {
+		return err
+	}
+	unlock, err := lockData(*data)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	st, err := openStore(*data)
 	if err != nil {
 		return err
@@ -97,18 +108,23 @@ func cmdServe(args []string, stderr io.Writer) error {
 	}
 	jb := jobs.New() // one per-bot job lock shared by the API and the backups
 	bk := &backups.Service{St: st, Hub: h, Jobs: jb}
+	panelbackup.PanelVersion = version
+	pb := &panelbackup.Service{St: st, Hub: h, Jobs: jb, Backups: bk, DataDir: *data}
 	reg, err := sites.NewRegistry(st) // enabled bot sites, in memory (kept current by the store)
 	if err != nil {
 		return fmt.Errorf("carregar os sites dos bots: %w", err)
 	}
-	apiH := api.NewServer(api.Config{Origin: origin, Dev: *dev, Version: version, Jobs: jb, Backups: bk, SiteDomain: siteDomain},
+	apiH := api.NewServer(api.Config{Origin: origin, Dev: *dev, Version: version, Jobs: jb, Backups: bk, SiteDomain: siteDomain,
+		PanelBackup: pb},
 		st, h, up, auth.NewLimiter(5, 15*time.Minute))
 	app := newRoot(siteDomain, reg, h, apiH, webdist.Handler(*dev))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	go background(ctx, st, up)
-	go (&backups.Scheduler{Svc: bk, Hour: 4}).Loop(ctx)
+	// Bot backups every day at 04:00, then the panel's own backup (also caught up at start
+	// when the last one is missing, failed or older than 26 h).
+	go (&backups.Scheduler{Svc: bk, Hour: 4, AfterBots: pb.Daily, AfterCatchUp: pb.CatchUp}).Loop(ctx)
 
 	var servers []*http.Server
 	errc := make(chan error, 2)

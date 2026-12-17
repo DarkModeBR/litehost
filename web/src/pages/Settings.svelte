@@ -1,6 +1,7 @@
 <script>
   import { onMount } from 'svelte'
   import { api } from '../lib/api.js'
+  import PanelBackup from '../components/PanelBackup.svelte'
 
   const MIN = 12
 
@@ -50,7 +51,7 @@
   <div class="page-head">
     <div>
       <h1>Configurações</h1>
-      <p>A conta de administrador deste painel.</p>
+      <p>A conta de administrador e o backup deste painel.</p>
     </div>
   </div>
 
@@ -93,6 +94,8 @@
       </div>
     </form>
 
+    <PanelBackup />
+
     {#if version}
       <p class="version"><i class="bi bi-info-circle" aria-hidden="true"></i>LiteHost <span class="mono">{version}</span></p>
     {/if}
@@ -103,7 +106,7 @@
   .layout {
     display: grid;
     gap: 16px;
-    max-width: 520px;
+    max-width: 560px;
   }
   .card-form {
     display: grid;

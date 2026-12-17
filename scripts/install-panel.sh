@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # LiteHost: instala (ou atualiza) o painel nesta máquina (Ubuntu 22.04).
 # Uso: curl -fsSL https://raw.githubusercontent.com/DarkModeBR/litehost/main/scripts/install-panel.sh | sudo bash
+# Recuperar o painel numa VPS nova a partir de um backup do painel (veja docs/INSTALACAO.md):
+#   curl -fsSL .../install-panel.sh | sudo LITEHOST_RESTORE=/root/painel.zip bash
 set -euo pipefail
 
 REPO="${LITEHOST_REPO:-DarkModeBR/litehost}"
@@ -11,6 +13,7 @@ main() {
   local marker=$data/.installed
   local bin=/usr/local/bin
   local tmp="" tmp2="" newpanel="" domain="" pw1="" pw2="" token="" yn="" configured=0
+  local restore="${LITEHOST_RESTORE:-}" resolved="" myip=""
 
   trap 'rm -f "${tmp:-}" "${tmp2:-}" "${newpanel:-}"; unset pw1 pw2 token' EXIT
 
@@ -55,6 +58,24 @@ main() {
     configured=1
   fi
 
+  # LITEHOST_RESTORE: o zip de um backup do painel ("Baixar agora" em Configurações, ou uma
+  # cópia de /var/lib/litehost/panel-backups/ da máquina que guarda os backups do painel).
+  if [ -n "$restore" ]; then
+    if [ ! -f "$restore" ] || [ ! -r "$restore" ] || [ ! -s "$restore" ]; then
+      echo "Erro: LITEHOST_RESTORE=$restore não é um arquivo legível." >&2
+      exit 1
+    fi
+    restore="$(readlink -f "$restore")"
+    if [ "$configured" -eq 1 ]; then
+      echo "Erro: o painel já está instalado nesta máquina; LITEHOST_RESTORE só vale numa instalação nova." >&2
+      echo "Para restaurar por cima do painel atual (os arquivos atuais ficam guardados):" >&2
+      echo "  sudo systemctl stop litehost-panel" >&2
+      echo "  sudo litehost-panel restore-backup --force --data $data $restore" >&2
+      echo "  sudo chown -R litehost:litehost $data && sudo systemctl start litehost-panel" >&2
+      exit 1
+    fi
+  fi
+
   # ---------------- atualização: só troca os binários e reinicia ----------------
   if [ "$configured" -eq 1 ]; then
     echo "Painel já configurado: atualizando os binários."
@@ -80,51 +101,53 @@ main() {
   fi
 
   # ---------------- instalação nova ----------------
-  if [ ! -r /dev/tty ]; then
-    echo "Erro: não consegui abrir o terminal para perguntar o domínio e a senha. Rode por SSH em um terminal interativo." >&2
-    exit 1
-  fi
-
-  printf 'Domínio do painel (ex.: meupainel.duckdns.org): ' >/dev/tty
-  read -r domain </dev/tty
-  domain="${domain,,}"
-  if ! [[ "$domain" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]; then
-    echo "Erro: domínio inválido." >&2
-    exit 1
-  fi
-  if [[ "$domain" != *.duckdns.org ]]; then
-    printf 'Esse domínio não termina em .duckdns.org. Continuar mesmo assim? [s/N] ' >/dev/tty
-    read -r yn </dev/tty
-    case "$yn" in s | S | sim | SIM) ;; *) echo "Cancelado." >&2; exit 1 ;; esac
-  fi
-
-  while :; do
-    printf 'Senha do painel (mínimo 12 caracteres; não aparece ao digitar): ' >/dev/tty
-    IFS= read -rs pw1 </dev/tty
-    printf '\n' >/dev/tty
-    printf 'Repita a senha: ' >/dev/tty
-    IFS= read -rs pw2 </dev/tty
-    printf '\n' >/dev/tty
-    if [ "$pw1" != "$pw2" ]; then
-      echo "As senhas não conferem. Tente de novo." >/dev/tty
-    elif [ "${#pw1}" -lt 12 ]; then
-      echo "A senha precisa ter pelo menos 12 caracteres." >/dev/tty
-    else
-      break
+  # Restaurando um backup, o domínio vem do backup e a senha é a do painel antigo: nada é perguntado.
+  if [ -z "$restore" ]; then
+    if [ ! -r /dev/tty ]; then
+      echo "Erro: não consegui abrir o terminal para perguntar o domínio e a senha. Rode por SSH em um terminal interativo." >&2
+      exit 1
     fi
-  done
-  unset pw2
 
-  # O Let's Encrypt só emite o certificado se o nome apontar para esta máquina e a porta 80 estiver aberta.
-  local resolved myip
-  resolved="$(getent ahostsv4 "$domain" | awk '{print $1; exit}' || true)"
-  myip="$(curl -fsS --max-time 10 https://api.ipify.org 2>/dev/null || true)"
-  if [ -z "$resolved" ] || [ -z "$myip" ] || [ "$resolved" != "$myip" ]; then
-    echo "Aviso: $domain aponta para '${resolved:-nada}', mas o IP público desta máquina é '${myip:-desconhecido}'." >&2
-    echo "O certificado HTTPS (Let's Encrypt) só será emitido quando o DuckDNS apontar para esta máquina e a porta 80 estiver aberta." >&2
-    printf 'Continuar mesmo assim? [s/N] ' >/dev/tty
-    read -r yn </dev/tty
-    case "$yn" in s | S | sim | SIM) ;; *) echo "Cancelado." >&2; exit 1 ;; esac
+    printf 'Domínio do painel (ex.: meupainel.duckdns.org): ' >/dev/tty
+    read -r domain </dev/tty
+    domain="${domain,,}"
+    if ! [[ "$domain" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]; then
+      echo "Erro: domínio inválido." >&2
+      exit 1
+    fi
+    if [[ "$domain" != *.duckdns.org ]]; then
+      printf 'Esse domínio não termina em .duckdns.org. Continuar mesmo assim? [s/N] ' >/dev/tty
+      read -r yn </dev/tty
+      case "$yn" in s | S | sim | SIM) ;; *) echo "Cancelado." >&2; exit 1 ;; esac
+    fi
+
+    while :; do
+      printf 'Senha do painel (mínimo 12 caracteres; não aparece ao digitar): ' >/dev/tty
+      IFS= read -rs pw1 </dev/tty
+      printf '\n' >/dev/tty
+      printf 'Repita a senha: ' >/dev/tty
+      IFS= read -rs pw2 </dev/tty
+      printf '\n' >/dev/tty
+      if [ "$pw1" != "$pw2" ]; then
+        echo "As senhas não conferem. Tente de novo." >/dev/tty
+      elif [ "${#pw1}" -lt 12 ]; then
+        echo "A senha precisa ter pelo menos 12 caracteres." >/dev/tty
+      else
+        break
+      fi
+    done
+    unset pw2
+
+    # O Let's Encrypt só emite o certificado se o nome apontar para esta máquina e a porta 80 estiver aberta.
+    resolved="$(getent ahostsv4 "$domain" | awk '{print $1; exit}' || true)"
+    myip="$(curl -fsS --max-time 10 https://api.ipify.org 2>/dev/null || true)"
+    if [ -z "$resolved" ] || [ -z "$myip" ] || [ "$resolved" != "$myip" ]; then
+      echo "Aviso: $domain aponta para '${resolved:-nada}', mas o IP público desta máquina é '${myip:-desconhecido}'." >&2
+      echo "O certificado HTTPS (Let's Encrypt) só será emitido quando o DuckDNS apontar para esta máquina e a porta 80 estiver aberta." >&2
+      printf 'Continuar mesmo assim? [s/N] ' >/dev/tty
+      read -r yn </dev/tty
+      case "$yn" in s | S | sim | SIM) ;; *) echo "Cancelado." >&2; exit 1 ;; esac
+    fi
   fi
 
   echo "==> Baixando o painel"
@@ -155,10 +178,33 @@ main() {
   chown litehost:litehost "$data"
   chmod 0700 "$data"
 
-  echo "==> Configurando o painel"
-  # A senha vai por stdin (printf é builtin: não aparece em argv nem no ambiente).
-  printf '%s\n' "$pw1" | runuser -u litehost -- "$bin/litehost-panel" setup --domain "$domain" --data "$data" --force
-  unset pw1
+  if [ -n "$restore" ]; then
+    echo "==> Restaurando o painel do backup (banco, chave das variáveis e certificados)"
+    # Roda como root (o zip costuma ser só do root) e devolve tudo ao usuário litehost em seguida.
+    # --force: sem o marcador, o que houver aqui é de uma instalação que não terminou; esses
+    # arquivos ficam guardados com o sufixo .antes-restauracao-<data>.
+    systemctl stop litehost-panel.service 2>/dev/null || true
+    domain="$("$bin/litehost-panel" restore-backup --force --data "$data" "$restore")"
+    chown -R litehost:litehost "$data"
+    chmod 0700 "$data"
+    if ! [[ "$domain" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]; then
+      echo "Erro: o backup não trouxe um domínio válido ('$domain')." >&2
+      exit 1
+    fi
+    echo "Domínio do painel restaurado: $domain"
+    resolved="$(getent ahostsv4 "$domain" | awk '{print $1; exit}' || true)"
+    myip="$(curl -fsS --max-time 10 https://api.ipify.org 2>/dev/null || true)"
+    if [ -z "$resolved" ] || [ -z "$myip" ] || [ "$resolved" != "$myip" ]; then
+      echo "Aviso: $domain aponta para '${resolved:-nada}', mas o IP público desta máquina é '${myip:-desconhecido}'." >&2
+      echo "Atualize o IP no DuckDNS (https://www.duckdns.org) para '${myip:-o IP desta máquina}': o HTTPS e os agentes" >&2
+      echo "só voltam quando o nome apontar para cá. A instalação continua." >&2
+    fi
+  else
+    echo "==> Configurando o painel"
+    # A senha vai por stdin (printf é builtin: não aparece em argv nem no ambiente).
+    printf '%s\n' "$pw1" | runuser -u litehost -- "$bin/litehost-panel" setup --domain "$domain" --data "$data" --force
+    unset pw1
+  fi
 
   cat > /etc/systemd/system/litehost-panel.service <<UNIT
 [Unit]
@@ -188,7 +234,13 @@ UNIT
   systemctl restart litehost-panel.service
 
   echo "==> Registrando esta máquina como agente local"
-  token="$(runuser -u litehost -- "$bin/litehost-panel" add-node --name principal --local --data "$data")"
+  # Restaurando, a máquina do painel já existe no banco: ela ganha um token novo (o agente da VPS
+  # antiga não entra mais) e mantém nome, conta e bots.
+  local reuse=""
+  if [ -n "$restore" ]; then
+    reuse="--reuse-local"
+  fi
+  token="$(runuser -u litehost -- "$bin/litehost-panel" add-node --name principal --local ${reuse:+"$reuse"} --data "$data")"
   if ! [[ "$token" =~ ^[A-Za-z0-9_-]{43}$ ]]; then
     echo "Erro: o painel não devolveu um token válido." >&2
     exit 1
@@ -252,6 +304,10 @@ UNIT
 
   echo
   echo "Painel pronto: https://$domain"
+  if [ -n "$restore" ]; then
+    echo "Painel restaurado do backup: a senha é a mesma do painel antigo (esqueceu? veja "Esqueci a senha" em docs/INSTALACAO.md)."
+    echo "As outras máquinas reconectam sozinhas assim que o DuckDNS apontar para esta VPS."
+  fi
   echo "Lembrete: abra as portas 80 e 443 (TCP, origem 0.0.0.0/0) na Security List da VCN no console da Oracle,"
   echo "senão o certificado não será emitido e o painel não abrirá. Veja docs/INSTALACAO.md."
   echo "O agente local conecta sozinho assim que o certificado HTTPS estiver ativo."

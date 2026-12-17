@@ -1,0 +1,149 @@
+package main
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"litehost/internal/panel/auth"
+	"litehost/internal/panel/panelbackup"
+)
+
+// backupOf sets up a panel in a new dir and returns a backup zip of it.
+func backupOf(t *testing.T) string {
+	t.Helper()
+	src := filepath.Join(t.TempDir(), "src")
+	if _, _, err := runCmd(t, "senha-de-teste-123\n", "setup", "--domain", "x.duckdns.org", "--data", src); err != nil {
+		t.Fatal(err)
+	}
+	st := testStore(t, src)
+	zp := filepath.Join(t.TempDir(), "painel.zip")
+	f, err := os.Create(zp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := panelbackup.Snapshot(context.Background(), st.DB(), src, f); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	st.Close()
+	return zp
+}
+
+func TestRestoreBackupCommand(t *testing.T) {
+	zp := backupOf(t)
+	dst := filepath.Join(t.TempDir(), "litehost", "panel")
+
+	if _, _, err := runCmd(t, "", "restore-backup", "--data", dst); err == nil || !strings.Contains(err.Error(), "restore-backup") {
+		t.Fatalf("no zip: %v", err)
+	}
+	if _, _, err := runCmd(t, "", "restore-backup", "--data", dst, filepath.Join(t.TempDir(), "nada.zip")); err == nil {
+		t.Fatal("missing zip accepted")
+	}
+
+	out, errOut, err := runCmd(t, "", "restore-backup", "--data", dst, zp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "x.duckdns.org\n" || !strings.Contains(errOut, "restaurado") {
+		t.Fatalf("stdout %q stderr %q", out, errOut)
+	}
+	st := testStore(t, dst)
+	if d, _ := st.GetSetting("domain"); d != "x.duckdns.org" {
+		t.Fatalf("domain %q", d)
+	}
+	h, _ := st.GetSetting("admin_hash")
+	if !auth.VerifyPassword(h, "senha-de-teste-123") {
+		t.Fatal("password not restored")
+	}
+	st.Close()
+
+	// A second restore refuses without --force; --force (also after the zip) keeps the files.
+	if _, _, err := runCmd(t, "", "restore-backup", "--data", dst, zp); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("second restore: %v", err)
+	}
+	if _, _, err := runCmd(t, "", "restore-backup", zp, "--force", "--data", dst); err != nil {
+		t.Fatal(err)
+	}
+	if kept, _ := filepath.Glob(filepath.Join(dst, "panel.db.antes-restauracao-*")); len(kept) != 1 {
+		t.Fatalf("kept %v", kept)
+	}
+}
+
+func TestRestoreBackupRefusesRunningPanel(t *testing.T) {
+	zp := backupOf(t)
+	dst := filepath.Join(t.TempDir(), "panel")
+	old := panelActive
+	panelActive = func() bool { return true }
+	defer func() { panelActive = old }()
+	_, _, err := runCmd(t, "", "restore-backup", "--data", dst, zp)
+	if err == nil || !strings.Contains(err.Error(), "systemctl stop litehost-panel") {
+		t.Fatalf("err %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "panel.db")); err == nil {
+		t.Fatal("restored while the panel runs")
+	}
+}
+
+func TestDataLockExcludesRestore(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("o lock da pasta de dados usa flock (Linux)")
+	}
+	zp := backupOf(t)
+	dst := filepath.Join(t.TempDir(), "panel")
+	if err := ensureDataDir(dst); err != nil {
+		t.Fatal(err)
+	}
+	release, err := lockData(dst) // a panel serving from dst
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runCmd(t, "", "restore-backup", "--data", dst, zp); err == nil || !strings.Contains(err.Error(), "usando") {
+		t.Fatalf("err %v", err)
+	}
+	if _, err := lockData(dst); err == nil {
+		t.Fatal("second lock taken")
+	}
+	release()
+	if _, _, err := runCmd(t, "", "restore-backup", "--data", dst, zp); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// After a restore on a new machine, the panel's own machine keeps its id, name and bots but
+// gets a new agent token; without a local machine one is created.
+func TestAddNodeReuseLocal(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	if _, _, err := runCmd(t, "senha-de-teste-123\n", "setup", "--domain", "x.duckdns.org", "--data", dir); err != nil {
+		t.Fatal(err)
+	}
+	out1, _, err := runCmd(t, "", "add-node", "--name", "principal", "--local", "--reuse-local", "--data", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out2, _, err := runCmd(t, "", "add-node", "--name", "outro-nome", "--local", "--reuse-local", "--data", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok1, tok2 := strings.TrimSpace(out1), strings.TrimSpace(out2)
+	if len(tok2) != 43 || tok1 == tok2 {
+		t.Fatalf("tokens %q %q", tok1, tok2)
+	}
+	st := testStore(t, dir)
+	nodes, _ := st.ListNodes()
+	if len(nodes) != 1 || !nodes[0].IsLocal || nodes[0].Name != "principal" {
+		t.Fatalf("nodes %+v", nodes)
+	}
+	if n, err := st.NodeByTokenHash(auth.HashToken(tok2)); err != nil || n.ID != nodes[0].ID {
+		t.Fatalf("new token: %+v %v", n, err)
+	}
+	if _, err := st.NodeByTokenHash(auth.HashToken(tok1)); err == nil {
+		t.Fatal("old token still valid")
+	}
+	if _, _, err := runCmd(t, "", "add-node", "--name", "x", "--reuse-local", "--data", dir); err == nil {
+		t.Fatal("--reuse-local without --local accepted")
+	}
+}

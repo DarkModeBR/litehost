@@ -94,8 +94,12 @@ func cmdAddNode(args []string, stdout, stderr io.Writer) error {
 	fs, data := newFlags("add-node", stderr)
 	name := fs.String("name", "", "nome da máquina")
 	local := fs.Bool("local", false, "a máquina é a mesma onde o painel roda")
+	reuse := fs.Bool("reuse-local", false, "com --local: se a máquina do painel já existe (painel restaurado), troca o token dela em vez de criar outra")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *reuse && !*local {
+		return errors.New("--reuse-local só vale junto com --local")
 	}
 	n := strings.TrimSpace(*name)
 	if c := utf8.RuneCountInString(n); c == 0 || c > 40 || strings.IndexFunc(n, unicode.IsControl) >= 0 {
@@ -107,6 +111,21 @@ func cmdAddNode(args []string, stdout, stderr io.Writer) error {
 	}
 	defer st.Close()
 	token, hash := auth.NewToken()
+	if *reuse {
+		nodes, err := st.ListNodes()
+		if err != nil {
+			return err
+		}
+		for _, node := range nodes {
+			if node.IsLocal { // keeps its id, name, account and bots; the old agent is locked out
+				if err := st.SetNodeToken(node.ID, hash); err != nil {
+					return err
+				}
+				fmt.Fprintln(stdout, token)
+				return nil
+			}
+		}
+	}
 	if _, err := st.CreateNode(n, hash, *local); err != nil {
 		return err
 	}
