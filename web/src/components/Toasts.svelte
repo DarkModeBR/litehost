@@ -16,7 +16,21 @@
       out:fade={{ duration: motion(140) }}
     >
       <i class="bi {ICON[t.kind] ?? ICON.info} kind" aria-hidden="true"></i>
-      <p>{t.message}</p>
+      <div class="body">
+        <p>{t.message}</p>
+        {#if t.action}
+          <button
+            class="btn btn-sm act"
+            type="button"
+            onclick={() => {
+              dismiss(t.id)
+              t.action.run()
+            }}
+          >
+            {#if t.action.icon}<i class="bi {t.action.icon}" aria-hidden="true"></i>{/if}{t.action.label}
+          </button>
+        {/if}
+      </div>
       <button class="btn btn-ghost btn-icon btn-sm" type="button" aria-label="Fechar aviso" onclick={() => dismiss(t.id)}>
         <i class="bi bi-x-lg" aria-hidden="true"></i>
       </button>
@@ -52,10 +66,19 @@
   .error .kind {
     color: var(--bad-ink);
   }
-  p {
+  .body {
+    display: grid;
+    justify-items: start;
+    gap: 10px;
     flex: 1;
+    min-width: 0;
+  }
+  p {
     padding-top: 1px;
     overflow-wrap: anywhere;
+  }
+  .btn.act {
+    margin-top: 0;
   }
   .btn {
     margin-top: -3px;

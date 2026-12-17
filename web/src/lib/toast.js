@@ -4,9 +4,9 @@ import { writable } from 'svelte/store'
 export const toasts = writable([])
 let seq = 0
 
-function push(kind, message, ms) {
+function push(kind, message, ms, action = null) {
   const id = ++seq
-  toasts.update((list) => [...list.slice(-3), { id, kind, message }])
+  toasts.update((list) => [...list.slice(-3), { id, kind, message, action }])
   setTimeout(() => dismiss(id), ms)
 }
 
@@ -17,4 +17,6 @@ export function dismiss(id) {
 export const toast = {
   error: (message) => push('error', message, 7000),
   info: (message) => push('info', message, 4000),
+  /** An info toast with one button: action = {label, icon, run}. Stays a little longer. */
+  action: (message, action) => push('info', message, 9000, action),
 }

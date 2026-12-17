@@ -57,9 +57,17 @@ export async function api(method, path, body) {
  * caller gets upload progress: onProgress(fraction 0..1).
  */
 export function uploadZip(file, onProgress) {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest()
-    xhr.open('POST', '/api/uploads')
+  return uploadForm('/api/uploads', file, onProgress).promise
+}
+
+/**
+ * uploadForm(url, file, onProgress) → {promise, abort}: POSTs file as the multipart field
+ * "file" with XHR (for progress), resolving to the parsed JSON reply.
+ */
+export function uploadForm(url, file, onProgress) {
+  const xhr = new XMLHttpRequest()
+  const promise = new Promise((resolve, reject) => {
+    xhr.open('POST', url)
     xhr.responseType = 'json'
     xhr.setRequestHeader('Accept', 'application/json')
     xhr.upload.onprogress = (e) => {
@@ -67,7 +75,7 @@ export function uploadZip(file, onProgress) {
     }
     xhr.onload = () => {
       const data = xhr.response
-      handleStatus(xhr.status, '/api/uploads')
+      handleStatus(xhr.status, url)
       if (xhr.status >= 200 && xhr.status < 300) {
         if (onProgress) onProgress(1)
         resolve(data)
@@ -81,4 +89,5 @@ export function uploadZip(file, onProgress) {
     form.append('file', file, file.name)
     xhr.send(form)
   })
+  return { promise, abort: () => xhr.abort() }
 }

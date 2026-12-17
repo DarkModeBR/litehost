@@ -115,6 +115,14 @@ func NewServer(cfg Config, st *store.Store, h *hub.Hub, up *uploads.Uploads, lim
 	priv("POST /api/bots/{id}/backups", s.startBackup)
 	priv("GET /api/bots/{id}/backups/{bid}/download", s.downloadBackup)
 	priv("DELETE /api/bots/{id}/backups/{bid}", s.deleteBackup)
+	priv("GET /api/bots/{id}/files", s.listFiles)
+	priv("DELETE /api/bots/{id}/files", s.deleteFile)
+	priv("GET /api/bots/{id}/files/content", s.readFile)
+	priv("PUT /api/bots/{id}/files/content", s.writeFile)
+	priv("POST /api/bots/{id}/files/mkdir", s.mkdirFile)
+	priv("POST /api/bots/{id}/files/rename", s.renameFile)
+	priv("GET /api/bots/{id}/files/download", s.downloadFile)
+	priv("POST /api/bots/{id}/files/upload", s.uploadFile)
 
 	priv("GET /api/ws", h.ServeBrowser) // the hub checks Origin itself (R15)
 	open("GET /api/agent/ws", h.ServeAgent)
@@ -173,7 +181,12 @@ func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 }
 
 func decodeBody(w http.ResponseWriter, r *http.Request, v any, optional bool) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
+	return decodeBodyLimit(w, r, v, optional, maxJSONBody)
+}
+
+// decodeBodyLimit is decodeBody with a body limit other than 1 MB.
+func decodeBodyLimit(w http.ResponseWriter, r *http.Request, v any, optional bool, limit int64) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
 		if optional && errors.Is(err, io.EOF) {
 			return true

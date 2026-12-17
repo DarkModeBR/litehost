@@ -13,6 +13,7 @@
   import BotVersions from '../components/BotVersions.svelte'
   import NodeMark from '../components/NodeMark.svelte'
   import BotBackups from '../components/BotBackups.svelte'
+  import BotFiles from '../components/BotFiles.svelte'
   import MoveDialog from '../components/MoveDialog.svelte'
   import { jobLabel, jobText } from '../lib/backups.js'
 
@@ -30,6 +31,7 @@
 
   const TABS = [
     { id: 'console', label: 'Console', icon: 'bi-terminal' },
+    { id: 'files', label: 'Arquivos', icon: 'bi-folder2-open' },
     { id: 'backups', label: 'Backups', icon: 'bi-shield-check' },
     { id: 'env', label: 'Variáveis', icon: 'bi-key' },
     { id: 'versions', label: 'Versões', icon: 'bi-clock-history' },
@@ -111,16 +113,20 @@
     }
   }
 
+  // Arquivos waits while a restore or move is changing the bot's files or machine.
+  const tabDisabled = (id) => id === 'files' && relocating
+
   function onTabKey(e) {
-    const i = TABS.findIndex((t) => t.id === tab)
+    const tabs = TABS.filter((t) => !tabDisabled(t.id))
+    const i = tabs.findIndex((t) => t.id === tab)
     let j = null
-    if (e.key === 'ArrowRight') j = (i + 1) % TABS.length
-    if (e.key === 'ArrowLeft') j = (i - 1 + TABS.length) % TABS.length
+    if (e.key === 'ArrowRight') j = (i + 1) % tabs.length
+    if (e.key === 'ArrowLeft') j = (i - 1 + tabs.length) % tabs.length
     if (e.key === 'Home') j = 0
-    if (e.key === 'End') j = TABS.length - 1
+    if (e.key === 'End') j = tabs.length - 1
     if (j === null) return
     e.preventDefault()
-    tab = TABS[j].id
+    tab = tabs[j].id
     document.getElementById(`tab-${tab}`)?.focus()
   }
 
@@ -259,6 +265,8 @@
           aria-selected={tab === t.id}
           aria-controls="panel-{t.id}"
           tabindex={tab === t.id ? 0 : -1}
+          disabled={tabDisabled(t.id)}
+          title={tabDisabled(t.id) ? 'Disponível quando a restauração ou a mudança de máquina terminar' : undefined}
           onclick={() => (tab = t.id)}
         >
           <i class="bi {t.icon}" aria-hidden="true"></i>{t.label}
@@ -270,7 +278,11 @@
     <div id="panel-console" class="tabpanel" role="tabpanel" aria-labelledby="tab-console" hidden={tab !== 'console'}>
       <Console botId={id} nodeId={bot.nodeId} status={raw} />
     </div>
-    {#if tab === 'env'}
+    {#if tab === 'files'}
+      <div id="panel-files" class="tabpanel" role="tabpanel" aria-labelledby="tab-files">
+        <BotFiles {bot} {offline} locked={relocating} {live} />
+      </div>
+    {:else if tab === 'env'}
       <div id="panel-env" class="tabpanel" role="tabpanel" aria-labelledby="tab-env">
         <BotEnv botId={id} locked={relocating} />
       </div>
@@ -480,6 +492,13 @@
   }
   .tabs button:hover {
     color: var(--text);
+  }
+  .tabs button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .tabs button:hover:disabled {
+    color: var(--muted);
   }
   .tabs button[aria-selected='true'] {
     border-color: var(--border-strong);

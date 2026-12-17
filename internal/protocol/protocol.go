@@ -55,6 +55,7 @@ const (
 	TypeBackupDelete   = "backup.delete"
 	TypeBackupConfirm  = "backup.confirm"
 	TypeRestoreConfirm = "restore.confirm"
+	TypeFS             = "bot.fs"
 )
 
 // agent → panel
@@ -71,7 +72,7 @@ func IsAgentCommand(typ string) bool {
 	switch typ {
 	case TypeDeploy, TypePreviewUpdate, TypeStart, TypeStop, TypeRestart, TypeDelete,
 		TypeRestore, TypeSetEnv, TypeSetConfig, TypeLogsSub, TypeLogsUnsub,
-		TypeMetricsSub, TypeMetricsUnsub, TypeTunnelOpen, TypeBackupDelete, TypeBackupConfirm, TypeRestoreConfirm:
+		TypeMetricsSub, TypeMetricsUnsub, TypeTunnelOpen, TypeBackupDelete, TypeBackupConfirm, TypeRestoreConfirm, TypeFS:
 		return true
 	}
 	return false
@@ -194,6 +195,73 @@ const RestoreSwappedPrefix = "Arquivos restaurados, mas "
 type RestoreConfirmReq struct {
 	BotID    string `json:"botId"`
 	TunnelID string `json:"tunnelId"`
+}
+
+// File manager (bot.fs and the file-get / file-put tunnels). Every path is relative to the
+// bot's app/ dir, with "/" separators; "" and "." name app/ itself.
+const (
+	FSOpList   = "list"
+	FSOpRead   = "read"
+	FSOpWrite  = "write"
+	FSOpMkdir  = "mkdir"
+	FSOpRename = "rename"
+	FSOpDelete = "delete"
+
+	// FSConflict is the whole error text of a write whose ExpectMtime is not the file's
+	// current mtime (the file changed, or vanished, since the editor opened it).
+	FSConflict = "conflict"
+
+	MaxFSList  = 5000      // entries a list returns at most (Truncated past that)
+	MaxFSRead  = 1 << 20   // bytes a read returns / a write accepts (the editor's limit)
+	MaxFilePut = 100 << 20 // bytes a file-put accepts
+)
+
+// FSReq is a bot.fs command. Op is one of the FSOp* values; NewPath is rename's target;
+// Content and ExpectMtime are write's: ExpectMtime is the mtime (unix ms) the file had when
+// it was read, or 0 to create a file that must not exist yet.
+type FSReq struct {
+	BotID       string `json:"botId"`
+	Op          string `json:"op"`
+	Path        string `json:"path"`
+	NewPath     string `json:"newPath,omitempty"`
+	Content     string `json:"content,omitempty"`
+	ExpectMtime int64  `json:"expectMtime,omitempty"`
+}
+
+// FSEntry is one item of a directory listing. Mtime is unix ms. Link marks a symlink: Dir
+// and Size then describe its target when it resolves inside app/, else they are zero.
+type FSEntry struct {
+	Name  string `json:"name"`
+	Dir   bool   `json:"dir"`
+	Size  int64  `json:"size"`
+	Mtime int64  `json:"mtime"`
+	Link  bool   `json:"link"`
+}
+
+// FSListResp is the reply to list: dirs first, then by name.
+type FSListResp struct {
+	Entries   []FSEntry `json:"entries"`
+	Truncated bool      `json:"truncated"`
+}
+
+// FSReadResp is the reply to read (text files up to MaxFSRead, valid UTF-8).
+type FSReadResp struct {
+	Content string `json:"content"`
+	Mtime   int64  `json:"mtime"`
+	Size    int64  `json:"size"`
+}
+
+// FSWriteResp is the reply to write: the file's new mtime (unix ms).
+type FSWriteResp struct {
+	Mtime int64 `json:"mtime"`
+}
+
+// FileArgs are the args of TunnelFileGet / TunnelFilePut: the file, relative to app/.
+// file-get sends an 8-byte big-endian size, then exactly that many bytes. file-put
+// receives the file as tunnel chunks (tunnel.NewChunkWriter) and closes normally only once
+// the file is in place.
+type FileArgs struct {
+	Path string `json:"path"`
 }
 
 type BotRef struct {

@@ -98,6 +98,7 @@ type Client struct {
 	tunSem  chan struct{}            // bounds concurrent tunnels
 
 	restores restoreTracker // outcomes of restore tunnels, for restore.confirm
+	files    *Deployer      // serves bot.fs (ServeFiles); guarded by mu
 }
 
 // baseURL validates PanelURL (https only; plain http only for loopback) and returns it without a trailing slash.
@@ -457,6 +458,8 @@ func (c *Client) handle(s *session, env protocol.Envelope) (any, error) {
 		return c.handleBackupCmd(s.ctx, env)
 	case protocol.TypeRestoreConfirm:
 		return c.handleRestoreConfirm(s.ctx, env)
+	case protocol.TypeFS:
+		return c.handleFS(s.ctx, env)
 	}
 	ctx := s.ctx
 	ops := c.Ops

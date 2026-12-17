@@ -54,6 +54,10 @@ type Deployer struct {
 	// fallback through it instead of the atomic exchange.
 	rename       func(oldpath, newpath string) error
 	archiveVisit func(rel string) // test hook: called before Archive handles each walked path
+	// chownFile gives a path the file manager created to the bot's user (test hook; defaults
+	// to Lchown through the os.Root with the uid/gid of lh-<id>).
+	chownFile  func(root *os.Root, name, botID string) error
+	maxFilePut int64 // test hook: file-put limit (0 = protocol.MaxFilePut)
 }
 
 // initLocked creates the maps; called with d.mu held.
