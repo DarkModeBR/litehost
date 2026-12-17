@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"litehost/internal/protocol"
 	"litehost/internal/zipx"
@@ -19,9 +21,20 @@ type RestoreArgs = protocol.RestoreArgs
 // restoreLimits bound a backup zip: a bot's whole app/ with its data, not an upload.
 var restoreLimits = zipx.Limits{MaxFiles: 200_000, MaxTotalBytes: 32 << 30}
 
+const (
+	// restoreSpoolMax bounds the zip a restore tunnel may send (the unpacked limit plus
+	// room for the zip's own headers).
+	restoreSpoolMax = int64(32<<30) + 64<<20
+	// spoolReserve is the free space a spooled restore always leaves to the bots.
+	spoolReserve = 256 << 20
+	// spoolCheckEvery is how often (in bytes written) the spool re-checks free space.
+	spoolCheckEvery = 8 << 20
+)
+
 var (
-	errRestoreSpec = errors.New("Faltam os dados do bot para restaurá-lo nesta máquina.")
-	errRestoreDisk = errors.New("Espaço em disco insuficiente para restaurar o backup.")
+	errRestoreTooBig = errors.New("O backup excede o tamanho máximo que pode ser restaurado.")
+	errRestoreSpec   = errors.New("Faltam os dados do bot para restaurá-lo nesta máquina.")
+	errRestoreDisk   = errors.New("Espaço em disco insuficiente para restaurar o backup.")
 )
 
 const (
@@ -86,12 +99,16 @@ func (d *Deployer) RestoreFrom(ctx context.Context, botID, zipPath string, a Res
 	// abort reports a failure before the swap: an existing bot is left as it was; a bot
 	// being created is recorded as a failed install, like a failed deploy "create".
 	stopped := false
+	wasFailed := d.State.InstallFailed(botID)
 	abort := func(err error) error {
 		if a.Create {
 			return d.failInstall(botID, err)
 		}
 		err = fmt.Errorf("Falha ao restaurar o backup; o bot foi mantido como estava: %w", err)
 		if stopped {
+			if serr := d.State.SetInstallFailed(botID, wasFailed); serr != nil {
+				slog.Warn("falha ao gravar o estado do bot", "bot", botID, "error", serr.Error())
+			}
 			return d.resume(spec, err)
 		}
 		return err
@@ -124,7 +141,7 @@ func (d *Deployer) RestoreFrom(ctx context.Context, botID, zipPath string, a Res
 	if err := os.Chmod(staging, 0o700); err != nil {
 		return abort(err)
 	}
-	written, err := zipx.ExtractTo(l, staging, nil)
+	written, err := zipx.ExtractToKeepExec(l, staging, nil)
 	if err != nil {
 		return abort(err)
 	}
@@ -139,29 +156,26 @@ func (d *Deployer) RestoreFrom(ctx context.Context, botID, zipPath string, a Res
 		return abort(err)
 	}
 	stopped = true
-
-	ren := d.renameFn()
-	app := d.Lay.AppDir(botID)
-	aside := filepath.Join(botDir, restoreAsidePrefix+strings.TrimPrefix(filepath.Base(staging), restoreStagingPrefix))
-	hasOld := false
-	if _, err := os.Lstat(app); err == nil {
-		if err := ren(app, aside); err != nil {
-			return abort(err)
-		}
-		hasOld = true
+	// From the swap until installAndStart's chown and install, app/ holds root-owned,
+	// uninstalled files: if the agent dies in between, the bot must come back as
+	// install_failed, never as a stopped bot that "Ligar" would start (M2).
+	if err := d.State.SetInstallFailed(botID, true); err != nil {
+		return abort(err)
 	}
-	if err := ren(staging, app); err != nil {
-		if hasOld {
-			if rerr := ren(aside, app); rerr != nil {
-				keepStaging = true
-				return d.failInstall(botID, fmt.Errorf("falha ao restaurar o backup e ao recolocar a versão anterior: %v; %v", err, rerr))
-			}
+
+	aside := filepath.Join(botDir, restoreAsidePrefix+strings.TrimPrefix(filepath.Base(staging), restoreStagingPrefix))
+	old, err := d.swapIn(staging, d.Lay.AppDir(botID), aside)
+	if err != nil {
+		var broken *swapBrokenError
+		if errors.As(err, &broken) {
+			keepStaging = true // RepairRestores puts the old app back at the next start
+			return d.failInstall(botID, err)
 		}
 		return abort(err)
 	}
-	keepStaging = true // it is app/ now
-	if hasOld {
-		if err := os.RemoveAll(aside); err != nil {
+	keepStaging = true // staging is app/ now, or (after an exchange) holds the old app
+	if old != "" {
+		if err := os.RemoveAll(old); err != nil {
 			slog.Warn("falha ao apagar a pasta antiga do bot", "bot", botID, "error", err.Error())
 		}
 	}
@@ -200,6 +214,104 @@ func (d *Deployer) RestoreFrom(ctx context.Context, botID, zipPath string, a Res
 		return d.failInstall(botID, err)
 	}
 	return d.installAndStart(ctx, spec)
+}
+
+var errExchangeUnsupported = errors.New("troca atômica de pastas não suportada")
+
+// swapBrokenError means the swap failed half-way and putting the old app back failed too:
+// app/ is missing and the old app is in the aside dir (RepairRestores moves it back).
+type swapBrokenError struct{ err, rerr error }
+
+func (e *swapBrokenError) Error() string {
+	return fmt.Sprintf("falha ao restaurar o backup e ao recolocar a versão anterior: %v; %v", e.err, e.rerr)
+}
+
+// swapIn puts staging in place of app and returns the path now holding the old app ("" when
+// there was none), for the caller to remove. On Linux it is one atomic renameat2 exchange
+// (staging then holds the old app); elsewhere, or when the test hook d.rename is set, it is
+// app → aside then staging → app, undone if the second rename fails. A crash between those
+// two renames leaves app/ missing and the old app in aside; RepairRestores fixes that.
+func (d *Deployer) swapIn(staging, app, aside string) (string, error) {
+	if _, err := os.Lstat(app); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		return "", d.renameFn()(staging, app)
+	}
+	if d.rename == nil {
+		err := exchangeDirs(staging, app)
+		if err == nil {
+			return staging, nil
+		}
+		if !errors.Is(err, errExchangeUnsupported) {
+			return "", err
+		}
+	}
+	ren := d.renameFn()
+	if err := ren(app, aside); err != nil {
+		return "", err
+	}
+	if err := ren(staging, app); err != nil {
+		if rerr := ren(aside, app); rerr != nil {
+			return "", &swapBrokenError{err, rerr}
+		}
+		return "", err
+	}
+	return aside, nil
+}
+
+// RepairRestores finishes, at agent start, what an interrupted RestoreFrom left in bot dirs.
+// If app/ is missing and a set-aside old app (app.old-*) exists, the swap was cut half-way:
+// the old app is renamed back (the newest one if there are several). Only once app/ exists
+// are staging dirs, set-aside dirs and the staged manifest removed; a dir that may be the
+// only copy of a bot's files is never deleted.
+func (d *Deployer) RepairRestores() {
+	bots := filepath.Join(d.Lay.DataRoot, "bots")
+	ents, err := os.ReadDir(bots)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		if !e.IsDir() || !protocol.ValidBotID(e.Name()) {
+			continue
+		}
+		id := e.Name()
+		app := d.Lay.AppDir(id)
+		if _, err := os.Lstat(app); errors.Is(err, os.ErrNotExist) {
+			if old := newestDir(d.Lay.BotDir(id), restoreAsidePrefix); old != "" {
+				if err := os.Rename(old, app); err != nil {
+					slog.Error("falha ao recolocar a pasta do bot após uma restauração interrompida", "bot", id, "error", err.Error())
+					continue
+				}
+				slog.Warn("restauração interrompida desfeita: versão anterior recolocada", "bot", id)
+			}
+		}
+		if fi, err := os.Lstat(app); err == nil && fi.IsDir() {
+			d.removeRestoreLeftovers(id)
+		}
+	}
+}
+
+// newestDir returns the most recently modified dir in parent whose name has prefix, or "".
+func newestDir(parent, prefix string) string {
+	ents, err := os.ReadDir(parent)
+	if err != nil {
+		return ""
+	}
+	best, bestT := "", int64(0)
+	for _, e := range ents {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if t := fi.ModTime().UnixNano(); best == "" || t > bestT {
+			best, bestT = filepath.Join(parent, e.Name()), t
+		}
+	}
+	return best
 }
 
 // restoreSpec validates a's bot data against this machine and returns the spec to use.
@@ -263,18 +375,20 @@ func (d *Deployer) setupBot(spec protocol.BotSpec, env map[string]string) error 
 	return d.Sys.DaemonReload()
 }
 
-// removeRestoreLeftovers removes what an interrupted restore left in the bot dir: staging
-// dirs always, and the set-aside old app only when app/ itself is in place.
+// removeRestoreLeftovers removes what an interrupted restore left in the bot dir (staging
+// dirs, set-aside old apps, the staged manifest), but only when app/ itself is in place.
 func (d *Deployer) removeRestoreLeftovers(id string) {
 	botDir := d.Lay.BotDir(id)
 	ents, err := os.ReadDir(botDir)
 	if err != nil {
 		return
 	}
-	_, appErr := os.Lstat(d.Lay.AppDir(id))
+	if fi, err := os.Lstat(d.Lay.AppDir(id)); err != nil || !fi.IsDir() {
+		return // a leftover may be the only copy of the bot's files: RepairRestores decides
+	}
 	for _, e := range ents {
 		n := e.Name()
-		if strings.HasPrefix(n, restoreStagingPrefix) || (appErr == nil && strings.HasPrefix(n, restoreAsidePrefix)) {
+		if strings.HasPrefix(n, restoreStagingPrefix) || strings.HasPrefix(n, restoreAsidePrefix) {
 			_ = os.RemoveAll(filepath.Join(botDir, n))
 		}
 	}
@@ -305,4 +419,62 @@ func restoredManifest(dir string, written []string) (Manifest, error) {
 		return nil, err
 	}
 	return m, nil
+}
+
+// spoolRestore copies a restore zip from r into a new file in the agent's tmp dir and
+// returns its path; the caller removes it. It refuses more than max bytes and stops as soon
+// as the filesystem would keep less than spoolReserve free, so a restore never fills the disk
+// the bots run on. On error nothing is left behind.
+func (d *Deployer) spoolRestore(r io.Reader, max int64) (path string, err error) {
+	tmp, err := d.tmpDir()
+	if err != nil {
+		return "", err
+	}
+	if free, err := d.free(tmp); err != nil || free < spoolReserve {
+		return "", errRestoreDisk
+	}
+	f, err := os.CreateTemp(tmp, "restore-*.zip")
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	defer func() {
+		if err != nil {
+			_ = os.Remove(name)
+		}
+	}()
+	w := &spoolWriter{f: f, d: d, dir: tmp}
+	n, err := io.Copy(w, io.LimitReader(r, max+1))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	switch {
+	case err != nil && (errors.Is(err, errRestoreDisk) || errors.Is(err, syscall.ENOSPC)):
+		return "", errRestoreDisk
+	case err != nil:
+		return "", err
+	case n > max:
+		return "", errRestoreTooBig
+	}
+	return name, nil
+}
+
+// spoolWriter writes to f and re-checks the free space every spoolCheckEvery bytes.
+type spoolWriter struct {
+	f     *os.File
+	d     *Deployer
+	dir   string
+	since int64
+}
+
+func (w *spoolWriter) Write(p []byte) (int, error) {
+	if w.since >= spoolCheckEvery {
+		w.since = 0
+		if free, err := w.d.free(w.dir); err != nil || free < spoolReserve {
+			return 0, errRestoreDisk
+		}
+	}
+	n, err := w.f.Write(p)
+	w.since += int64(n)
+	return n, err
 }

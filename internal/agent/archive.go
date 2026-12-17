@@ -42,20 +42,43 @@ func (d *Deployer) free(path string) (uint64, error) {
 	return diskFree(path)
 }
 
-// isSQLiteSidecar reports whether name is a SQLite journal/WAL/shared-memory file. They are
-// never archived: the database itself is copied as a consistent snapshot.
-func isSQLiteSidecar(name string) bool {
-	return strings.HasSuffix(name, "-wal") || strings.HasSuffix(name, "-shm") || strings.HasSuffix(name, "-journal")
+// sqliteSidecarSuffixes name SQLite's journal, WAL and shared-memory files.
+var sqliteSidecarSuffixes = []string{"-wal", "-shm", "-journal"}
+
+// isSQLiteSidecar reports whether rel is the journal/WAL/shared-memory file of a SQLite
+// database: its name ends in -wal, -shm or -journal and, without that suffix, names a sibling
+// regular file with the SQLite header. Such files are never archived (the database itself is
+// copied as a consistent snapshot); any other file with those suffixes is the bot's data.
+func isSQLiteSidecar(root *os.Root, rel string) bool {
+	for _, suf := range sqliteSidecarSuffixes {
+		base, ok := strings.CutSuffix(rel, suf)
+		if !ok || base == "" {
+			continue
+		}
+		fi, err := root.Lstat(base)
+		if err != nil || !fi.Mode().IsRegular() {
+			return false
+		}
+		f, err := root.Open(base)
+		if err != nil {
+			return false
+		}
+		defer f.Close()
+		return hasSQLiteHeader(f)
+	}
+	return false
 }
 
 // Archive writes a zip of the bot's app/ to w, streaming: every regular file except the
 // ignored paths (zipx.IsIgnored), SQLite sidecars (-wal, -shm, -journal) and app/.litehost,
-// plus .litehost/manifest.json (the current manifest). SQLite databases (found by their
+// plus .litehost/manifest.json (the current manifest). Sidecars are only skipped next to a
+// database (see isSQLiteSidecar). SQLite databases (found by their
 // header) are archived as a VACUUM INTO snapshot made in <DataRoot>/tmp, so a bot writing to
 // its database while it runs still yields a consistent copy; if a snapshot fails, the archive
 // fails (never a raw copy). Symlinks and other non-regular files are skipped, never followed.
 // It holds the bot's lock, so no deploy, restore or delete changes app/ meanwhile. On error
-// the zip written so far is incomplete and must be discarded.
+// the zip written so far is incomplete and must be discarded. Paths the bot removes while
+// the walk is under way are skipped.
 func (d *Deployer) Archive(ctx context.Context, botID string, w io.Writer) error {
 	unlock, err := d.begin(botID)
 	if err != nil {
@@ -85,6 +108,9 @@ func (d *Deployer) Archive(ctx context.Context, botID string, w io.Writer) error
 	}
 	a := &archiver{d: d, ctx: ctx, zw: zip.NewWriter(w), root: root, app: app, realApp: realApp}
 	err = filepath.WalkDir(app, func(p string, de fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil // removed by the bot while walking (a cache or temp dir)
+		}
 		if err != nil {
 			return err
 		}
@@ -98,6 +124,9 @@ func (d *Deployer) Archive(ctx context.Context, botID string, w io.Writer) error
 		if rel == "." {
 			return nil
 		}
+		if d.archiveVisit != nil {
+			d.archiveVisit(rel)
+		}
 		slash := filepath.ToSlash(rel)
 		if zipx.IsIgnored(slash) || slash == archiveMetaDir || strings.HasPrefix(slash, archiveMetaDir+"/") {
 			if de.IsDir() {
@@ -105,7 +134,7 @@ func (d *Deployer) Archive(ctx context.Context, botID string, w io.Writer) error
 			}
 			return nil
 		}
-		if !de.Type().IsRegular() || isSQLiteSidecar(de.Name()) {
+		if !de.Type().IsRegular() || isSQLiteSidecar(root, rel) {
 			return nil // dirs are implied by their files; links and devices are never archived
 		}
 		return a.add(rel, slash)

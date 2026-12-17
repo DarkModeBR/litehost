@@ -98,9 +98,6 @@ func TestArchiveSkipsIgnoredAndWal(t *testing.T) {
 		"node_modules/x/index.js": "dep",
 		"sub/.venv/lib.py":        "dep",
 		"sub/keep.txt":            "data",
-		"data.db-wal":             "wal",
-		"data.db-shm":             "shm",
-		"old.db-journal":          "journal",
 		".litehost/manifest.json": `{"planted":"x"}`,
 		".litehost/other":         "planted",
 		"Thumbs.db":               "junk",
@@ -283,5 +280,56 @@ func TestArchiveSnapshotFailureFailsArchive(t *testing.T) {
 	}
 	if ents, _ := os.ReadDir(filepath.Join(e.lay.DataRoot, "tmp")); len(ents) != 0 {
 		t.Fatalf("tmp leftovers: %v", ents)
+	}
+}
+
+// sqliteFile creates a small SQLite database at the app path rel.
+func sqliteFile(t *testing.T, e *depEnv, rel string) {
+	t.Helper()
+	p := filepath.Join(e.lay.AppDir(tid), filepath.FromSlash(rel))
+	os.MkdirAll(filepath.Dir(p), 0o755)
+	db := openTestDB(t, p, false)
+	if _, err := db.Exec(`CREATE TABLE t(v TEXT); INSERT INTO t VALUES ('x')`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+}
+
+func TestArchiveSkipsSidecarsOnlyBesideSQLite(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	create(t, e, true)
+	sqliteFile(t, e, "data.db")
+	sqliteFile(t, e, "sub/old.db")
+	writeApp(t, e, map[string]string{
+		"data.db-wal":        "wal",
+		"data.db-shm":        "shm",
+		"sub/old.db-journal": "",          // empty: not a hot journal
+		"trade-journal":      "user data", // no sibling "trade"
+		"notes.txt":          "plain text",
+		"notes.txt-wal":      "user data", // sibling is not a database
+		"audit-shm":          "user data",
+	})
+	got := archiveZip(t, e)
+	want := []string{".litehost/manifest.json", "audit-shm", "data.db", "index.js", "notes.txt", "notes.txt-wal",
+		"package.json", "sub/old.db", "trade-journal"}
+	if n := names(got); !equalStrings(n, want) {
+		t.Fatalf("entries = %v, want %v", n, want)
+	}
+}
+
+func TestArchiveToleratesVanishingPaths(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	create(t, e, true)
+	writeApp(t, e, map[string]string{"a.txt": "a", "cache/tmp1": "x", "cache/deep/tmp2": "y", "z.txt": "z"})
+	e.d.archiveVisit = func(rel string) {
+		if rel == "a.txt" { // the bot removes its cache dir while the walk is under way
+			os.RemoveAll(filepath.Join(e.lay.AppDir(tid), "cache"))
+			os.Remove(filepath.Join(e.lay.AppDir(tid), "z.txt"))
+		}
+	}
+	got := archiveZip(t, e)
+	want := []string{".litehost/manifest.json", "a.txt", "index.js", "package.json"}
+	if n := names(got); !equalStrings(n, want) {
+		t.Fatalf("entries = %v, want %v", n, want)
 	}
 }

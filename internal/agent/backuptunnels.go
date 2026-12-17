@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"syscall"
 
 	"github.com/coder/websocket"
 
@@ -21,14 +20,15 @@ var errPeerClosed = errors.New("o painel encerrou o túnel")
 
 // ServeBackups wires the backup engine into the client: the archive, restore, store-put and
 // store-get tunnel kinds, and the backup.delete / backup.confirm commands. Call it before Run:
-// it also removes what a previous run left half-done (snapshots, spooled zips, partial
-// backups), since nothing can be in flight yet.
+// it also repairs or removes what a previous run left half-done (interrupted restores,
+// snapshots, spooled zips, partial backups), since nothing can be in flight yet.
 func (c *Client) ServeBackups(d *Deployer, s *BackupStore) {
 	c.Store = s
 	if err := os.RemoveAll(filepath.Join(d.Lay.DataRoot, "tmp")); err != nil {
 		slog.Warn("falha ao limpar a pasta temporária do agente", "error", err.Error())
 	}
 	s.removeParts()
+	d.RepairRestores()
 	c.HandleTunnel(protocol.TunnelArchive, func(ctx context.Context, req protocol.TunnelOpenReq, conn *websocket.Conn) error {
 		ctx = watchPeer(ctx, conn)
 		return peerCause(ctx, d.Archive(ctx, req.BotID, tunnel.NewWriter(ctx, conn)))
@@ -72,26 +72,11 @@ func (c *Client) restoreTunnel(ctx context.Context, d *Deployer, req protocol.Tu
 	if len(req.Args) > 0 && json.Unmarshal(req.Args, &a) != nil {
 		return errBadRequest
 	}
-	tmp, err := d.tmpDir()
+	name, err := d.spoolRestore(tunnel.NewReader(ctx, conn), restoreSpoolMax)
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(tmp, "restore-*.zip")
-	if err != nil {
-		return err
-	}
-	name := f.Name()
 	defer os.Remove(name)
-	_, err = io.Copy(f, tunnel.NewReader(ctx, conn))
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		if errors.Is(err, syscall.ENOSPC) {
-			return errRestoreDisk
-		}
-		return err
-	}
 	if err := d.RestoreFrom(ctx, req.BotID, name, a); err != nil {
 		c.reportFailure(d, req.BotID, err)
 		return err

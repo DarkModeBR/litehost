@@ -278,3 +278,174 @@ func TestRestoreFromWithoutManifestTreatsFilesAsCode(t *testing.T) {
 		t.Fatalf("manifest = %v", m)
 	}
 }
+
+func TestRestoreFromMarksInstallFailedDuringSwap(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	create(t, e, true)
+	backup := archiveFile(t, e)
+	var during []bool
+	e.d.rename = func(oldp, newp string) error {
+		during = append(during, e.d.State.InstallFailed(tid))
+		return os.Rename(oldp, newp)
+	}
+	if err := e.d.RestoreFrom(context.Background(), tid, backup, RestoreArgs{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(during) == 0 {
+		t.Fatal("swap not observed")
+	}
+	for _, v := range during {
+		if !v {
+			t.Fatal("bot not marked install_failed while app/ was being swapped")
+		}
+	}
+	if e.d.State.InstallFailed(tid) {
+		t.Fatal("still install_failed after a successful restore")
+	}
+
+	// A pre-swap abort puts the previous value back, also when it was already failed.
+	e.d.State.SetInstallFailed(tid, true)
+	e.d.rename = func(oldp, newp string) error { return errors.New("rename falhou") }
+	if err := e.d.RestoreFrom(context.Background(), tid, backup, RestoreArgs{}); err == nil {
+		t.Fatal("restore succeeded")
+	}
+	if !e.d.State.InstallFailed(tid) {
+		t.Fatal("previous install_failed lost")
+	}
+}
+
+func TestRestoreFromInterruptedSwapIsRepaired(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	create(t, e, true)
+	writeApp(t, e, map[string]string{"data.json": "precious"})
+	z := mkZip(t, map[string]string{"index.js": "v9"})
+	// The first rename (app → app.old-*) works, then every rename fails: app/ is gone, as
+	// after a crash between the two renames.
+	n := 0
+	e.d.rename = func(oldp, newp string) error {
+		n++
+		if n == 1 {
+			return os.Rename(oldp, newp)
+		}
+		return errors.New("crash")
+	}
+	if err := e.d.RestoreFrom(context.Background(), tid, z, RestoreArgs{}); err == nil {
+		t.Fatal("restore succeeded")
+	}
+	if _, err := os.Lstat(e.lay.AppDir(tid)); !os.IsNotExist(err) {
+		t.Fatalf("setup: app/ should be missing: %v", err)
+	}
+	e.d.rename = nil
+	e.d.RepairRestores()
+	if got := rd(t, filepath.Join(e.lay.AppDir(tid), "data.json")); got != "precious" {
+		t.Fatalf("data.json = %q", got)
+	}
+	if rd(t, filepath.Join(e.lay.AppDir(tid), "index.js")) != "v1" {
+		t.Fatal("old app not back")
+	}
+	if l := botDirLeftovers(t, e); len(l) != 0 {
+		t.Fatalf("leftovers: %v", l)
+	}
+}
+
+func TestRepairRestores(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	bots := filepath.Join(e.lay.DataRoot, "bots")
+	mk := func(p, content string) {
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte(content), 0o600)
+	}
+	// a: app/ missing, the set-aside old app is the only copy → renamed back.
+	mk(filepath.Join(bots, "aaaa1111", "app.old-1", "data.json"), "old")
+	mk(filepath.Join(bots, "aaaa1111", "app.restore-1", "data.json"), "new-half")
+	// b: app/ present → staging, aside and the staged manifest are removed.
+	mk(filepath.Join(bots, "bbbb2222", "app", "data.json"), "current")
+	mk(filepath.Join(bots, "bbbb2222", "app.old-2", "data.json"), "old")
+	mk(filepath.Join(bots, "bbbb2222", "app.restore-2", "data.json"), "staged")
+	mk(filepath.Join(bots, "bbbb2222", ".manifest-restore.json"), "{}")
+	// c: app/ missing and only a staging dir → nothing is deleted.
+	mk(filepath.Join(bots, "cccc3333", "app.restore-3", "data.json"), "only copy")
+	// not a bot dir → untouched
+	mk(filepath.Join(bots, "README", "app.old-1", "x"), "x")
+
+	e.d.RepairRestores()
+
+	if b, _ := os.ReadFile(filepath.Join(bots, "aaaa1111", "app", "data.json")); string(b) != "old" {
+		t.Fatalf("a: app = %q", b)
+	}
+	for _, gone := range []string{"aaaa1111/app.old-1", "aaaa1111/app.restore-1", "bbbb2222/app.old-2",
+		"bbbb2222/app.restore-2", "bbbb2222/.manifest-restore.json"} {
+		if _, err := os.Lstat(filepath.Join(bots, filepath.FromSlash(gone))); !os.IsNotExist(err) {
+			t.Errorf("%s kept: %v", gone, err)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(bots, "bbbb2222", "app", "data.json")); string(b) != "current" {
+		t.Fatalf("b: app = %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(bots, "cccc3333", "app.restore-3", "data.json")); string(b) != "only copy" {
+		t.Fatalf("c: only copy removed: %q", b)
+	}
+	if _, err := os.Lstat(filepath.Join(bots, "README", "app.old-1")); err != nil {
+		t.Fatal("non-bot dir touched")
+	}
+}
+
+func TestRestoreKeepsExecutableBit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no unix permission bits on Windows")
+	}
+	e := newDep(t, newRunning(), nil)
+	create(t, e, true)
+	script := filepath.Join(e.lay.AppDir(tid), "start.sh")
+	os.WriteFile(script, []byte("#!/bin/sh\necho hi\n"), 0o755)
+	os.Chmod(script, 0o755)
+	backup := archiveFile(t, e)
+	os.Chmod(script, 0o644)
+	if err := e.d.RestoreFrom(context.Background(), tid, backup, RestoreArgs{}); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(script)
+	if err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("start.sh: %v %v", fi.Mode(), err)
+	}
+	if fi, _ := os.Stat(filepath.Join(e.lay.AppDir(tid), "index.js")); fi.Mode().Perm() != 0o644 {
+		t.Fatalf("index.js: %v", fi.Mode())
+	}
+}
+
+func TestRestoreSpoolBounded(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	tmp := filepath.Join(e.lay.DataRoot, "tmp")
+	e.d.freeBytes = func(string) (uint64, error) { return 1 << 40, nil }
+	p, err := e.d.spoolRestore(strings.NewReader("zip-bytes"), 100)
+	if err != nil || rd(t, p) != "zip-bytes" {
+		t.Fatalf("spool: %v", err)
+	}
+	os.Remove(p)
+
+	_, err = e.d.spoolRestore(strings.NewReader(strings.Repeat("x", 101)), 100)
+	if err == nil || err.Error() != "O backup excede o tamanho máximo que pode ser restaurado." {
+		t.Fatalf("over max: %v", err)
+	}
+	e.d.freeBytes = func(string) (uint64, error) { return spoolReserve - 1, nil }
+	_, err = e.d.spoolRestore(strings.NewReader("zip"), 100)
+	if err != errRestoreDisk {
+		t.Fatalf("no disk before: %v", err)
+	}
+	// The disk fills up while the zip arrives.
+	calls := 0
+	e.d.freeBytes = func(string) (uint64, error) {
+		calls++
+		if calls > 2 {
+			return 0, nil
+		}
+		return 1 << 40, nil
+	}
+	_, err = e.d.spoolRestore(strings.NewReader(strings.Repeat("x", 3*spoolCheckEvery)), 1<<40)
+	if err != errRestoreDisk {
+		t.Fatalf("no disk during: %v", err)
+	}
+	if ents, _ := os.ReadDir(tmp); len(ents) != 0 {
+		t.Fatalf("spool leftovers: %v", ents)
+	}
+}

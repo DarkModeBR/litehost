@@ -50,7 +50,10 @@ type Deployer struct {
 	// freeBytes reports the free bytes of the filesystem holding a path (test hook;
 	// defaults to statfs on Linux, unlimited elsewhere).
 	freeBytes func(path string) (uint64, error)
-	rename    func(oldpath, newpath string) error // test hook (RestoreFrom's swap); defaults to os.Rename
+	// rename is a test hook for RestoreFrom's swap: when set, the swap uses the two-rename
+	// fallback through it instead of the atomic exchange.
+	rename       func(oldpath, newpath string) error
+	archiveVisit func(rel string) // test hook: called before Archive handles each walked path
 }
 
 // initLocked creates the maps; called with d.mu held.

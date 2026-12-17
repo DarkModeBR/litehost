@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"testing"
 )
@@ -252,5 +253,46 @@ func TestExtractDoesNotFollowSymlinks(t *testing.T) {
 	}
 	if ents, _ := os.ReadDir(outsideDir); len(ents) != 0 {
 		t.Fatalf("files created outside dest: %v", ents)
+	}
+}
+
+// withMode adds a file entry with the given permission bits.
+func withMode(name, content string, mode os.FileMode) zopt {
+	return func(w *zip.Writer) {
+		h := &zip.FileHeader{Name: name, Method: zip.Deflate}
+		h.SetMode(mode)
+		f, _ := w.CreateHeader(h)
+		f.Write([]byte(content))
+	}
+}
+
+func TestExtractKeepExec(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no unix permission bits on Windows")
+	}
+	r := makeZip(t, nil, withMode("run.sh", "#!/bin/sh", 0o750), withMode("data.txt", "d", 0o666), withMode("ro.txt", "r", 0o400))
+	l, err := inspect(t, r, DefaultLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keep := t.TempDir()
+	if _, err := ExtractToKeepExec(l, keep, nil); err != nil {
+		t.Fatal(err)
+	}
+	plain := t.TempDir()
+	if _, err := ExtractTo(l, plain, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		dir, name string
+		want      os.FileMode
+	}{
+		{keep, "run.sh", 0o754}, {keep, "data.txt", 0o644}, {keep, "ro.txt", 0o644},
+		{plain, "run.sh", 0o644}, {plain, "data.txt", 0o644},
+	} {
+		fi, err := os.Stat(filepath.Join(c.dir, c.name))
+		if err != nil || fi.Mode().Perm() != c.want {
+			t.Errorf("%s in %s: %v %v, want %v", c.name, c.dir, fi.Mode(), err, c.want)
+		}
 	}
 }

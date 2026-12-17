@@ -207,6 +207,17 @@ func (l *Listing) ReadFile(path string, max int64) ([]byte, error) {
 // removed and replaced by a regular file (never written through); a symlinked
 // directory that leads outside dest makes ExtractTo return an error.
 func ExtractTo(l *Listing, dest string, only func(path string) bool) (written []string, err error) {
+	return extractAll(l, dest, only, false)
+}
+
+// ExtractToKeepExec is ExtractTo for archives the agent made itself (backups): files keep
+// the execute bits recorded in the zip (mode 0644 plus the entry's x bits), so scripts and
+// binaries still run after a restore. Uploads use ExtractTo, which always writes 0644.
+func ExtractToKeepExec(l *Listing, dest string, only func(path string) bool) (written []string, err error) {
+	return extractAll(l, dest, only, true)
+}
+
+func extractAll(l *Listing, dest string, only func(path string) bool, keepExec bool) (written []string, err error) {
 	root, err := os.OpenRoot(dest)
 	if err != nil {
 		return nil, err
@@ -218,6 +229,11 @@ func ExtractTo(l *Listing, dest string, only func(path string) bool) (written []
 		}
 		if err := extractOne(root, e); err != nil {
 			return written, err
+		}
+		if x := e.file.Mode().Perm() & 0o111; keepExec && x != 0 {
+			if err := root.Chmod(filepath.FromSlash(e.Path), 0o644|x); err != nil {
+				return written, err
+			}
 		}
 		written = append(written, e.Path)
 	}
