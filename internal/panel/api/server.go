@@ -147,6 +147,10 @@ func setJSONHeaders(w http.ResponseWriter) {
 	h.Set("X-Content-Type-Options", "nosniff")
 }
 
+// downloadCSP goes on every file the panel serves for download: should a browser ever render
+// one (a bot-planted .html or .svg), it runs in a sandbox with nothing allowed.
+const downloadCSP = "sandbox; default-src 'none'"
+
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	b, err := json.Marshal(v)
 	if err != nil {

@@ -5,10 +5,10 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -21,13 +21,15 @@ import (
 	"litehost/internal/tunnel"
 )
 
-// fsEnv is a deployed bot whose file ops record the paths they give to the bot's user.
+// fsEnv is a deployed bot whose file ops record, by open handle, what they give to the bot's
+// user. chownErr makes that step fail.
 type fsEnv struct {
 	*depEnv
 	app string
 
-	mu      sync.Mutex
-	chowned []string
+	mu       sync.Mutex
+	chowned  []os.FileInfo // what each handle given to the bot was (its own Stat)
+	chownErr error
 }
 
 func newFS(t *testing.T) *fsEnv {
@@ -35,17 +37,19 @@ func newFS(t *testing.T) *fsEnv {
 	e := newDep(t, newRunning(), nil)
 	create(t, e, false)
 	fe := &fsEnv{depEnv: e, app: e.lay.AppDir(tid)}
-	e.d.chownFile = func(root *os.Root, name, botID string) error {
+	e.d.chownFile = func(f *os.File, botID string) error {
 		if botID != tid {
 			t.Errorf("chown for bot %q", botID)
 		}
-		if _, err := root.Lstat(name); err != nil {
-			t.Errorf("chown of a missing path %q: %v", name, err)
+		fi, err := f.Stat() // a live handle, not a path
+		if err != nil {
+			t.Errorf("chown on a closed handle: %v", err)
+			return err
 		}
 		fe.mu.Lock()
-		fe.chowned = append(fe.chowned, filepath.ToSlash(name))
-		fe.mu.Unlock()
-		return nil
+		defer fe.mu.Unlock()
+		fe.chowned = append(fe.chowned, fi)
+		return fe.chownErr
 	}
 	return fe
 }
@@ -69,21 +73,22 @@ func (fe *fsEnv) write(t *testing.T, rel, content string) {
 	}
 }
 
-// gaveToBot reports whether rel was given to the bot's user: itself (a dir) or the temp file
-// in its dir that was renamed into place (a written file).
-func (fe *fsEnv) gaveToBot(rel string) bool {
-	for _, name := range fe.chowns() {
-		if name == rel || (path.Dir(name) == path.Dir(rel) && strings.HasPrefix(path.Base(name), fsTempPrefix)) {
+// gaveToBot reports whether the file or dir now at rel is one whose open handle was given
+// to the bot's user (the very same inode, not just the same name).
+func (fe *fsEnv) gaveToBot(t *testing.T, rel string) bool {
+	t.Helper()
+	fi, err := os.Stat(filepath.Join(fe.app, filepath.FromSlash(rel)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fe.mu.Lock()
+	defer fe.mu.Unlock()
+	for _, c := range fe.chowned {
+		if os.SameFile(c, fi) {
 			return true
 		}
 	}
 	return false
-}
-
-func (fe *fsEnv) chowns() []string {
-	fe.mu.Lock()
-	defer fe.mu.Unlock()
-	return slices.Clone(fe.chowned)
 }
 
 // snapshot lists every path under dir with its content (files) or "/" (dirs).
@@ -249,8 +254,8 @@ func TestFSWriteConflict(t *testing.T) {
 	if got := rdFile(t, fe.app, "config.json"); got != "{\n  \"a\": 3\n}\n" {
 		t.Fatalf("saved %q", got)
 	}
-	if !fe.gaveToBot("config.json") {
-		t.Fatalf("saved file not given to the bot: %v", fe.chowns())
+	if !fe.gaveToBot(t, "config.json") {
+		t.Fatal("saved file not given to the bot through its handle")
 	}
 	if leftovers(t, fe.app) != nil {
 		t.Fatalf("temp files left: %v", leftovers(t, fe.app))
@@ -405,8 +410,8 @@ func TestFSMkdirRenameDelete(t *testing.T) {
 	} else if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o755 {
 		t.Fatalf("dir mode %v", fi.Mode().Perm())
 	}
-	if !slices.Contains(fe.chowns(), "dados") {
-		t.Fatalf("new dir not given to the bot: %v", fe.chowns())
+	if !fe.gaveToBot(t, "dados") {
+		t.Fatal("new dir not given to the bot through its handle")
 	}
 	if _, err := fe.fs(t, protocol.FSReq{Op: protocol.FSOpMkdir, Path: "dados"}); err == nil {
 		t.Fatal("mkdir over existing accepted")
@@ -480,8 +485,8 @@ func TestFilePutAtomic(t *testing.T) {
 	if got := rdFile(t, fe.app, "data.db"); got != string(payload) {
 		t.Fatalf("put wrote %d bytes", len(got))
 	}
-	if !fe.gaveToBot("data.db") {
-		t.Fatalf("uploaded file not given to the bot: %v", fe.chowns())
+	if !fe.gaveToBot(t, "data.db") {
+		t.Fatal("uploaded file not given to the bot through its handle")
 	}
 	if l := leftovers(t, fe.app); l != nil {
 		t.Fatalf("temp files left: %v", l)
@@ -561,5 +566,30 @@ func TestCleanFSPath(t *testing.T) {
 		if _, err := cleanFSPath(in); err == nil {
 			t.Errorf("cleanFSPath(%q) accepted", in)
 		}
+	}
+}
+
+func TestFSOwnershipFailureLeavesNothing(t *testing.T) {
+	fe := newFS(t)
+	fe.write(t, "config.json", "old")
+	fe.chownErr = errors.New("chown falhou")
+	fi, _ := os.Stat(filepath.Join(fe.app, "config.json"))
+	if _, err := fe.fs(t, protocol.FSReq{Op: protocol.FSOpWrite, Path: "config.json", Content: "new", ExpectMtime: fi.ModTime().UnixMilli()}); err == nil {
+		t.Fatal("write succeeded without ownership")
+	}
+	if rdFile(t, fe.app, "config.json") != "old" || leftovers(t, fe.app) != nil {
+		t.Fatalf("failed write left %q / %v", rdFile(t, fe.app, "config.json"), leftovers(t, fe.app))
+	}
+	if _, err := fe.fs(t, protocol.FSReq{Op: protocol.FSOpMkdir, Path: "dados"}); err == nil {
+		t.Fatal("mkdir succeeded without ownership")
+	}
+	if _, err := os.Stat(filepath.Join(fe.app, "dados")); !os.IsNotExist(err) {
+		t.Fatalf("failed mkdir left the dir: %v", err)
+	}
+	if err := fe.d.PutFile(context.Background(), tid, "novo.bin", strings.NewReader("x")); err == nil {
+		t.Fatal("put succeeded without ownership")
+	}
+	if _, err := os.Stat(filepath.Join(fe.app, "novo.bin")); !os.IsNotExist(err) || leftovers(t, fe.app) != nil {
+		t.Fatalf("failed put left files: %v %v", err, leftovers(t, fe.app))
 	}
 }

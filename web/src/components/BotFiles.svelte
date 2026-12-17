@@ -5,7 +5,7 @@
   // Every path is resolved by the agent inside app/; the panel only relays.
   import { untrack } from 'svelte'
   import { api, uploadForm } from '../lib/api.js'
-  import { conflictingNames, crumbs, downloadFileUrl, fileIcon, filesUrl, isBinaryName, joinPath, nameError, parentPath } from '../lib/files.js'
+  import { conflictingNames, crumbs, downloadFileUrl, downloadProbeUrl, fileIcon, filesUrl, isBinaryName, isDbName, joinPath, latest, nameError, parentPath } from '../lib/files.js'
   import { formatBytes, formatDate } from '../lib/format.js'
   import { toast } from '../lib/toast.js'
   import Modal from './Modal.svelte'
@@ -23,6 +23,7 @@
   let editing = $state(null) // path of the file open in the editor
 
   let uploads = $state([]) // [{id, name, progress, error}]
+  const aborts = new Map() // upload id → abort() while it is in flight
   let dragging = $state(false)
   let fileInput = $state()
   let pendingFiles = $state([]) // waiting for the overwrite confirmation
@@ -43,27 +44,32 @@
   let deleteError = $state('')
 
   let seq = 0
+  const loads = latest() // fast clicks: only the newest listing is shown
   const busy = $derived(locked || offline)
-  const uploading = $derived(uploads.some((u) => u.progress < 1 && !u.error))
+  // Replacing a SQLite file under a running bot: it may write the old one back (or its -wal).
+  const dbClash = $derived(live && conflictingNames(entries ?? [], pendingFiles).some(isDbName))
   const taken = $derived((entries ?? []).map((e) => e.name).filter((n) => n !== nameTarget?.name))
   const nameProblem = $derived(nameError(nameValue, taken))
 
   async function load(p = path) {
     if (busy) return
+    const t = loads.next()
     loading = true
     try {
       const res = await api('GET', filesUrl(bot.id, p))
+      if (!loads.current(t)) return
       path = p
       entries = res.entries ?? []
       truncated = !!res.truncated
       loadError = ''
     } catch (e) {
+      if (!loads.current(t)) return
       if (e.status !== 401) {
         if (entries === null) loadError = e.message
         else toast.error(e.message)
       }
     } finally {
-      loading = false
+      if (loads.current(t)) loading = false
     }
   }
 
@@ -74,7 +80,9 @@
 
   function openEntry(e) {
     const p = joinPath(path, e.name)
-    if (e.dir) {
+    if (e.other) {
+      toast.error('Este item não é um arquivo comum (pipe, socket ou dispositivo) e não pode ser aberto.')
+    } else if (e.dir) {
       load(p)
     } else if (isBinaryName(e.name)) {
       download(p)
@@ -83,7 +91,15 @@
     }
   }
 
-  function download(p) {
+  // The panel is asked first (probe=1, no file sent) so a refusal shows its reason here; then
+  // the browser gets a plain link and streams the file to disk itself.
+  async function download(p) {
+    try {
+      await api('GET', downloadProbeUrl(bot.id, p))
+    } catch (e) {
+      if (e.status !== 401) toast.error(e.message)
+      return
+    }
     const a = document.createElement('a')
     a.href = downloadFileUrl(bot.id, p)
     a.download = ''
@@ -138,16 +154,24 @@
       }
       try {
         const url = `/api/bots/${encodeURIComponent(bot.id)}/files/upload?path=${encodeURIComponent(dir)}`
-        await uploadForm(url, file, (f) => set({ progress: Math.min(f, 0.99) })).promise
+        const up = uploadForm(url, file, (f) => set({ progress: Math.min(f, 0.99) }))
+        aborts.set(id, up.abort)
+        await up.promise
         set({ progress: 1 })
         ok++
         setTimeout(() => (uploads = uploads.filter((u) => u.id !== id)), 1800)
       } catch (e) {
-        set({ error: e.message })
+        set({ error: e.message }) // 'Envio cancelado.' after Cancelar
+      } finally {
+        aborts.delete(id)
       }
     }
     if (dir === path) load(dir)
     if (ok) changed(ok === 1 ? 'Arquivo enviado.' : `${ok} arquivos enviados.`)
+  }
+
+  function cancelUpload(id) {
+    aborts.get(id)?.()
   }
 
   function onDrop(e) {
@@ -235,7 +259,7 @@
 
 {#if editing}
   {#key editing}
-    <FileEditor botId={bot.id} path={editing} {locked} onclose={closeEditor} onsaved={() => changed('Arquivo salvo.')} />
+    <FileEditor botId={bot.id} path={editing} {locked} onclose={closeEditor} onsaved={() => changed('Arquivo salvo.')} ondownload={download} />
   {/key}
 {:else}
   <section class="files" aria-label="Arquivos do bot">
@@ -327,6 +351,9 @@
                 <i class="bi {u.error ? 'bi-x-circle' : u.progress >= 1 ? 'bi-check2-circle' : 'bi-cloud-arrow-up'}" aria-hidden="true"></i>
                 <span class="u-name mono">{u.name}</span>
                 <span class="u-state">{u.error || (u.progress >= 1 ? 'Enviado' : `${Math.round(u.progress * 100)}%`)}</span>
+                {#if !u.error && u.progress < 1}
+                  <button class="btn btn-ghost btn-sm" type="button" aria-label="Cancelar o envio de {u.name}" onclick={() => cancelUpload(u.id)}>Cancelar</button>
+                {/if}
                 {#if u.error}
                   <button class="btn btn-ghost btn-icon btn-sm" type="button" aria-label="Dispensar" onclick={() => (uploads = uploads.filter((x) => x.id !== u.id))}>
                     <i class="bi bi-x-lg" aria-hidden="true"></i>
@@ -361,18 +388,19 @@
               {/if}
               {#each entries as e (e.name)}
                 <li class="row" class:dir={e.dir}>
-                  <button class="name" type="button" onclick={() => openEntry(e)} title={e.dir ? 'Abrir pasta' : isBinaryName(e.name) ? 'Baixar' : 'Abrir no editor'}>
+                  <button class="name" type="button" onclick={() => openEntry(e)} title={e.other ? 'Não pode ser aberto' : e.dir ? 'Abrir pasta' : isBinaryName(e.name) ? 'Baixar' : 'Abrir no editor'}>
                     <i class="bi {fileIcon(e)} ficon" aria-hidden="true"></i>
                     <span class="fname">{e.name}</span>
                     {#if e.link}<span class="tag link" title="Link simbólico">link</span>{/if}
+                    {#if e.other}<span class="tag other" title="Pipe, socket ou dispositivo: não pode ser aberto">outro</span>{/if}
                   </button>
-                  <span class="c-size num muted">{e.dir ? '—' : formatBytes(e.size)}</span>
+                  <span class="c-size num muted">{e.dir || e.other ? '—' : formatBytes(e.size)}</span>
                   <span class="c-date num muted">{formatDate(e.mtime)}</span>
                   <span class="c-act">
-                    {#if !e.dir}
-                      <a class="btn btn-ghost btn-icon btn-sm" href={downloadFileUrl(bot.id, joinPath(path, e.name))} download title="Baixar" aria-label="Baixar {e.name}">
+                    {#if !e.dir && !e.other}
+                      <button class="btn btn-ghost btn-icon btn-sm" type="button" title="Baixar" aria-label="Baixar {e.name}" disabled={busy} onclick={() => download(joinPath(path, e.name))}>
                         <i class="bi bi-download" aria-hidden="true"></i>
-                      </a>
+                      </button>
                     {/if}
                     <button class="btn btn-ghost btn-icon btn-sm" type="button" title="Renomear" aria-label="Renomear {e.name}" disabled={busy} onclick={() => askName('rename', e)}>
                       <i class="bi bi-pencil" aria-hidden="true"></i>
@@ -467,6 +495,9 @@
     <ul class="clash mono">
       {#each conflictingNames(entries ?? [], pendingFiles) as n (n)}<li>{n}</li>{/each}
     </ul>
+  {/if}
+  {#if dbClash}
+    <p class="db-warn" role="note"><i class="bi bi-exclamation-triangle" aria-hidden="true"></i>Pare o bot antes de substituir um banco de dados em uso.</p>
   {/if}
   <div class="dialog-actions">
     <button class="btn" type="button" onclick={() => (overwriteOpen = false)}>Cancelar</button>
@@ -715,7 +746,8 @@
   .row.dir .fname {
     font-weight: 550;
   }
-  .tag.link {
+  .tag.link,
+  .tag.other {
     flex: none;
     padding: 0 6px;
     font-size: 0.68rem;
@@ -828,6 +860,20 @@
   .target {
     color: var(--text);
     overflow-wrap: anywhere;
+  }
+  .db-warn {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin: 0;
+    padding: 9px 12px;
+    border-radius: var(--r-sm);
+    background: var(--warn-bg);
+    color: var(--warn-ink);
+    font-size: 0.85rem;
+  }
+  .db-warn .bi {
+    margin-top: 2px;
   }
   .clash {
     display: grid;

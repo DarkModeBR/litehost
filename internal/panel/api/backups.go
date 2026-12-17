@@ -212,6 +212,7 @@ func (s *server) downloadBackup(w http.ResponseWriter, r *http.Request) {
 		h.Set("Content-Length", strconv.FormatInt(rec.Size, 10))
 		h.Set("Cache-Control", "no-store")
 		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Content-Security-Policy", downloadCSP)
 	}}
 	err = s.bk.Download(r.Context(), b.ID, rec.ID, cw)
 	if err == nil {

@@ -7,6 +7,9 @@ import {
   languageFor,
   languageLabel,
   fileIcon,
+  isDbName,
+  downloadProbeUrl,
+  latest,
   isBinaryName,
   nameError,
   filesUrl,
@@ -130,4 +133,27 @@ test('conflictingNames lists uploads that would replace a file', () => {
   const entries = [{ name: 'a.txt' }, { name: 'src', dir: true }]
   expect(conflictingNames(entries, [{ name: 'a.txt' }, { name: 'b.txt' }, { name: 'src' }])).toEqual(['a.txt', 'src'])
   expect(conflictingNames([], [{ name: 'a' }])).toEqual([])
+})
+
+describe('fix round 1 helpers', () => {
+  test('isDbName spots SQLite files', () => {
+    for (const n of ['data.db', 'X.SQLITE', 'a.sqlite3']) expect(isDbName(n)).toBe(true)
+    for (const n of ['db', 'data.db.bak', 'notes.txt', '.db']) expect(isDbName(n)).toBe(false)
+  })
+
+  test('downloadProbeUrl asks the same download as a probe', () => {
+    expect(downloadProbeUrl('ab12cd34', 'logs/a b.log')).toBe(`${downloadFileUrl('ab12cd34', 'logs/a b.log')}&probe=1`)
+  })
+
+  test('other entries (FIFO, socket, device) get their own icon', () => {
+    expect(fileIcon({ name: 'config.json', other: true })).toBe('bi-question-square')
+  })
+
+  test('latest() only lets the newest request through', () => {
+    const l = latest()
+    const a = l.next()
+    const b = l.next()
+    expect(l.current(a)).toBe(false)
+    expect(l.current(b)).toBe(true)
+  })
 })

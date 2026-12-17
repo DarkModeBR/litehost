@@ -50,7 +50,7 @@ var (
 	errFSRoot     = errors.New("A pasta principal do bot não pode ser alterada.")
 	errFSIsDir    = errors.New("É uma pasta.")
 	errFSNotDir   = errors.New("Não é uma pasta.")
-	errFSNotFile  = errors.New("Não é um arquivo comum.")
+	errFSNotFile  = errors.New("Não é um arquivo comum (pipe, socket ou dispositivo): não pode ser aberto.")
 	errFSLink     = errors.New("Este arquivo é um link simbólico; edite o arquivo para onde ele aponta.")
 	errFSBinary   = errors.New("Arquivo binário: use Baixar.")
 	errFSTooBig   = errors.New("Arquivo grande demais para o editor (máx. 1 MB): use Baixar.")
@@ -148,10 +148,12 @@ func (d *Deployer) openApp(botID string) (*os.Root, error) {
 // rp converts a cleaned "/" path to the OS form os.Root takes.
 func rp(rel string) string { return filepath.FromSlash(rel) }
 
-// giveToBot makes name (inside root) owned by the bot's user, without following a link.
-func (d *Deployer) giveToBot(root *os.Root, name, botID string) error {
+// giveToBot makes the open file or dir f owned by the bot's user. It works on the handle,
+// never on a path: app/ belongs to the bot, which could swap a name for a hard link to
+// another inode between a create and a chown by path.
+func (d *Deployer) giveToBot(f *os.File, botID string) error {
 	if d.chownFile != nil {
-		return d.chownFile(root, name, botID)
+		return d.chownFile(f, botID)
 	}
 	u, err := user.Lookup(UserName(botID))
 	if err != nil {
@@ -162,7 +164,7 @@ func (d *Deployer) giveToBot(root *os.Root, name, botID string) error {
 	if err1 != nil || err2 != nil {
 		return fmt.Errorf("usuário do bot inválido: %s:%s", u.Uid, u.Gid)
 	}
-	return root.Lchown(name, uid, gid)
+	return f.Chown(uid, gid)
 }
 
 // FS runs one bot.fs command. The reply is a protocol.FSListResp (list), FSReadResp
@@ -210,7 +212,12 @@ func cmpEntries(a, b protocol.FSEntry) int {
 
 func fsList(root *os.Root, rel string) (protocol.FSListResp, error) {
 	out := protocol.FSListResp{Entries: []protocol.FSEntry{}}
-	f, err := root.Open(rp(rel))
+	if fi, err := root.Stat(rp(rel)); err != nil {
+		return out, fsErr(err)
+	} else if !fi.IsDir() {
+		return out, errFSNotDir
+	}
+	f, err := root.OpenFile(rp(rel), os.O_RDONLY|openDirFlag|openNonblock, 0)
 	if err != nil {
 		return out, fsErr(err)
 	}
@@ -255,29 +262,58 @@ func fsEntry(root *os.Root, dir string, de fs.DirEntry) (protocol.FSEntry, bool)
 			return en, true
 		}
 	}
-	en.Dir = fi.IsDir()
-	if !en.Dir {
+	switch {
+	case fi.IsDir():
+		en.Dir = true
+	case fi.Mode().IsRegular():
 		en.Size = fi.Size()
+	default:
+		en.Other = true // FIFO, socket or device: listed, never opened
 	}
 	return en, true
 }
 
-func fsRead(root *os.Root, rel string) (protocol.FSReadResp, error) {
-	var out protocol.FSReadResp
-	f, err := root.Open(rp(rel))
-	if err != nil {
-		return out, fsErr(err)
-	}
-	defer f.Close()
-	fi, err := f.Stat()
+// openRegular opens rel for reading only if it is a regular file (following links inside
+// app/). A FIFO, socket or device is refused before it is opened, and the open itself is
+// non-blocking, so a FIFO swapped in meanwhile can't hang the agent: the handle's own type
+// is checked again.
+func openRegular(root *os.Root, rel string, dirErr error) (*os.File, fs.FileInfo, error) {
+	fi, err := root.Stat(rp(rel))
 	switch {
 	case err != nil:
-		return out, fsErr(err)
+		return nil, nil, fsErr(err)
 	case fi.IsDir():
-		return out, errFSIsDir
+		return nil, nil, dirErr
 	case !fi.Mode().IsRegular():
-		return out, errFSNotFile
-	case fi.Size() > protocol.MaxFSRead:
+		return nil, nil, errFSNotFile
+	}
+	f, err := root.OpenFile(rp(rel), os.O_RDONLY|openNonblock, 0)
+	if err != nil {
+		return nil, nil, fsErr(err)
+	}
+	fi, err = f.Stat()
+	switch {
+	case err != nil:
+		f.Close()
+		return nil, nil, fsErr(err)
+	case fi.IsDir():
+		f.Close()
+		return nil, nil, dirErr
+	case !fi.Mode().IsRegular():
+		f.Close()
+		return nil, nil, errFSNotFile
+	}
+	return f, fi, nil
+}
+
+func fsRead(root *os.Root, rel string) (protocol.FSReadResp, error) {
+	var out protocol.FSReadResp
+	f, fi, err := openRegular(root, rel, errFSIsDir)
+	if err != nil {
+		return out, err
+	}
+	defer f.Close()
+	if fi.Size() > protocol.MaxFSRead {
 		return out, errFSTooBig
 	}
 	b, err := io.ReadAll(io.LimitReader(f, protocol.MaxFSRead+1))
@@ -370,17 +406,18 @@ func (d *Deployer) replaceFile(root *os.Root, botID, rel string, perm fs.FileMod
 	if err := fill(f); err != nil {
 		return fsErr(err)
 	}
+	// Owner and mode go on the open handle, before the name is ever exposed as the file.
+	if err := d.giveToBot(f, botID); err != nil {
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		return fsErr(err)
+	}
 	if err := f.Sync(); err != nil {
 		return fsErr(err)
 	}
 	closed = true
 	if err := f.Close(); err != nil {
-		return fsErr(err)
-	}
-	if err := d.giveToBot(root, rp(tmp), botID); err != nil {
-		return err
-	}
-	if err := root.Chmod(rp(tmp), perm); err != nil {
 		return fsErr(err)
 	}
 	return fsErr(root.Rename(rp(tmp), rp(rel)))
@@ -393,10 +430,38 @@ func (d *Deployer) fsMkdir(root *os.Root, botID, rel string) error {
 	if err := root.Mkdir(rp(rel), 0o755); err != nil {
 		return fsErr(err)
 	}
-	if err := d.giveToBot(root, rp(rel), botID); err != nil {
-		return err
+	// Owner and mode go through a handle, never the path: the bot could swap the new name
+	// for something else at any moment. os.Root resolves links itself (inside app/), so
+	// O_NOFOLLOW alone doesn't refuse one: the handle must also be the very directory Lstat
+	// saw at that name, which was a real dir (a hard link can't point at one). On any
+	// failure the new dir is removed (if it is still empty).
+	err := func() error {
+		before, err := root.Lstat(rp(rel))
+		if err != nil {
+			return fsErr(err)
+		}
+		if !before.IsDir() {
+			return errFSNotDir
+		}
+		f, err := root.OpenFile(rp(rel), os.O_RDONLY|openDirFlag|openNoFollow|openNonblock, 0)
+		if err != nil {
+			return fsErr(err)
+		}
+		defer f.Close()
+		if fi, err := f.Stat(); err != nil {
+			return fsErr(err)
+		} else if !fi.IsDir() || !os.SameFile(before, fi) {
+			return errors.New("A pasta mudou enquanto era criada; tente de novo.")
+		}
+		if err := d.giveToBot(f, botID); err != nil {
+			return err
+		}
+		return fsErr(f.Chmod(0o755))
+	}()
+	if err != nil {
+		_ = root.Remove(rp(rel))
 	}
-	return fsErr(root.Chmod(rp(rel), 0o755))
+	return err
 }
 
 func fsRename(root *os.Root, from, to string) error {
@@ -436,20 +501,11 @@ func (d *Deployer) GetFile(ctx context.Context, botID, p string, w io.Writer) er
 		return err
 	}
 	defer root.Close()
-	f, err := root.Open(rp(rel))
+	f, fi, err := openRegular(root, rel, errors.New("Não é possível baixar uma pasta."))
 	if err != nil {
-		return fsErr(err)
+		return err
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	switch {
-	case err != nil:
-		return fsErr(err)
-	case fi.IsDir():
-		return errors.New("Não é possível baixar uma pasta.")
-	case !fi.Mode().IsRegular():
-		return errFSNotFile
-	}
 	var hdr [8]byte
 	binary.BigEndian.PutUint64(hdr[:], uint64(fi.Size()))
 	if _, err := w.Write(hdr[:]); err != nil {

@@ -214,6 +214,9 @@ func attachment(p string) string {
 
 // downloadFile streams one of the bot's files: the agent sends its size first, so the
 // browser gets a Content-Length and a cut transfer can't pass for a whole file.
+// With probe=1 it only checks that the download would start (bot, lock, agent, the file
+// itself) and answers {} or the JSON error, so the UI can show why before handing the
+// browser a plain link.
 func (s *server) downloadFile(w http.ResponseWriter, r *http.Request) {
 	b, unlock, ok := s.fsBot(w, r)
 	if !ok {
@@ -235,12 +238,17 @@ func (s *server) downloadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	size := binary.BigEndian.Uint64(hdr[:])
+	if r.URL.Query().Get("probe") != "" {
+		writeJSON(w, http.StatusOK, struct{}{}) // the deferred CloseNow stops the agent
+		return
+	}
 	h := w.Header()
 	h.Set("Content-Type", "application/octet-stream")
 	h.Set("Content-Disposition", attachment(p))
 	h.Set("Content-Length", strconv.FormatUint(size, 10))
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Security-Policy", downloadCSP)
 	w.WriteHeader(http.StatusOK)
 	buf := make([]byte, fsCopyBuffer)
 	n, err := io.CopyBuffer(w, io.LimitReader(src, int64(size)), buf)

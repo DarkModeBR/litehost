@@ -16,6 +16,7 @@
   import BotFiles from '../components/BotFiles.svelte'
   import MoveDialog from '../components/MoveDialog.svelte'
   import { jobLabel, jobText } from '../lib/backups.js'
+  import { guardLeave, hasUnsaved } from '../lib/unsaved.js'
 
   let { id } = $props()
 
@@ -116,6 +117,20 @@
   // Arquivos waits while a restore or move is changing the bot's files or machine.
   const tabDisabled = (id) => id === 'files' && relocating
 
+  // Leaving the Arquivos tab would close an editor with unsaved edits: ask first.
+  function selectTab(id, focus = false) {
+    if (id === tab) return
+    guardLeave(() => {
+      tab = id
+      if (focus) document.getElementById(`tab-${id}`)?.focus()
+    })
+  }
+
+  // After an update or rollback starts, show its console, unless that would drop edits.
+  function showConsole() {
+    if (!hasUnsaved()) tab = 'console'
+  }
+
   function onTabKey(e) {
     const tabs = TABS.filter((t) => !tabDisabled(t.id))
     const i = tabs.findIndex((t) => t.id === tab)
@@ -126,8 +141,7 @@
     if (e.key === 'End') j = tabs.length - 1
     if (j === null) return
     e.preventDefault()
-    tab = tabs[j].id
-    document.getElementById(`tab-${tab}`)?.focus()
+    selectTab(tabs[j].id, true)
   }
 
   function onSettingsChange(b) {
@@ -144,7 +158,7 @@
       bot = b
       primeBots([b])
     }
-    tab = 'console'
+    showConsole()
     settingsKey++
     toast.info('Atualização iniciada. Acompanhe a instalação no console.')
   }
@@ -154,7 +168,7 @@
       bot = b
       primeBots([b])
     }
-    tab = 'console'
+    showConsole()
     settingsKey++
     toast.info('Voltando a versão. Acompanhe a instalação no console.')
   }
@@ -267,7 +281,7 @@
           tabindex={tab === t.id ? 0 : -1}
           disabled={tabDisabled(t.id)}
           title={tabDisabled(t.id) ? 'Disponível quando a restauração ou a mudança de máquina terminar' : undefined}
-          onclick={() => (tab = t.id)}
+          onclick={() => selectTab(t.id)}
         >
           <i class="bi {t.icon}" aria-hidden="true"></i>{t.label}
         </button>
@@ -303,7 +317,7 @@
     {/if}
 
     <UpdateDialog bind:open={updateOpen} {bot} onupdated={onUpdated} />
-    <MoveDialog bind:open={moveOpen} {bot} sourceOnline={!offline} onbackups={() => (tab = 'backups')} />
+    <MoveDialog bind:open={moveOpen} {bot} sourceOnline={!offline} onbackups={() => selectTab('backups')} />
   {/if}
 </section>
 

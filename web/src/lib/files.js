@@ -37,6 +37,22 @@ export function downloadFileUrl(botId, path) {
   return filesUrl(botId, path, '/download')
 }
 
+/** The same download as a probe: the panel answers {} or the JSON error, without the file. */
+export function downloadProbeUrl(botId, path) {
+  return `${downloadFileUrl(botId, path)}&probe=1`
+}
+
+/** SQLite files: replacing one under a running bot can lose or corrupt data. */
+export function isDbName(name) {
+  return /^.+\.(db|sqlite3?)$/i.test(String(name ?? ''))
+}
+
+/** latest() tags requests so only the newest one's answer is used (l.current(l.next())). */
+export function latest() {
+  let n = 0
+  return { next: () => ++n, current: (t) => t === n }
+}
+
 const ext = (name) => {
   const n = String(name ?? '').toLowerCase()
   const i = n.lastIndexOf('.')
@@ -137,6 +153,7 @@ const ICON_BY_EXT = {
 
 /** Bootstrap icon for a listing entry {name, dir, link}. */
 export function fileIcon(e) {
+  if (e.other) return 'bi-question-square'
   if (e.dir) return e.link ? 'bi-folder-symlink-fill' : 'bi-folder-fill'
   const n = String(e.name ?? '').toLowerCase()
   if (n === '.env' || n.startsWith('.env.')) return 'bi-file-earmark-lock2'

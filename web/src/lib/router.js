@@ -1,5 +1,6 @@
 // Hash router: #/login, #/bots, #/bots/new, #/bots/:id, #/machines, #/settings.
 import { writable } from 'svelte/store'
+import { guardLeave, hasUnsaved } from './unsaved.js'
 
 const ID_RE = /^[a-z0-9]{8}$/
 
@@ -22,8 +23,36 @@ const hasWindow = typeof window !== 'undefined'
 
 export const route = writable(parseRoute(hasWindow ? window.location.hash : ''))
 
+// The hash of the page on screen. A hashchange can't be cancelled, so leaving a page with
+// unsaved edits puts this hash back (no new history entry) and asks before going on.
+let shown = hasWindow ? window.location.hash : ''
+
+/** resetShown sets the hash the router considers on screen (tests). */
+export function resetShown(hash) {
+  shown = hash
+}
+
+const browserHash = {
+  replace: (h) => window.history.replaceState(window.history.state, '', h || window.location.pathname + window.location.search),
+  go: (h) => {
+    window.location.hash = h
+  },
+}
+
+/** followHash handles a hash change to next: the new route, or (with unsaved edits) a question first. */
+export function followHash(next, env = browserHash) {
+  if (next === shown) return
+  if (!hasUnsaved()) {
+    shown = next
+    route.set(parseRoute(next))
+    return
+  }
+  env.replace(shown)
+  guardLeave(() => env.go(next))
+}
+
 if (hasWindow) {
-  window.addEventListener('hashchange', () => route.set(parseRoute(window.location.hash)))
+  window.addEventListener('hashchange', () => followHash(window.location.hash))
 }
 
 /** navigate('#/bots') changes the hash (or re-emits the route when it is already current). */

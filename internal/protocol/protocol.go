@@ -228,7 +228,8 @@ type FSReq struct {
 	ExpectMtime int64  `json:"expectMtime,omitempty"`
 }
 
-// FSEntry is one item of a directory listing. Mtime is unix ms. Link marks a symlink: Dir
+// FSEntry is one item of a directory listing. Mtime is unix ms. Other marks anything that
+// is neither a dir nor a regular file. Link marks a symlink: Dir
 // and Size then describe its target when it resolves inside app/, else they are zero.
 type FSEntry struct {
 	Name  string `json:"name"`
@@ -236,6 +237,7 @@ type FSEntry struct {
 	Size  int64  `json:"size"`
 	Mtime int64  `json:"mtime"`
 	Link  bool   `json:"link"`
+	Other bool   `json:"other,omitempty"` // a FIFO, socket or device: never opened
 }
 
 // FSListResp is the reply to list: dirs first, then by name.

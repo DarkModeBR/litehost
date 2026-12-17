@@ -352,7 +352,7 @@ func TestBackupEndpoints(t *testing.T) {
 	}
 	cd := r.hdr.Get("Content-Disposition")
 	if !strings.HasPrefix(cd, `attachment; filename="bot-abcd1234-`) || !strings.HasSuffix(cd, `.zip"`) ||
-		r.hdr.Get("Content-Type") != "application/zip" {
+		r.hdr.Get("Content-Type") != "application/zip" || r.hdr.Get("Content-Security-Policy") != "sandbox; default-src 'none'" {
 		t.Fatalf("headers: %v", r.hdr)
 	}
 	want := time.Unix(b.CreatedAt, 0).Format("2006-01-02-1504")

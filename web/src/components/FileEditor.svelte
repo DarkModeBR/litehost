@@ -5,11 +5,12 @@
   // 409 and the user chooses between reloading and saving over it.
   import { onMount, tick } from 'svelte'
   import { api } from '../lib/api.js'
-  import { baseName, downloadFileUrl, filesUrl, languageFor, languageLabel, parentPath } from '../lib/files.js'
+  import { baseName, filesUrl, languageFor, languageLabel, parentPath } from '../lib/files.js'
   import { formatBytes } from '../lib/format.js'
-  import Modal from './Modal.svelte'
+  import { guardLeave, markDirty } from '../lib/unsaved.js'
 
-  let { botId, path, locked = false, onclose, onsaved } = $props()
+  // ondownload(path): start a download (BotFiles checks it first and shows any error).
+  let { botId, path, locked = false, onclose, onsaved, ondownload } = $props()
 
   let host = $state() // the editor's parent element
   let ed = null // the CodeMirror handle
@@ -24,13 +25,20 @@
   let wrap = $state(false)
   let cursor = $state({ line: 1, col: 1 })
   let lines = $state(0)
-  let discardOpen = $state(false)
 
   const name = $derived(baseName(path))
   const dir = $derived(parentPath(path))
   const lang = $derived(languageFor(name))
   // The agent's answer for files the editor can't open: offer the download instead.
   const downloadable = $derived(/Baixar/.test(loadError))
+
+  // Unsaved edits hold back anything that would close the editor: its back button, another
+  // tab, another page (lib/unsaved.js + LeaveGuard).
+  const guardKey = {}
+  $effect(() => {
+    markDirty(guardKey, dirty && name)
+    return () => markDirty(guardKey, false)
+  })
 
   onMount(() => {
     let gone = false
@@ -108,8 +116,7 @@
   }
 
   function close() {
-    if (dirty) discardOpen = true
-    else onclose?.()
+    guardLeave(() => onclose?.())
   }
 
   function onKey(e) {
@@ -147,9 +154,9 @@
       <button class="btn btn-ghost btn-icon btn-sm" class:on={wrap} type="button" aria-pressed={wrap} title="Quebrar linhas longas" aria-label="Quebrar linhas longas" onclick={toggleWrap} disabled={phase !== 'ready'}>
         <i class="bi bi-text-wrap" aria-hidden="true"></i>
       </button>
-      <a class="btn btn-ghost btn-icon btn-sm" href={downloadFileUrl(botId, path)} download title="Baixar" aria-label="Baixar {name}">
+      <button class="btn btn-ghost btn-icon btn-sm" type="button" disabled={locked} title="Baixar" aria-label="Baixar {name}" onclick={() => ondownload?.(path)}>
         <i class="bi bi-download" aria-hidden="true"></i>
-      </a>
+      </button>
       <button class="btn btn-primary btn-sm" type="button" disabled={phase !== 'ready' || !dirty || saving || locked} onclick={() => save()}>
         <i class="bi bi-floppy" aria-hidden="true"></i>{saving ? 'Salvando…' : 'Salvar'}
         <kbd>Ctrl S</kbd>
@@ -191,7 +198,7 @@
         <p>{loadError}</p>
         <div class="row center">
           {#if downloadable}
-            <a class="btn btn-primary" href={downloadFileUrl(botId, path)} download><i class="bi bi-download" aria-hidden="true"></i>Baixar {name}</a>
+            <button class="btn btn-primary" type="button" disabled={locked} onclick={() => ondownload?.(path)}><i class="bi bi-download" aria-hidden="true"></i>Baixar {name}</button>
           {/if}
           <button class="btn" type="button" onclick={() => onclose?.()}><i class="bi bi-arrow-left" aria-hidden="true"></i>Voltar</button>
         </div>
@@ -214,20 +221,6 @@
   </footer>
 </div>
 
-<Modal bind:open={discardOpen} title="Descartar alterações?" icon="bi-exclamation-triangle">
-  <p class="muted">As alterações em <strong class="mono">{name}</strong> ainda não foram salvas e serão perdidas.</p>
-  <div class="row end">
-    <button class="btn" type="button" onclick={() => (discardOpen = false)}>Continuar editando</button>
-    <button
-      class="btn btn-danger"
-      type="button"
-      onclick={() => {
-        discardOpen = false
-        onclose?.()
-      }}><i class="bi bi-trash" aria-hidden="true"></i>Descartar</button
-    >
-  </div>
-</Modal>
 
 <style>
   .editor {

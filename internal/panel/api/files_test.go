@@ -307,9 +307,22 @@ func TestFilesContentRoundTrip(t *testing.T) {
 	if r.hdr.Get("Content-Type") != "application/octet-stream" || r.hdr.Get("X-Content-Type-Options") != "nosniff" || r.hdr.Get("Content-Length") != "16" {
 		t.Fatalf("download headers %v", r.hdr)
 	}
+	if csp := r.hdr.Get("Content-Security-Policy"); csp != "sandbox; default-src 'none'" {
+		t.Fatalf("download CSP %q", csp)
+	}
 	r = f.do("GET", "/api/bots/bot00001/files/download?path=nada", nil, nil)
 	if r.code != http.StatusBadRequest || r.errMsg(t) != "Arquivo ou pasta não encontrado." {
 		t.Fatalf("missing download: %d %s", r.code, r.body)
+	}
+
+	// The probe checks a download would start, as JSON, without sending the file.
+	r = f.do("GET", "/api/bots/bot00001/files/download?probe=1&path="+url.QueryEscape("logs/saída \"1\".log"), nil, nil)
+	if r.code != 200 || strings.TrimSpace(string(r.body)) != "{}" || r.hdr.Get("Content-Type") != "application/json" {
+		t.Fatalf("probe: %d %q %v", r.code, r.body, r.hdr)
+	}
+	r = f.do("GET", "/api/bots/bot00001/files/download?probe=1&path=nada", nil, nil)
+	if r.code != http.StatusBadRequest || r.errMsg(t) != "Arquivo ou pasta não encontrado." {
+		t.Fatalf("missing probe: %d %s", r.code, r.body)
 	}
 
 	// Unknown bot; and while a move holds the bot every file op is refused.

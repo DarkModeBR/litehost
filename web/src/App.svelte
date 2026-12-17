@@ -8,6 +8,7 @@
   import { motion } from './lib/motion.js'
   import Sidebar from './components/Sidebar.svelte'
   import Toasts from './components/Toasts.svelte'
+  import LeaveGuard from './components/LeaveGuard.svelte'
   import Login from './pages/Login.svelte'
   import Bots from './pages/Bots.svelte'
   import Machines from './pages/Machines.svelte'
@@ -119,6 +120,7 @@
 {/if}
 
 <Toasts />
+<LeaveGuard />
 
 <style>
   .boot {
