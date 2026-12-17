@@ -625,3 +625,73 @@ func TestDeleteKeepsRealErrors(t *testing.T) {
 		t.Fatalf("want userdel error, got %v", err)
 	}
 }
+
+func TestPrepareRestoreChecksSynchronously(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	if _, err := e.d.PrepareRestore(tid); err == nil || err.Error() != "Bot não encontrado." {
+		t.Fatalf("unknown bot: %v", err)
+	}
+	create(t, e, true)
+	if _, err := e.d.PrepareRestore(tid); err == nil || err.Error() != "Não há versão anterior para restaurar." {
+		t.Fatalf("no prev: %v", err)
+	}
+	e.zip = mkZip(t, map[string]string{"index.js": "v2", "package.json": "{}"})
+	if err := e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(true), Mode: "update"}); err != nil {
+		t.Fatal(err)
+	}
+	stops := e.called("systemctl stop")
+	run, err := e.d.PrepareRestore(tid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.called("systemctl stop") != stops {
+		t.Fatal("Prepare must not touch the bot")
+	}
+	if _, err := e.d.PrepareRestore(tid); !errors.Is(err, ErrBusy) {
+		t.Fatalf("lock not held by Prepare: %v", err)
+	}
+	if err := run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if rd(t, filepath.Join(e.lay.AppDir(tid), "index.js")) != "v1" {
+		t.Fatal("not restored")
+	}
+	if _, err := e.d.PrepareRestore(tid); err != nil {
+		t.Fatalf("lock not released by run: %v", err)
+	}
+}
+
+func TestAppendInstallLog(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	e.d.AppendInstallLog(tid, "Erro: sem diretório") // bot dir missing: ignored
+	if _, err := os.Stat(e.lay.BotDir(tid)); err == nil {
+		t.Fatal("must not create the bot dir")
+	}
+	fr := newRunning()
+	fr.OnStream("systemd-run", []string{"npm ERR! boom"}, errors.New("exit 1"))
+	e = newDep(t, fr, nil)
+	e.zip = mkZip(t, map[string]string{"index.js": "v1"})
+	_ = e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(true), Mode: "create"})
+	e.d.AppendInstallLog(tid, "Erro: falha ao instalar as dependências")
+	if got := rd(t, e.lay.InstallLogPath(tid)); got != "npm ERR! boom\nErro: falha ao instalar as dependências\n" {
+		t.Fatalf("install.log %q", got)
+	}
+}
+
+func TestUpdateStartsAFreshInstallLog(t *testing.T) {
+	fr := newRunning()
+	fr.OnStream("systemd-run", []string{"old install"}, nil)
+	e := newDep(t, fr, nil)
+	create(t, e, true)
+	// The next update fails before installing (download error): the replay must not mix
+	// the previous install's lines with the new error.
+	e.d.Fetch = func(context.Context, string) (string, func(), error) { return "", nil, errors.New("HTTP 502") }
+	err := e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(true), Mode: "update"})
+	if err == nil {
+		t.Fatal("want error")
+	}
+	e.d.AppendInstallLog(tid, "Erro: "+err.Error())
+	if got := rd(t, e.lay.InstallLogPath(tid)); strings.Contains(got, "old install") || !strings.HasPrefix(got, "Erro: ") {
+		t.Fatalf("install.log %q", got)
+	}
+}

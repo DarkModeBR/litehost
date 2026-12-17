@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"sync"
 	"time"
@@ -401,6 +402,7 @@ func (d *Deployer) update(ctx context.Context, req protocol.DeployReq) error {
 	if !ok {
 		return errNoBot
 	}
+	d.resetInstallLog(id)
 	spec.Enabled = old.Enabled
 	if _, err := RenderUnit(spec, d.Lay); err != nil {
 		return err
@@ -595,23 +597,46 @@ func (d *Deployer) PreviewUpdate(ctx context.Context, botID string, zipFiles []s
 	return protocol.PreviewUpdateResp{DataFiles: plan.DataFiles, Conflicts: plan.Conflicts}, nil
 }
 
-// Restore puts the previous version back and reinstalls dependencies.
-func (d *Deployer) Restore(ctx context.Context, id string) error {
+// PrepareRestore does Restore's synchronous checks (id, per-bot lock, bot exists, prev/ and
+// prev-manifest.json present) and returns an error without side effects (R30). On success
+// the returned run stops the bot, puts the previous code back, reinstalls and releases the
+// lock; it must be called exactly once.
+func (d *Deployer) PrepareRestore(id string) (func(context.Context) error, error) {
 	unlock, err := d.begin(id)
+	if err != nil {
+		return nil, err
+	}
+	spec, ok := d.State.Get(id)
+	if !ok {
+		unlock()
+		return nil, errNoBot
+	}
+	if fi, err := os.Lstat(d.Lay.PrevDir(id)); err != nil || !fi.IsDir() {
+		unlock()
+		return nil, errNoPrev
+	}
+	if fi, err := os.Lstat(d.Lay.PrevManifestPath(id)); err != nil || !fi.Mode().IsRegular() {
+		unlock()
+		return nil, errNoPrev
+	}
+	return func(ctx context.Context) error {
+		defer unlock()
+		return d.restore(ctx, spec)
+	}, nil
+}
+
+// Restore puts the previous version back and reinstalls dependencies. It is synchronous.
+func (d *Deployer) Restore(ctx context.Context, id string) error {
+	run, err := d.PrepareRestore(id)
 	if err != nil {
 		return err
 	}
-	defer unlock()
-	spec, ok := d.State.Get(id)
-	if !ok {
-		return errNoBot
-	}
-	if fi, err := os.Lstat(d.Lay.PrevDir(id)); err != nil || !fi.IsDir() {
-		return errNoPrev
-	}
-	if fi, err := os.Lstat(d.Lay.PrevManifestPath(id)); err != nil || !fi.Mode().IsRegular() {
-		return errNoPrev
-	}
+	return run(ctx)
+}
+
+func (d *Deployer) restore(ctx context.Context, spec protocol.BotSpec) error {
+	id := spec.ID
+	d.resetInstallLog(id)
 	if err := d.Sys.StopUnit(id); err != nil {
 		return err
 	}
@@ -633,6 +658,37 @@ func (d *Deployer) Restore(ctx context.Context, id string) error {
 		return d.failInstall(id, err)
 	}
 	return d.installAndStart(ctx, spec)
+}
+
+// resetInstallLog removes the previous operation's install.log, so a failure that happens
+// before the dependency install is not mixed with old lines. Removing never follows links.
+func (d *Deployer) resetInstallLog(id string) {
+	if err := os.Remove(d.Lay.InstallLogPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Warn("falha ao limpar install.log", "bot", id, "error", err.Error())
+	}
+}
+
+// AppendInstallLog appends line to the bot's install.log (M8), so the error that ended an
+// operation is part of the replay after a panel restart. It does nothing when the bot dir
+// does not exist and never writes through a link (R6).
+func (d *Deployer) AppendInstallLog(id, line string) {
+	if !protocol.ValidBotID(id) {
+		return
+	}
+	if fi, err := os.Lstat(d.Lay.BotDir(id)); err != nil || !fi.IsDir() {
+		return
+	}
+	p := d.Lay.InstallLogPath(id)
+	if fi, err := os.Lstat(p); err == nil && !fi.Mode().IsRegular() {
+		return
+	}
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	if err != nil {
+		slog.Warn("falha ao escrever no install.log", "bot", id, "error", err.Error())
+		return
+	}
+	defer f.Close()
+	fmt.Fprintln(f, line)
 }
 
 // Start enables and starts a bot.

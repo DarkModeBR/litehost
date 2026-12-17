@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -21,11 +22,12 @@ import (
 )
 
 const (
-	maxEnvKeys     = 100
-	maxEnvValue    = 4096
-	maxEntryBytes  = 255
-	maxOverwrite   = 20000
-	maxOverwriteLn = 4096
+	slowCallTimeout = 2 * time.Minute // Call deadline for bot.stop and bot.delete (R30)
+	maxEnvKeys      = 100
+	maxEnvValue     = 4096
+	maxEntryBytes   = 255
+	maxOverwrite    = 20000
+	maxOverwriteLn  = 4096
 )
 
 // ---- views ----
@@ -438,7 +440,16 @@ func (s *server) botAction(typ string) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		if err := s.hub.Call(callCtx(r), b.NodeID, typ, protocol.BotRef{BotID: b.ID}, nil); err != nil {
+		ctx := callCtx(r)
+		switch typ {
+		case protocol.TypeRestore: // the restore reinstalls: start its install log afresh (M8)
+			s.hub.ClearInstallLog(b.ID)
+		case protocol.TypeStop: // a slow systemctl stop must not report a false error (R30)
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, slowCallTimeout)
+			defer cancel()
+		}
+		if err := s.hub.Call(ctx, b.NodeID, typ, protocol.BotRef{BotID: b.ID}, nil); err != nil {
 			callError(w, r, err)
 			return
 		}
@@ -465,7 +476,9 @@ func (s *server) deleteBot(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.hub.Call(callCtx(r), b.NodeID, protocol.TypeDelete, protocol.BotRef{BotID: b.ID}, nil); err != nil {
+	ctx, cancel := context.WithTimeout(callCtx(r), slowCallTimeout) // RemoveAll can be slow (R30)
+	defer cancel()
+	if err := s.hub.Call(ctx, b.NodeID, protocol.TypeDelete, protocol.BotRef{BotID: b.ID}, nil); err != nil {
 		callError(w, r, err)
 		return
 	}

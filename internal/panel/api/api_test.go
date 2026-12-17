@@ -710,3 +710,20 @@ func TestActionsAndInstallLog(t *testing.T) {
 		t.Fatalf("%+v", out)
 	}
 }
+
+func TestRestoreClearsInstallLog(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.addBot("abcd1234", f.node.ID)
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004,
+		Bots: []protocol.BotState{{ID: "abcd1234", Status: protocol.StatusRunning}}})
+	okAgent(a)
+	f.login()
+	a.Send(protocol.TypeLog, protocol.LogLine{BotID: "abcd1234", Source: "install", Line: "instalação antiga"})
+	waitFor(t, func() bool { return len(f.h.InstallLog("abcd1234")) == 1 })
+	if r := f.do("POST", "/api/bots/abcd1234/restore", nil, nil); r.code != 200 {
+		t.Fatalf("%d %s", r.code, r.body)
+	}
+	if lines := f.h.InstallLog("abcd1234"); len(lines) != 0 {
+		t.Fatalf("old install lines kept: %+v", lines)
+	}
+}

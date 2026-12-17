@@ -26,6 +26,36 @@ type fakeOps struct {
 	deployCtx context.Context
 	prepErr   error
 	runErr    error
+
+	restoreGo  chan struct{}
+	restored   chan struct{}
+	restoreCtx context.Context
+	restoreErr error
+	appended   []string
+}
+
+func (f *fakeOps) PrepareRestore(id string) (func(context.Context) error, error) {
+	if f.prepErr != nil {
+		return nil, f.prepErr
+	}
+	return func(ctx context.Context) error {
+		f.mu.Lock()
+		f.restoreCtx = ctx
+		f.mu.Unlock()
+		if f.restoreGo != nil {
+			<-f.restoreGo
+		}
+		if f.restored != nil {
+			close(f.restored)
+		}
+		return f.restoreErr
+	}, nil
+}
+
+func (f *fakeOps) AppendInstallLog(id, line string) {
+	f.mu.Lock()
+	f.appended = append(f.appended, id+": "+line)
+	f.mu.Unlock()
 }
 
 func (f *fakeOps) PrepareDeploy(req protocol.DeployReq) (func(context.Context) error, error) {
@@ -57,7 +87,6 @@ func (f *fakeOps) Start(_ context.Context, id string) error {
 }
 func (f *fakeOps) Stop(context.Context, string) error                      { return nil }
 func (f *fakeOps) Restart(context.Context, string) error                   { return nil }
-func (f *fakeOps) Restore(context.Context, string) error                   { return nil }
 func (f *fakeOps) Delete(context.Context, string) error                    { return nil }
 func (f *fakeOps) SetEnv(context.Context, string, map[string]string) error { return nil }
 func (f *fakeOps) SetConfig(context.Context, protocol.BotSpec) error       { return nil }
@@ -321,5 +350,92 @@ func TestClientLogsSubscribeAfterTeardownUnsubscribes(t *testing.T) {
 	case <-br.ended:
 	case <-time.After(2 * time.Second):
 		t.Fatal("subscription leaked past teardown")
+	}
+}
+
+func TestClientRestoreRepliesImmediatelyAndSurvivesDisconnect(t *testing.T) {
+	srv, conns, _ := testPanel(t)
+	ops := &fakeOps{restoreGo: make(chan struct{}), restored: make(chan struct{})}
+	startClient(t, srv.URL, ops)
+	c := nextConn(t, conns)
+	readEnv(t, c)
+	sendCmd(t, c, "r1", protocol.TypeRestore, `{"botId":"abcd1234"}`)
+	if e := readEnv(t, c); e.ID != "r1" || e.Error != "" || string(e.Payload) != "{}" {
+		t.Fatalf("reply: %+v", e)
+	}
+	// The panel restarts mid-restore: the session goes away, the agent reconnects.
+	_ = c.Close(websocket.StatusGoingAway, "restart")
+	c2 := nextConn(t, conns)
+	readEnv(t, c2)
+	close(ops.restoreGo)
+	select {
+	case <-ops.restored:
+	case <-time.After(3 * time.Second):
+		t.Fatal("restore never finished")
+	}
+	ops.mu.Lock()
+	ctx := ops.restoreCtx
+	ops.mu.Unlock()
+	if ctx == nil || ctx.Err() != nil {
+		t.Fatalf("restore ran on a cancelled context: %v", ctx)
+	}
+}
+
+func TestClientRestoreFailureSurfaced(t *testing.T) {
+	srv, conns, _ := testPanel(t)
+	ops := &fakeOps{restoreErr: errors.New("disco cheio")}
+	startClient(t, srv.URL, ops)
+	c := nextConn(t, conns)
+	readEnv(t, c)
+	sendCmd(t, c, "r2", protocol.TypeRestore, `{"botId":"abcd1234"}`)
+	var gotLog, gotStatus bool
+	for i := 0; i < 3; i++ {
+		e := readEnv(t, c)
+		switch e.Type {
+		case protocol.TypeLog:
+			var l protocol.LogLine
+			_ = e.Decode(&l)
+			gotLog = l.Source == "install" && l.Line == "Erro: disco cheio"
+		case protocol.TypeBotStatus:
+			var st protocol.BotState
+			_ = e.Decode(&st)
+			gotStatus = st.Status == protocol.StatusInstallFailed
+		}
+	}
+	if !gotLog || !gotStatus {
+		t.Fatalf("log=%v status=%v", gotLog, gotStatus)
+	}
+	ops.mu.Lock()
+	defer ops.mu.Unlock()
+	if len(ops.appended) != 1 || ops.appended[0] != "abcd1234: Erro: disco cheio" {
+		t.Fatalf("install.log not written: %v", ops.appended)
+	}
+}
+
+func TestClientRestorePrepareErrorIsReplied(t *testing.T) {
+	srv, conns, _ := testPanel(t)
+	startClient(t, srv.URL, &fakeOps{prepErr: errors.New("Não há versão anterior para restaurar.")})
+	c := nextConn(t, conns)
+	readEnv(t, c)
+	sendCmd(t, c, "r3", protocol.TypeRestore, `{"botId":"abcd1234"}`)
+	if e := readEnv(t, c); e.ID != "r3" || e.Error != "Não há versão anterior para restaurar." {
+		t.Fatalf("reply: %+v", e)
+	}
+}
+
+func TestClientDeployFailureWrittenToInstallLog(t *testing.T) {
+	srv, conns, _ := testPanel(t)
+	ops := &fakeOps{runErr: errors.New("boom")}
+	startClient(t, srv.URL, ops)
+	c := nextConn(t, conns)
+	readEnv(t, c)
+	sendCmd(t, c, "6", protocol.TypeDeploy, `{"spec":{"id":"abcd1234"},"mode":"create"}`)
+	for i := 0; i < 3; i++ {
+		readEnv(t, c)
+	}
+	ops.mu.Lock()
+	defer ops.mu.Unlock()
+	if len(ops.appended) != 1 || ops.appended[0] != "abcd1234: Erro: boom" {
+		t.Fatalf("appended %v", ops.appended)
 	}
 }

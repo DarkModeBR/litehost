@@ -43,7 +43,8 @@ type Ops interface {
 	Start(ctx context.Context, id string) error
 	Stop(ctx context.Context, id string) error
 	Restart(ctx context.Context, id string) error
-	Restore(ctx context.Context, id string) error
+	PrepareRestore(id string) (run func(ctx context.Context) error, err error)
+	AppendInstallLog(id, line string)
 	Delete(ctx context.Context, id string) error
 	SetEnv(ctx context.Context, id string, env map[string]string) error
 	SetConfig(ctx context.Context, spec protocol.BotSpec) error
@@ -441,10 +442,7 @@ func (c *Client) handle(s *session, env protocol.Envelope) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		c.mu.Lock()
-		bg := c.runCtx
-		c.mu.Unlock()
-		go c.runDeploy(bg, ops, req.Spec.ID, run)
+		go c.runBackground(c.backgroundCtx(), ops, req.Spec.ID, run)
 		return struct{}{}, nil
 	case protocol.TypePreviewUpdate:
 		var req protocol.PreviewUpdateReq
@@ -482,8 +480,13 @@ func (c *Client) handle(s *session, env protocol.Envelope) (any, error) {
 		return nil, ops.Stop(ctx, ref.BotID)
 	case protocol.TypeRestart:
 		return nil, ops.Restart(ctx, ref.BotID)
-	case protocol.TypeRestore:
-		return nil, ops.Restore(ctx, ref.BotID)
+	case protocol.TypeRestore: // two-phase like deploy (R30)
+		run, err := ops.PrepareRestore(ref.BotID)
+		if err != nil {
+			return nil, err
+		}
+		go c.runBackground(c.backgroundCtx(), ops, ref.BotID, run)
+		return struct{}{}, nil
 	case protocol.TypeDelete:
 		return nil, ops.Delete(ctx, ref.BotID)
 	case protocol.TypeLogsSub:
@@ -504,15 +507,29 @@ func (c *Client) handle(s *session, env protocol.Envelope) (any, error) {
 	return nil, errors.New("comando desconhecido")
 }
 
-// runDeploy runs a prepared deploy and surfaces any failure to the panel.
-func (c *Client) runDeploy(ctx context.Context, ops Ops, id string, run func(context.Context) error) {
+// backgroundCtx is the agent's run context: long operations (deploy, restore) outlive the
+// panel session that requested them.
+func (c *Client) backgroundCtx() context.Context {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.runCtx == nil {
+		return context.Background()
+	}
+	return c.runCtx
+}
+
+// runBackground runs a prepared deploy or restore and surfaces any failure to the panel:
+// an "Erro:" install line (also written to install.log) and the bot's status (R12, R30).
+func (c *Client) runBackground(ctx context.Context, ops Ops, id string, run func(context.Context) error) {
 	err := run(ctx)
 	if err == nil {
 		return
 	}
-	slog.Error("deploy falhou", "bot", id, "error", err.Error())
+	slog.Error("operação falhou", "bot", id, "error", err.Error())
+	line := "Erro: " + err.Error()
+	ops.AppendInstallLog(id, line)
 	if env, e := protocol.NewEnvelope("", protocol.TypeLog, protocol.LogLine{
-		BotID: id, Source: "install", Line: "Erro: " + err.Error(), Time: time.Now().UnixMilli(),
+		BotID: id, Source: "install", Line: line, Time: time.Now().UnixMilli(),
 	}); e == nil {
 		c.Emit(env)
 	}
