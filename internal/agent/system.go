@@ -1,0 +1,146 @@
+package agent
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"litehost/internal/protocol"
+)
+
+// System performs privileged host operations (users, systemctl) through a Runner.
+// Every method validates the bot id before building any command.
+type System struct {
+	R   Runner
+	Lay Layout
+}
+
+func checkID(id string) error {
+	if !protocol.ValidBotID(id) {
+		return fmt.Errorf("id de bot inválido: %q", id)
+	}
+	return nil
+}
+
+func (s *System) run(name string, args ...string) error {
+	_, err := s.R.Run(context.Background(), name, args...)
+	return err
+}
+
+// EnsureUser creates the bot's system user unless it already exists.
+func (s *System) EnsureUser(id string) error {
+	if err := checkID(id); err != nil {
+		return err
+	}
+	u := UserName(id)
+	if err := s.run("id", "-u", u); err == nil {
+		return nil
+	}
+	return s.run("useradd", "--system", "--no-create-home",
+		"--home-dir", filepath.ToSlash(s.Lay.HomeDir(id)),
+		"--shell", "/usr/sbin/nologin", u)
+}
+
+// DeleteUser removes the bot's system user.
+func (s *System) DeleteUser(id string) error {
+	if err := checkID(id); err != nil {
+		return err
+	}
+	return s.run("userdel", UserName(id))
+}
+
+// Chown recursively gives dir to the bot's user without following symlinks.
+func (s *System) Chown(id, dir string) error {
+	if err := checkID(id); err != nil {
+		return err
+	}
+	u := UserName(id)
+	return s.run("chown", "-R", "-h", "-P", u+":"+u, filepath.ToSlash(dir))
+}
+
+func (s *System) DaemonReload() error { return s.run("systemctl", "daemon-reload") }
+
+// StartUnit clears any failed/start-limit state, enables and starts the unit.
+func (s *System) StartUnit(id string) error {
+	if err := checkID(id); err != nil {
+		return err
+	}
+	unit := s.Lay.UnitName(id)
+	for _, a := range []string{"reset-failed", "enable", "start"} {
+		if err := s.run("systemctl", a, unit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// StopUnit disables and stops the unit. It always attempts the stop, even if
+// disable fails; a disable failure caused by a unit that is not loaded/does
+// not exist is ignored. The first real error is returned.
+func (s *System) StopUnit(id string) error {
+	if err := checkID(id); err != nil {
+		return err
+	}
+	unit := s.Lay.UnitName(id)
+	disableErr := s.run("systemctl", "disable", unit)
+	if disableErr != nil && isUnitMissing(disableErr) {
+		disableErr = nil
+	}
+	if err := s.run("systemctl", "stop", unit); err != nil && disableErr == nil {
+		return err
+	}
+	return disableErr
+}
+
+func isUnitMissing(err error) bool {
+	m := strings.ToLower(err.Error())
+	return strings.Contains(m, "not loaded") || strings.Contains(m, "does not exist") ||
+		strings.Contains(m, "no such file") || strings.Contains(m, "not-found")
+}
+
+// RestartUnit clears failed state and restarts the unit.
+func (s *System) RestartUnit(id string) error {
+	if err := checkID(id); err != nil {
+		return err
+	}
+	unit := s.Lay.UnitName(id)
+	if err := s.run("systemctl", "reset-failed", unit); err != nil {
+		return err
+	}
+	return s.run("systemctl", "restart", unit)
+}
+
+// UnitStatus reads ActiveState and SubState (two lines, in that order).
+func (s *System) UnitStatus(id string) (protocol.BotStatus, error) {
+	if err := checkID(id); err != nil {
+		return "", err
+	}
+	out, err := s.R.Run(context.Background(), "systemctl", "show",
+		"-p", "ActiveState", "-p", "SubState", "--value", s.Lay.UnitName(id))
+	if err != nil {
+		return "", err
+	}
+	lines := strings.Split(strings.TrimSpace(strings.ReplaceAll(string(out), "\r", "")), "\n")
+	if len(lines) != 2 {
+		return "", fmt.Errorf("saída inesperada do systemctl show: %q", string(out))
+	}
+	return MapStatus(strings.TrimSpace(lines[0]), strings.TrimSpace(lines[1])), nil
+}
+
+// MapStatus converts systemd ActiveState/SubState to a BotStatus.
+func MapStatus(active, sub string) protocol.BotStatus {
+	switch active {
+	case "active":
+		return protocol.StatusRunning
+	case "activating":
+		if sub == "auto-restart" {
+			return protocol.StatusRestarting
+		}
+		return protocol.StatusRunning
+	case "failed":
+		return protocol.StatusFailed
+	default: // inactive, deactivating, anything else
+		return protocol.StatusStopped
+	}
+}
