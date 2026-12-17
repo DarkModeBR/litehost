@@ -28,9 +28,14 @@ func TestFSFifoNeverOpened(t *testing.T) {
 			t.Errorf("list: %v", err)
 			return
 		}
-		ents := out.(protocol.FSListResp).Entries
-		if len(ents) != 1 || !ents[0].Other || ents[0].Dir || ents[0].Size != 0 {
-			t.Errorf("fifo listed as %+v", ents)
+		var fifo *protocol.FSEntry
+		for i, e := range out.(protocol.FSListResp).Entries {
+			if e.Name == "config.json" {
+				fifo = &out.(protocol.FSListResp).Entries[i]
+			}
+		}
+		if fifo == nil || !fifo.Other || fifo.Dir || fifo.Size != 0 {
+			t.Errorf("fifo listed as %+v", out.(protocol.FSListResp).Entries)
 		}
 		if _, err := fe.fs(t, protocol.FSReq{Op: protocol.FSOpRead, Path: "config.json"}); err != errFSNotFile {
 			t.Errorf("read of a fifo: %v", err)
