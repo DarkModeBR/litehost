@@ -125,6 +125,24 @@ p {
   color: var(--muted);
 }
 
+/* breadcrumb back to a list page: "Bots /" */
+.crumb {
+  display: inline-block;
+  margin-bottom: 14px;
+  color: var(--muted);
+  font-size: 0.88rem;
+  text-decoration: none;
+}
+
+.crumb::after {
+  content: ' /';
+  color: var(--faint);
+}
+
+.crumb:hover {
+  color: var(--text);
+}
+
 @media (max-width: 760px) {
   .page {
     padding: 24px 16px 48px;
