@@ -240,3 +240,24 @@ func TestPragmas(t *testing.T) {
 		t.Fatal("FK not enforced")
 	}
 }
+
+func TestDeleteExpiredSessions(t *testing.T) {
+	s, _, _ := newStore(t)
+	now := time.Now()
+	s.CreateSession("old", now.Add(-time.Hour))
+	s.CreateSession("edge", now)
+	s.CreateSession("live", now.Add(time.Hour))
+	n, err := s.DeleteExpiredSessions(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("deleted %d, want 2", n)
+	}
+	if ok, _ := s.SessionValid("live", now); !ok {
+		t.Fatal("live session must survive")
+	}
+	if n, _ := s.DeleteExpiredSessions(now); n != 0 {
+		t.Fatalf("second purge deleted %d", n)
+	}
+}

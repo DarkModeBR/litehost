@@ -339,3 +339,12 @@ func (s *Store) DeleteAllSessions() error {
 	_, err := s.db.Exec(`DELETE FROM sessions`)
 	return err
 }
+
+// DeleteExpiredSessions removes sessions that are no longer valid at now and returns how many.
+func (s *Store) DeleteExpiredSessions(now time.Time) (int64, error) {
+	res, err := s.db.Exec(`DELETE FROM sessions WHERE expires_at <= ?`, ts(now))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}

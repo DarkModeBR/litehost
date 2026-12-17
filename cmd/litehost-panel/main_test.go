@@ -1,0 +1,162 @@
+package main
+
+import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"litehost/internal/panel/auth"
+	"litehost/internal/panel/secret"
+	"litehost/internal/panel/store"
+)
+
+func TestReadPassword(t *testing.T) {
+	for in, want := range map[string]string{
+		"senha-de-teste-123\n": "senha-de-teste-123", "senha-de-teste-123\r\n": "senha-de-teste-123",
+		"senha-de-teste-123": "senha-de-teste-123", " com espaço \n": " com espaço ", "a\nb\n": "a",
+	} {
+		got, err := readPassword(strings.NewReader(in))
+		if err != nil || got != want {
+			t.Errorf("%q → %q, %v", in, got, err)
+		}
+	}
+}
+
+func TestValidDomain(t *testing.T) {
+	for _, d := range []string{"localhost", "x.duckdns.org", "a-b.example.com"} {
+		if !validDomain(d) {
+			t.Errorf("%q rejected", d)
+		}
+	}
+	for _, d := range []string{"", "X.duckdns.org", "-a.org", "a_b.org", "a.org/x", "a.org:80", "semponto", "a..org", "https://a.org"} {
+		if validDomain(d) {
+			t.Errorf("%q accepted", d)
+		}
+	}
+}
+
+func TestAppRouting(t *testing.T) {
+	spa := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("SPA")) })
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("API:" + r.URL.Path)) })
+	app := newApp(api, spa)
+	for path, want := range map[string]string{"/qualquer": "SPA", "/": "SPA", "/api/nope": "API:/api/nope", "/install/agent.sh": "API:/install/agent.sh"} {
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Body.String() != want {
+			t.Errorf("%s → %q, want %q", path, rec.Body.String(), want)
+		}
+	}
+}
+
+var _ = fstest.MapFS{}
+
+func runCmd(t *testing.T, stdin string, args ...string) (string, string, error) {
+	t.Helper()
+	var out, errb bytes.Buffer
+	err := run(args, strings.NewReader(stdin), &out, &errb)
+	return out.String(), errb.String(), err
+}
+
+func testStore(t *testing.T, dir string) *store.Store {
+	t.Helper()
+	box, err := secret.LoadOrCreateKey(filepath.Join(dir, "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(dir, "panel.db"), box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return st
+}
+
+func TestSetupResetAddNode(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	if _, _, err := runCmd(t, "curta\n", "setup", "--domain", "x.duckdns.org", "--data", dir); err == nil {
+		t.Fatal("short password accepted")
+	}
+	if _, _, err := runCmd(t, "senha-de-teste-123\n", "setup", "--domain", "Inválido", "--data", dir); err == nil {
+		t.Fatal("bad domain accepted")
+	}
+	if _, _, err := runCmd(t, "senha-de-teste-123\r\n", "setup", "--domain", "x.duckdns.org", "--data", dir); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm()&0o077 != 0 && filepath.Separator == '/' {
+		t.Fatalf("data dir: %v %v", fi, err)
+	}
+	// second setup refuses
+	if _, _, err := runCmd(t, "outra-senha-123456\n", "setup", "--domain", "x.duckdns.org", "--data", dir); err == nil || !strings.Contains(err.Error(), "Já configurado") {
+		t.Fatalf("err %v", err)
+	}
+	if _, _, err := runCmd(t, "outra-senha-123456\n", "setup", "--force", "--domain", "y.duckdns.org", "--data", dir); err != nil {
+		t.Fatal(err)
+	}
+	st := testStore(t, dir)
+	h, _ := st.GetSetting("admin_hash")
+	if !auth.VerifyPassword(h, "outra-senha-123456") {
+		t.Fatal("password not stored")
+	}
+	if d, _ := st.GetSetting("domain"); d != "y.duckdns.org" {
+		t.Fatalf("domain %q", d)
+	}
+	st.CreateSession("s1", timeFuture())
+	st.Close()
+
+	if _, _, err := runCmd(t, "terceira-senha-123\n", "reset-password", "--data", dir); err != nil {
+		t.Fatal(err)
+	}
+	st = testStore(t, dir)
+	if ok, _ := st.SessionValid("s1", timeNow()); ok {
+		t.Fatal("sessions survived reset-password")
+	}
+	h, _ = st.GetSetting("admin_hash")
+	if !auth.VerifyPassword(h, "terceira-senha-123") {
+		t.Fatal("reset did not store")
+	}
+	st.Close()
+
+	out, _, err := runCmd(t, "", "add-node", "--name", "vps1", "--local", "--data", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := strings.TrimSuffix(out, "\n")
+	if len(tok) != 43 || strings.ContainsAny(tok, " \n") {
+		t.Fatalf("stdout must be only the token, got %q", out)
+	}
+	st = testStore(t, dir)
+	n, err := st.NodeByTokenHash(auth.HashToken(tok))
+	if err != nil || n.Name != "vps1" || !n.IsLocal {
+		t.Fatalf("%+v %v", n, err)
+	}
+}
+
+func TestSubcommands(t *testing.T) {
+	out, _, err := runCmd(t, "", "provision-script")
+	if err != nil || !strings.Contains(out, "set -euo pipefail") {
+		t.Fatalf("%v %q", err, out)
+	}
+	out, _, _ = runCmd(t, "", "--version")
+	if strings.TrimSpace(out) != version {
+		t.Fatalf("version %q", out)
+	}
+	if _, _, err := runCmd(t, "", "nada"); err == nil {
+		t.Fatal("unknown subcommand accepted")
+	}
+}
+
+func TestServeRequiresSetup(t *testing.T) {
+	_, _, err := runCmd(t, "", "serve", "--data", filepath.Join(t.TempDir(), "d"))
+	if err == nil || !strings.Contains(err.Error(), "litehost-panel setup") {
+		t.Fatalf("err %v", err)
+	}
+}
+
+func timeNow() time.Time    { return time.Now() }
+func timeFuture() time.Time { return time.Now().Add(time.Hour) }

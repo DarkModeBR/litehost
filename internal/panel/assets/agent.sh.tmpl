@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# LiteHost: instala (ou atualiza) o agente nesta máquina.
+# Uso: curl -fsSL {{.Origin}}/install/agent.sh | sudo bash -s -- <TOKEN>
+set -euo pipefail
+
+ORIGIN={{.QuotedOrigin}}
+CONFIG_JSON={{.QuotedConfig}}
+TOKEN="${1:-}"
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "Erro: rode este script como root (use sudo)." >&2
+  exit 1
+fi
+if [ ! -d /run/systemd/system ] || ! command -v systemctl >/dev/null 2>&1; then
+  echo "Erro: esta máquina não usa systemd." >&2
+  exit 1
+fi
+if ! command -v curl >/dev/null 2>&1; then
+  echo "Erro: o curl não está instalado (apt-get install -y curl)." >&2
+  exit 1
+fi
+if [ -z "$TOKEN" ]; then
+  echo "Erro: informe o token da máquina. Uso: bash -s -- <TOKEN>" >&2
+  exit 1
+fi
+if ! [[ "$TOKEN" =~ ^[A-Za-z0-9_-]{43}$ ]]; then
+  echo "Erro: token inválido. Copie o token inteiro exibido no painel." >&2
+  exit 1
+fi
+if ! grep -q '^VERSION_ID="22.04"' /etc/os-release 2>/dev/null || ! grep -q '^ID=ubuntu' /etc/os-release 2>/dev/null; then
+  echo "Aviso: este script foi feito para Ubuntu 22.04; continuando mesmo assim." >&2
+fi
+
+# ---- preparação da máquina (provision.sh) ----
+{{.Provision}}
+
+# ---- agente ----
+tmp="$(mktemp /usr/local/bin/.litehost-agent.XXXXXX)"
+trap 'rm -f "$tmp"' EXIT
+curl -fsSL -o "$tmp" "$ORIGIN/install/litehost-agent"
+chmod 0755 "$tmp"
+mv -f "$tmp" /usr/local/bin/litehost-agent
+
+mkdir -p /etc/litehost
+(
+  umask 077
+  printf '%s\n' "${CONFIG_JSON/@TOKEN@/$TOKEN}" > /etc/litehost/agent.json
+)
+chmod 0600 /etc/litehost/agent.json
+
+cat > /etc/systemd/system/litehost-agent.service <<'UNIT'
+[Unit]
+Description=LiteHost agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=root
+ExecStart=/usr/local/bin/litehost-agent -config /etc/litehost/agent.json
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable litehost-agent.service
+systemctl restart litehost-agent.service
+
+echo "Agente instalado. Ele já deve aparecer online no painel."

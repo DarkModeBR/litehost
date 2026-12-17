@@ -93,6 +93,9 @@ func NewServer(cfg Config, st *store.Store, h *hub.Hub, up *uploads.Uploads, lim
 	open("GET /api/agent/ws", h.ServeAgent)
 	open("GET /api/agent/download/{botId}", s.agentDownload)
 
+	open("GET /install/agent.sh", s.installScript)
+	open("GET /install/litehost-agent", s.installBinary)
+
 	open("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "Rota não encontrada.")
 	})
