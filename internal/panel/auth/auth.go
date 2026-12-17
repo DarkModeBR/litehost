@@ -135,23 +135,63 @@ func (l *Limiter) prune(ip string, now time.Time) []time.Time {
 	return keep
 }
 
+const sweepThreshold = 1024
+
+// key normalises an IP: IPv6 by its /64 prefix, IPv4 (and unparsable input) as is.
+func limiterKey(ip string) string {
+	addr := net.ParseIP(ip)
+	if addr == nil || addr.To4() != nil {
+		return ip
+	}
+	return addr.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
+// sweep removes every entry whose timestamps are all outside the window.
+func (l *Limiter) sweep(now time.Time) {
+	for k := range l.fails {
+		l.prune(k, now)
+	}
+}
+
 func (l *Limiter) Allowed(ip string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return len(l.prune(ip, now)) < l.max
+	return len(l.prune(limiterKey(ip), now)) < l.max
 }
 
 func (l *Limiter) Fail(ip string, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.prune(ip, now)
-	l.fails[ip] = append(l.fails[ip], now)
+	l.record(limiterKey(ip), now)
+}
+
+// record appends a failure, sweeping the map when it grows large.
+func (l *Limiter) record(k string, now time.Time) {
+	if len(l.fails) > sweepThreshold {
+		l.sweep(now)
+	}
+	l.prune(k, now)
+	l.fails[k] = append(l.fails[k], now)
+}
+
+// Take atomically checks and records an attempt. It returns false (recording
+// nothing) when the IP already has max attempts within the window. Call Reset
+// on successful login.
+func (l *Limiter) Take(ip string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	k := limiterKey(ip)
+	if len(l.prune(k, now)) >= l.max {
+		return false
+	}
+	l.record(k, now)
+	return true
 }
 
 func (l *Limiter) Reset(ip string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.fails, ip)
+	delete(l.fails, limiterKey(ip))
 }
 
 // SessionChecker is satisfied by the store.

@@ -1,9 +1,11 @@
 package auth
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -176,5 +178,57 @@ func TestClientIP(t *testing.T) {
 	r.RemoteAddr = "semporta"
 	if ClientIP(r) != "semporta" {
 		t.Fatal("fallback")
+	}
+}
+
+func TestLimiterTakeConcurrent(t *testing.T) {
+	l := NewLimiter(5, 15*time.Minute)
+	now := time.Now()
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	n := 0
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if l.Take("1.1.1.1", now) {
+				mu.Lock()
+				n++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if n != 5 {
+		t.Fatalf("Take true %d vezes, esperado 5", n)
+	}
+	l.Reset("1.1.1.1")
+	if !l.Take("1.1.1.1", now) {
+		t.Fatal("Reset deveria liberar")
+	}
+}
+
+func TestLimiterSweepAndIPv6(t *testing.T) {
+	l := NewLimiter(5, 15*time.Minute)
+	now := time.Now()
+	l.Fail("9.9.9.9", now)
+	for i := 0; i < sweepThreshold+1; i++ {
+		l.Fail(fmt.Sprintf("10.%d.%d.1", i/256, i%256), now.Add(time.Hour))
+	}
+	l.Fail("8.8.8.8", now.Add(time.Hour))
+	l.mu.Lock()
+	_, ok := l.fails["9.9.9.9"]
+	l.mu.Unlock()
+	if ok {
+		t.Fatal("IP antigo deveria ter sido varrido")
+	}
+	l2 := NewLimiter(2, time.Minute)
+	l2.Fail("2001:db8:1:2::1", now)
+	l2.Fail("2001:db8:1:2:ffff::9", now)
+	if l2.Allowed("2001:db8:1:2::77", now) {
+		t.Fatal("mesmo /64 deveria compartilhar orçamento")
+	}
+	if !l2.Allowed("2001:db8:1:3::1", now) {
+		t.Fatal("outro /64 deveria estar livre")
 	}
 }
