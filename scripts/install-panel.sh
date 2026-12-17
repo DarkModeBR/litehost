@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# LiteHost: instala (ou atualiza) o painel nesta máquina (Ubuntu 22.04).
+# Uso: curl -fsSL https://raw.githubusercontent.com/<seu-usuario>/<repo>/main/scripts/install-panel.sh | sudo bash
+set -euo pipefail
+
+REPO="${LITEHOST_REPO:-__LITEHOST_REPO__}"
+
+# Tudo dentro de main(), chamado na última linha: um download cortado não executa nada.
+main() {
+  local data=/var/lib/litehost/panel
+  local marker=$data/.installed
+  local bin=/usr/local/bin
+  local tmp="" domain="" pw1="" pw2="" token="" yn="" configured=0
+
+  trap 'rm -f "${tmp:-}"; unset pw1 pw2 token' EXIT
+
+  if [ "$REPO" = "__LITEHOST_REPO__" ] || ! [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    echo "Erro: repositório não definido. Rode com LITEHOST_REPO=<usuario>/<repo> (ex.: sudo LITEHOST_REPO=fulano/litehost bash)." >&2
+    exit 1
+  fi
+  if [ "$(id -u)" -ne 0 ]; then
+    echo "Erro: rode este script como root (use sudo)." >&2
+    exit 1
+  fi
+  if [ ! -d /run/systemd/system ] || ! command -v systemctl >/dev/null 2>&1; then
+    echo "Erro: esta máquina não usa systemd." >&2
+    exit 1
+  fi
+  if ! grep -q '^ID=ubuntu' /etc/os-release 2>/dev/null || ! grep -q '^VERSION_ID="22.04"' /etc/os-release 2>/dev/null; then
+    echo "Erro: este instalador foi feito para Ubuntu 22.04." >&2
+    exit 1
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "Erro: o curl não está instalado (apt-get install -y curl)." >&2
+    exit 1
+  fi
+
+  # Baixa um binário da última release para um arquivo temporário ao lado do destino.
+  download() { # $1 = nome do asset, $2 = destino
+    tmp="$(mktemp "$bin/.litehost-dl.XXXXXX")"
+    curl -fsSL -o "$tmp" "https://github.com/$REPO/releases/latest/download/$1"
+    if [ ! -s "$tmp" ]; then
+      echo "Erro: o download de $1 veio vazio." >&2
+      exit 1
+    fi
+    chmod 0755 "$tmp"
+    mv -f "$tmp" "$2"
+    tmp=""
+  }
+
+  if [ -f "$marker" ]; then
+    configured=1
+  fi
+
+  # ---------------- atualização: só troca os binários e reinicia ----------------
+  if [ "$configured" -eq 1 ]; then
+    echo "Painel já configurado: atualizando os binários."
+    systemctl stop litehost-panel.service litehost-agent.service 2>/dev/null || true
+    download litehost-panel "$bin/litehost-panel"
+    "$bin/litehost-panel" extract-agent "$bin/litehost-agent.new"
+    mv -f "$bin/litehost-agent.new" "$bin/litehost-agent"
+    systemctl start litehost-panel.service
+    systemctl start litehost-agent.service 2>/dev/null || true
+    echo "Atualização concluída."
+    return 0
+  fi
+
+  # ---------------- instalação nova ----------------
+  if [ ! -r /dev/tty ]; then
+    echo "Erro: não consegui abrir o terminal para perguntar o domínio e a senha. Rode por SSH em um terminal interativo." >&2
+    exit 1
+  fi
+
+  printf 'Domínio do painel (ex.: meupainel.duckdns.org): ' >/dev/tty
+  read -r domain </dev/tty
+  domain="${domain,,}"
+  if ! [[ "$domain" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]; then
+    echo "Erro: domínio inválido." >&2
+    exit 1
+  fi
+  if [[ "$domain" != *.duckdns.org ]]; then
+    printf 'Esse domínio não termina em .duckdns.org. Continuar mesmo assim? [s/N] ' >/dev/tty
+    read -r yn </dev/tty
+    case "$yn" in s | S | sim | SIM) ;; *) echo "Cancelado." >&2; exit 1 ;; esac
+  fi
+
+  while :; do
+    printf 'Senha do painel (mínimo 12 caracteres; não aparece ao digitar): ' >/dev/tty
+    read -rs pw1 </dev/tty
+    printf '\n' >/dev/tty
+    printf 'Repita a senha: ' >/dev/tty
+    read -rs pw2 </dev/tty
+    printf '\n' >/dev/tty
+    if [ "$pw1" != "$pw2" ]; then
+      echo "As senhas não conferem. Tente de novo." >/dev/tty
+    elif [ "${#pw1}" -lt 12 ]; then
+      echo "A senha precisa ter pelo menos 12 caracteres." >/dev/tty
+    else
+      break
+    fi
+  done
+  unset pw2
+
+  # O Let's Encrypt só emite o certificado se o nome apontar para esta máquina e a porta 80 estiver aberta.
+  local resolved myip
+  resolved="$(getent hosts "$domain" | awk '{print $1; exit}' || true)"
+  myip="$(curl -fsS --max-time 10 https://api.ipify.org 2>/dev/null || true)"
+  if [ -z "$resolved" ] || [ -z "$myip" ] || [ "$resolved" != "$myip" ]; then
+    echo "Aviso: $domain aponta para '${resolved:-nada}', mas o IP público desta máquina é '${myip:-desconhecido}'." >&2
+    echo "O certificado HTTPS (Let's Encrypt) só será emitido quando o DuckDNS apontar para esta máquina e a porta 80 estiver aberta." >&2
+    printf 'Continuar mesmo assim? [s/N] ' >/dev/tty
+    read -r yn </dev/tty
+    case "$yn" in s | S | sim | SIM) ;; *) echo "Cancelado." >&2; exit 1 ;; esac
+  fi
+
+  echo "==> Baixando o painel"
+  download litehost-panel "$bin/litehost-panel"
+
+  echo "==> Preparando a máquina (pacotes, Node, etc.; pode demorar alguns minutos)"
+  "$bin/litehost-panel" provision-script | bash
+
+  echo "==> Abrindo as portas 80 e 443 no firewall da máquina"
+  export DEBIAN_FRONTEND=noninteractive
+  echo 'iptables-persistent iptables-persistent/autosave_v4 boolean false' | debconf-set-selections
+  echo 'iptables-persistent iptables-persistent/autosave_v6 boolean false' | debconf-set-selections
+  apt-get -o DPkg::Lock::Timeout=600 install -y iptables iptables-persistent </dev/null
+  local port
+  for port in 80 443; do
+    # As imagens da Oracle terminam INPUT com um REJECT; -I coloca a regra acima dele.
+    iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null ||
+      iptables -I INPUT -p tcp --dport "$port" -j ACCEPT
+  done
+  netfilter-persistent save # as regras IPv6 não são alteradas
+
+  echo "==> Criando o usuário e o diretório de dados"
+  if ! id litehost >/dev/null 2>&1; then
+    useradd --system --home-dir /var/lib/litehost --no-create-home --shell /usr/sbin/nologin litehost
+  fi
+  mkdir -p /var/lib/litehost "$data"
+  chmod 0755 /var/lib/litehost
+  chown litehost:litehost "$data"
+  chmod 0700 "$data"
+
+  echo "==> Configurando o painel"
+  # A senha vai por stdin (printf é builtin: não aparece em argv nem no ambiente).
+  printf '%s\n' "$pw1" | runuser -u litehost -- "$bin/litehost-panel" setup --domain "$domain" --data "$data" --force
+  unset pw1
+
+  cat > /etc/systemd/system/litehost-panel.service <<UNIT
+[Unit]
+Description=LiteHost panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=litehost
+ExecStart=$bin/litehost-panel serve --data $data
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=$data
+ProtectHome=true
+PrivateTmp=true
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable litehost-panel.service
+  systemctl restart litehost-panel.service
+
+  echo "==> Registrando esta máquina como agente local"
+  token="$(runuser -u litehost -- "$bin/litehost-panel" add-node --name principal --local --data "$data")"
+  if ! [[ "$token" =~ ^[A-Za-z0-9_-]{43}$ ]]; then
+    echo "Erro: o painel não devolveu um token válido." >&2
+    exit 1
+  fi
+  mkdir -p /etc/litehost
+  (
+    umask 077
+    printf '{"panelUrl":"https://%s","token":"%s"}\n' "$domain" "$token" >/etc/litehost/agent.json
+  )
+  chmod 0600 /etc/litehost/agent.json
+  unset token
+
+  "$bin/litehost-panel" extract-agent "$bin/litehost-agent.new"
+  mv -f "$bin/litehost-agent.new" "$bin/litehost-agent"
+
+  # Mesma unit que o /install/agent.sh do painel instala nas outras máquinas.
+  cat > /etc/systemd/system/litehost-agent.service <<'UNIT'
+[Unit]
+Description=LiteHost agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=root
+ExecStart=/usr/local/bin/litehost-agent -config /etc/litehost/agent.json
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable litehost-agent.service
+  systemctl restart litehost-agent.service
+
+  # Marcador: só existe depois que tudo acima deu certo. Reexecutar passa a apenas atualizar.
+  : >"$marker"
+  chown litehost:litehost "$marker"
+
+  echo
+  echo "Painel pronto: https://$domain"
+  echo "Lembrete: abra as portas 80 e 443 (TCP, origem 0.0.0.0/0) na Security List da VCN no console da Oracle,"
+  echo "senão o certificado não será emitido e o painel não abrirá. Veja docs/INSTALACAO.md."
+  echo "O agente local conecta sozinho assim que o certificado HTTPS estiver ativo."
+}
+
+main "$@"

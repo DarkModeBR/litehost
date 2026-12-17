@@ -1,0 +1,33 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build
+        run: bash scripts/build.sh
+        env:
+          VERSION: ${{ github.ref_name }}
+      - name: Go tests
+        run: go test ./...
+      - name: Web tests
+        run: cd web && npx vitest run
+      - name: Publish release
+        run: gh release create "$GITHUB_REF_NAME" dist/litehost-panel dist/litehost-agent --generate-notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
