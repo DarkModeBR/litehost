@@ -467,6 +467,10 @@ func TestPanelBackupPanicIsRecorded(t *testing.T) {
 		t.Fatalf("run %v", err)
 	}
 	e.svc.CatchUp(context.Background())
+	// "Fazer agora" (the API) recovers too, and leaves the slot free.
+	if err := e.svc.Start(); !errors.Is(err, errInternal) || e.svc.Running() {
+		t.Fatalf("start %v, running %v", err, e.svc.Running())
+	}
 }
 
 func TestPanelSnapshotUsesItsOwnConnection(t *testing.T) {

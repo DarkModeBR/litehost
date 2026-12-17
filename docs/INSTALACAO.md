@@ -169,6 +169,8 @@ Se a VPS principal sumiu (conta perdida, instância apagada):
    shred -u ~/litehost-restore/painel.zip && rmdir ~/litehost-restore
    ```
 
+   No macOS, que não tem `shred`, use `rm -P ~/litehost-restore/painel.zip && rmdir ~/litehost-restore` (ou só `rm`).
+
 Depois disso:
 
 - As outras máquinas reconectam sozinhas assim que o domínio apontar para a VPS nova (mesmo domínio, mesmos tokens).
@@ -191,7 +193,11 @@ sudo systemctl start litehost-panel
 
 O `restore-backup` se recusa a rodar com o painel ligado e, sem `--force`, se já existir um painel na pasta. Para só conferir um zip, sem restaurar nada: `litehost-panel restore-backup --check <zip>`.
 
-**Se a restauração for interrompida no meio** (queda de energia, a VPS reiniciou): nada se perde. A troca dos arquivos é registrada num diário (`.restauracao-em-andamento.json`, na pasta de dados), e na próxima vez que o painel iniciar, ou que você rodar o `restore-backup`, ela é desfeita: os arquivos de antes voltam ao lugar. Depois é só rodar o `restore-backup` de novo. Se precisar fazer à mão, os arquivos de antes estão na pasta de dados com o sufixo `.antes-restauracao-<data>`: tire o sufixo deles (apagando antes o que estiver no lugar) com o painel parado.
+**Se a restauração for interrompida no meio** (queda de energia, a VPS reiniciou, o SSH caiu, Ctrl-C): nada se perde. A troca dos arquivos é registrada num diário (`.restauracao-em-andamento.json`, na pasta de dados) e tudo o que a restauração cria já nasce do usuário `litehost`, então na próxima vez que o painel iniciar, ou que você rodar o `restore-backup`, ela é desfeita: os arquivos de antes voltam ao lugar. Depois é só rodar o `restore-backup` de novo.
+
+- Se o painel não subir e o log (`journalctl -u litehost-panel`) disser **"Restauração interrompida … rode `sudo litehost-panel restore-backup --force --data … <zip>` de novo"**, faça isso (o `restore-backup` desfaz a troca anterior e restaura de novo), ou rode `sudo chown -R litehost:litehost /var/lib/litehost/panel` e reinicie o painel (`sudo systemctl restart litehost-panel`) para só desfazê-la.
+- Se o log disser que o diário está **ilegível ou incompleto**, o painel não desfaz nada nem abre o banco, para não apagar o que não devia. Os arquivos de antes estão na pasta de dados com o sufixo `.antes-restauracao-<data>`: com o painel parado, tire o sufixo deles (apagando antes o que estiver no lugar), apague o `.restauracao-em-andamento.json` e inicie o painel.
+- Pastas temporárias `.restore-*` ou `.snapshot-*` que o painel não consiga apagar só aparecem como aviso no log (ocupam espaço, nada mais); apague-as com `sudo rm -rf` com o painel parado.
 
 ## Perguntas frequentes
 

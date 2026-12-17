@@ -104,7 +104,7 @@ func TestRestoreBackupRepairsInterruptedRestore(t *testing.T) {
 	if err := os.Rename(filepath.Join(dst, "panel.db"), filepath.Join(dst, aside)); err != nil {
 		t.Fatal(err)
 	}
-	j := `{"staging":".restore-1","aside":{"panel.db":"` + aside + `"}}`
+	j := `{"staging":".restore-1","aside":{"panel.db":"` + aside + `","panel.db-wal":"","panel.db-shm":"","panel.db-journal":"","secret.key":"","acme":""}}`
 	if err := os.WriteFile(filepath.Join(dst, ".restauracao-em-andamento.json"), []byte(j), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -117,6 +117,16 @@ func TestRestoreBackupRepairsInterruptedRestore(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dst, "panel.db")); err != nil {
 		t.Fatal(err)
+	}
+	// An incomplete journal is refused: nothing undone, nothing restored.
+	if err := os.WriteFile(filepath.Join(dst, ".restauracao-em-andamento.json"), []byte(`{"aside":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runCmd(t, "", "restore-backup", "--force", "--data", dst, zp); err == nil || !strings.Contains(err.Error(), "incompleto") {
+		t.Fatalf("incomplete journal: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "panel.db")); err != nil {
+		t.Fatalf("panel.db touched: %v", err)
 	}
 }
 

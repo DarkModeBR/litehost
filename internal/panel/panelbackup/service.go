@@ -238,16 +238,26 @@ func (s *Service) Run(ctx context.Context) (out Status, outErr error) {
 
 // Start begins a panel backup in the background (the API's "Fazer agora"). ErrRunning and
 // ErrNoTarget are returned at once, with nothing recorded.
-func (s *Service) Start() error {
+func (s *Service) Start() (err error) {
 	if err := s.begin(); err != nil {
 		return err
 	}
+	started := false
+	defer func() { // a panic before the goroutine owns the slot must not keep it taken
+		if r := recover(); r != nil {
+			slog.Error("pânico ao iniciar o backup do painel", "panic", fmt.Sprint(r))
+			err = errInternal
+		}
+		if !started {
+			s.end()
+		}
+	}()
 	target, _, err := s.Target()
 	if err != nil {
-		s.end()
 		return err
 	}
 	s.event("running", "Preparando o backup do painel…", 0)
+	started = true
 	go func() {
 		defer s.end()
 		defer func() {

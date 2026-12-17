@@ -457,6 +457,7 @@ func TestRestoreElsewhereWhenOldMachineLostBot(t *testing.T) {
 	e.okBackupOf(srcBackup, b.ID, hold.node.ID, store.BackupAuto, "", 4)
 	fs := e.agent(src, 50)
 	fs.archive = lostBot
+	fs.cmdErr[protocol.TypeDelete] = errors.New(protocol.MsgBotNotFound)
 	fh := e.agent(hold, 50)
 	fh.setStored(srcBackup, []byte("dado"))
 	ft := e.agent(tgt, 50)
@@ -475,5 +476,9 @@ func TestRestoreElsewhereWhenOldMachineLostBot(t *testing.T) {
 	}
 	if _, _, confirms := ft.restores(); len(confirms) != 1 {
 		t.Fatal("no restore on the new machine")
+	}
+	// The old machine answered the delete with not-found: its copy is gone, no tombstone kept.
+	if ids := e.tombstones(src.node.ID); len(ids) != 0 {
+		t.Fatalf("tombstones left on the old machine: %v", ids)
 	}
 }

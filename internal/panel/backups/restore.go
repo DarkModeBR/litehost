@@ -395,7 +395,7 @@ func (s *Service) relocate(ctx context.Context, j *job, srcNode string, srcReq p
 		return nil
 	}
 	s.jobEvent(j.bot, j.name, "running", "Removendo o bot da máquina anterior…", 0)
-	if err := s.botCall(ctx, oldNode, protocol.TypeDelete, j.bot.ID); err != nil {
+	if err := s.botCall(ctx, oldNode, protocol.TypeDelete, j.bot.ID); err != nil && message(err) != protocol.MsgBotNotFound {
 		slog.Warn("falha ao remover o bot da máquina anterior; será removido quando ela reconectar",
 			"bot", j.bot.ID, "node", oldNode, "error", err.Error())
 		return nil

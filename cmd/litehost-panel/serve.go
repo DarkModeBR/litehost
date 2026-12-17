@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -73,12 +74,18 @@ func cmdServe(args []string, stderr io.Writer) error {
 	defer unlock()
 	// A restore-backup stopped half-way is undone before the database is opened (else a
 	// missing panel.db would become a new, empty one), and crash leftovers are removed.
-	repaired, err := panelbackup.Recover(*data)
+	// A temporary dir it cannot remove only costs disk space: a warning, never a stop.
+	rec, err := panelbackup.Recover(*data)
 	if err != nil {
+		slog.Error("o painel não pode abrir o banco", "error", err.Error())
 		return err
 	}
-	if repaired {
+	if rec.Repaired {
 		slog.Warn("uma restauração do backup do painel tinha sido interrompida no meio; ela foi desfeita e os arquivos de antes voltaram ao lugar")
+	}
+	if len(rec.Leftovers) > 0 {
+		slog.Warn("pastas temporárias de uma cópia ou restauração interrompida não puderam ser apagadas; apague-as com sudo rm -rf",
+			"dir", *data, "pastas", strings.Join(rec.Leftovers, " "))
 	}
 	st, err := openStore(*data)
 	if err != nil {

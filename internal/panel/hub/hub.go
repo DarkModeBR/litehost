@@ -279,9 +279,14 @@ func (h *Hub) cleanTombstone(ctx context.Context, j *jobs.Jobs, nodeID, botID st
 	cctx, cancel := context.WithTimeout(ctx, orphanTimeout)
 	defer cancel()
 	if err := h.Call(cctx, nodeID, protocol.TypeDelete, protocol.BotRef{BotID: botID}, nil); err != nil {
-		slog.Warn("falha ao remover a cópia antiga do bot; nova tentativa quando a máquina reconectar",
-			"node", nodeID, "bot", botID, "error", err.Error())
-		return
+		if err.Error() != protocol.MsgBotNotFound {
+			slog.Warn("falha ao remover a cópia antiga do bot; nova tentativa quando a máquina reconectar",
+				"node", nodeID, "bot", botID, "error", err.Error())
+			return
+		}
+		// The agent's not-found answer: the copy is already gone (e.g. the machine was
+		// reinstalled), which is what the tombstone asked for.
+		slog.Info("a máquina já não tem a cópia antiga do bot", "node", nodeID, "bot", botID)
 	}
 	if err := h.st.DeleteTombstone(botID, nodeID); err != nil {
 		slog.Warn("falha ao apagar marca de remoção", "node", nodeID, "bot", botID, "error", err.Error())

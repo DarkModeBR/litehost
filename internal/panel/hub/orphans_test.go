@@ -189,3 +189,20 @@ func TestRehomeBotMovesLogSubscription(t *testing.T) {
 		t.Fatal("subscription not replayed on the new machine")
 	}
 }
+
+// The agent's not-found answer to the delete means the copy is already gone (a machine
+// reinstalled, or a bot it lost): that is what the tombstone asked for, so it is cleared.
+func TestReconnectClearsTombstoneWhenBotAlreadyGone(t *testing.T) {
+	f := setup(t)
+	f.h.SetJobs(jobs.New())
+	if _, err := f.st.AddTombstone("gone0001", f.node.ID); err != nil {
+		t.Fatal(err)
+	}
+	a := f.connect(t, f.node.ID, f.token)
+	env := expectEnv(t, a, protocol.TypeDelete)
+	if botRef(t, env) != "gone0001" {
+		t.Fatal("wrong bot")
+	}
+	_ = a.Reply(env.ID, nil, protocol.MsgBotNotFound)
+	waitFor(t, "tombstone cleared", func() bool { return len(f.tombstones(t, f.node.ID)) == 0 })
+}

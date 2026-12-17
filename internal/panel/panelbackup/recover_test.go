@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"hash/crc32"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -113,9 +114,9 @@ func TestRecoverUndoesInterruptedSwap(t *testing.T) {
 		}
 	}
 
-	repaired, err := Recover(dst)
-	if err != nil || !repaired {
-		t.Fatalf("recover %v %v", repaired, err)
+	rec, err := Recover(dst)
+	if err != nil || !rec.Repaired || len(rec.Leftovers) != 0 {
+		t.Fatalf("recover %+v %v", rec, err)
 	}
 	assertOldPanel(t, dst, old)
 	for _, pat := range []string{".snapshot-*", ".restore-*"} {
@@ -124,8 +125,8 @@ func TestRecoverUndoesInterruptedSwap(t *testing.T) {
 		}
 	}
 	// Nothing to do the second time; and the restore now works.
-	if repaired, err := Recover(dst); err != nil || repaired {
-		t.Fatalf("second recover %v %v", repaired, err)
+	if rec, err := Recover(dst); err != nil || rec.Repaired {
+		t.Fatalf("second recover %+v %v", rec, err)
 	}
 	if _, err := Restore(zp, dst, true); err != nil {
 		t.Fatal(err)
@@ -145,8 +146,8 @@ func TestRecoverInterruptedFreshRestore(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dst, "secret.key")); err != nil {
 		t.Fatalf("the key was not in yet: %v", err)
 	}
-	if repaired, err := Recover(dst); err != nil || !repaired {
-		t.Fatalf("recover %v %v", repaired, err)
+	if rec, err := Recover(dst); err != nil || !rec.Repaired {
+		t.Fatalf("recover %+v %v", rec, err)
 	}
 	// Back to an empty data dir (a half restore never looks like a panel).
 	if left, _ := os.ReadDir(dst); len(left) != 0 {
@@ -165,7 +166,7 @@ func TestRecoverRejectsForeignJournal(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.Remove(outside)
-	j := `{"staging":".restore-1","aside":{"panel.db":"../fora.txt"}}`
+	j := `{"staging":".restore-1","aside":{"panel.db":"../fora.txt","panel.db-wal":"","panel.db-shm":"","panel.db-journal":"","secret.key":"","acme":""}}`
 	if err := os.WriteFile(filepath.Join(dst, journalName), []byte(j), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -276,5 +277,71 @@ func TestCheckReadsWholeZip(t *testing.T) {
 	_ = os.WriteFile(cut, b[:len(b)/2], 0o600)
 	if _, err := Check(cut); err == nil {
 		t.Fatal("cut zip accepted")
+	}
+}
+
+// A journal missing any of the swap's files is corrupt: nothing is undone (a missing entry
+// would read as "absent before the swap" and its undo would remove the live file).
+func TestRecoverRefusesIncompleteJournal(t *testing.T) {
+	for _, j := range []string{
+		`{"aside":{}}`,
+		`{"staging":".restore-1","aside":{}}`,
+		`{"staging":".restore-1","aside":{"panel.db":"","panel.db-wal":"","panel.db-shm":"","panel.db-journal":"","secret.key":""}}`,
+		`{"staging":"../x","aside":{"panel.db":"","panel.db-wal":"","panel.db-shm":"","panel.db-journal":"","secret.key":"","acme":""}}`,
+	} {
+		dst := t.TempDir()
+		old := oldPanel(t, dst)
+		if err := os.WriteFile(filepath.Join(dst, journalName), []byte(j), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Recover(dst)
+		if err == nil || !strings.Contains(err.Error(), "incompleto") {
+			t.Fatalf("%s: %v", j, err)
+		}
+		for name, body := range old {
+			if got, err := os.ReadFile(filepath.Join(dst, filepath.FromSlash(name))); err != nil || string(got) != body {
+				t.Fatalf("%s: %s = %q, %v", j, name, got, err)
+			}
+		}
+	}
+}
+
+// What an interrupted root restore-backup leaves, seen by the panel's own user: a journal it
+// can't read stops the start with the way out; a staging dir it can't remove is only listed.
+func TestRecoverPermissionDenied(t *testing.T) {
+	denied := &fs.PathError{Op: "open", Err: fs.ErrPermission}
+	origRead, origRemove := readJournal, removeAll
+	t.Cleanup(func() { readJournal, removeAll = origRead, origRemove })
+
+	dst := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dst, journalName), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readJournal = func(string) ([]byte, error) { return nil, denied }
+	_, err := Recover(dst)
+	if err == nil || !strings.Contains(err.Error(), "sudo litehost-panel restore-backup --force --data "+dst) ||
+		!strings.Contains(err.Error(), "sudo chown -R litehost:litehost "+dst) {
+		t.Fatalf("unreadable journal: %v", err)
+	}
+
+	readJournal = origRead
+	dst = t.TempDir()
+	for _, d := range []string{".restore-9", ".snapshot-9"} {
+		if err := os.MkdirAll(filepath.Join(dst, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	removeAll = func(p string) error {
+		if strings.Contains(p, ".restore-") {
+			return denied
+		}
+		return os.RemoveAll(p)
+	}
+	rec, err := Recover(dst)
+	if err != nil || rec.Repaired || len(rec.Leftovers) != 1 || rec.Leftovers[0] != ".restore-9" {
+		t.Fatalf("leftovers: %+v %v", rec, err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, ".snapshot-9")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("snapshot leftover kept: %v", err)
 	}
 }

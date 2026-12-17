@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"litehost/internal/panel/panelbackup"
@@ -58,11 +59,14 @@ func cmdRestoreBackup(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	defer release()
-	repaired, err := panelbackup.Recover(*data)
+	rec, err := panelbackup.Recover(*data)
 	if err != nil {
 		return err
 	}
-	if repaired {
+	for _, d := range rec.Leftovers {
+		fmt.Fprintf(stderr, "Aviso: não consegui apagar a pasta temporária %s.\n", filepath.Join(*data, d))
+	}
+	if rec.Repaired {
 		fmt.Fprintln(stderr, "Uma restauração anterior tinha sido interrompida no meio; ela foi desfeita e os arquivos de antes voltaram ao lugar.")
 	}
 	m, err := panelbackup.Restore(zipPath, *data, *force)

@@ -372,11 +372,17 @@ func Restore(zipPath, dataDir string, force bool) (Manifest, error) {
 	if err := os.Chmod(staging, 0o700); err != nil {
 		return Manifest{}, err
 	}
+	// Everything a restore creates in the data dir belongs to the data dir's owner from the
+	// start: if a root restore-backup is interrupted, the panel (its own user) can still undo
+	// it and sweep the staging dir.
+	if err := chownLike(dataDir, staging); err != nil {
+		return Manifest{}, err
+	}
 	for name, f := range files {
 		if name == manifestName {
 			continue
 		}
-		if err := extract(f, staging); err != nil {
+		if err := extract(f, staging, dataDir); err != nil {
 			return Manifest{}, err
 		}
 	}
@@ -395,11 +401,11 @@ func Restore(zipPath, dataDir string, force bool) (Manifest, error) {
 	return m, nil
 }
 
-// extract writes one validated entry under dir (0600 files, 0700 dirs), enforcing its size
-// limit on the bytes actually read.
-func extract(f *zip.File, dir string) (err error) {
+// extract writes one validated entry under dir (0600 files, 0700 dirs, owned like dataDir),
+// enforcing its size limit on the bytes actually read.
+func extract(f *zip.File, dir, dataDir string) (err error) {
 	dst := filepath.Join(dir, filepath.FromSlash(f.Name))
-	if err := mkdirs(dir, filepath.Dir(dst)); err != nil {
+	if err := mkdirs(dir, filepath.Dir(dst), dataDir); err != nil {
 		return err
 	}
 	rc, err := f.Open()
@@ -409,6 +415,10 @@ func extract(f *zip.File, dir string) (err error) {
 	defer rc.Close()
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
+		return err
+	}
+	if err := chownLike(dataDir, dst); err != nil {
+		out.Close()
 		return err
 	}
 	defer func() {
@@ -433,8 +443,8 @@ func extract(f *zip.File, dir string) (err error) {
 	return out.Sync()
 }
 
-// mkdirs creates dst and its parents up to root with mode 0700.
-func mkdirs(root, dst string) error {
+// mkdirs creates dst and its parents up to root with mode 0700, owned like dataDir.
+func mkdirs(root, dst, dataDir string) error {
 	rel, err := filepath.Rel(root, dst)
 	if err != nil || rel == "." {
 		return err
@@ -443,6 +453,9 @@ func mkdirs(root, dst string) error {
 	for _, part := range strings.Split(rel, string(filepath.Separator)) {
 		p = filepath.Join(p, part)
 		if err := os.Mkdir(p, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+			return err
+		}
+		if err := chownLike(dataDir, p); err != nil {
 			return err
 		}
 	}
@@ -578,6 +591,9 @@ func writeJournal(dataDir string, j journal) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
+	if err := chownLike(dataDir, tmp); err != nil { // the panel's user must be able to read it
+		return err
+	}
 	if err := os.Rename(tmp, filepath.Join(dataDir, journalName)); err != nil {
 		return err
 	}
@@ -642,43 +658,89 @@ func validAside(name, aside string) bool {
 	return ok && rest != "" && !strings.ContainsAny(rest, `/\:`) && !strings.Contains(rest, "..")
 }
 
+// Recovery is what Recover did.
+type Recovery struct {
+	// Repaired: a restore stopped in the middle of its swap was undone.
+	Repaired bool
+	// Leftovers are temporary dirs that could not be removed (e.g. left by a root
+	// restore-backup and seen by the panel's user): only disk space, never a reason to stop.
+	Leftovers []string
+}
+
+// interrupted is the error for an interrupted restore that this process cannot undo (its
+// journal or files belong to root and the panel runs as its own user).
+func interrupted(dataDir string, cause error) error {
+	return fmt.Errorf("Restauração interrompida em %s e não foi possível desfazê-la daqui (%v): rode `sudo litehost-panel restore-backup --force --data %s <zip>` de novo (ou `sudo chown -R litehost:litehost %s` e reinicie o painel para desfazê-la).", dataDir, cause, dataDir, dataDir)
+}
+
+// readJournal and removeAll are Recover's file access (test hooks).
+var (
+	readJournal = os.ReadFile
+	removeAll   = os.RemoveAll
+)
+
 // Recover makes dataDir safe to open: a restore that stopped in the middle of its swap is
-// undone (the files that were there before go back; repaired=true), and the temporary dirs
-// a crash can leave (.snapshot-*, .restore-*, each with a copy of the database) are removed.
-// Call it holding the data dir's lock, before the database is opened.
-func Recover(dataDir string) (repaired bool, err error) {
-	b, err := os.ReadFile(filepath.Join(dataDir, journalName))
+// undone (the files that were there before go back), and the temporary dirs a crash can
+// leave (.snapshot-*, .restore-*, each with a copy of the database) are removed. A journal
+// that can't be read, is incomplete, or whose swap can't be undone is an error: the caller
+// must not open the database. Call it holding the data dir's lock, before the database is
+// opened.
+func Recover(dataDir string) (Recovery, error) {
+	var out Recovery
+	b, err := readJournal(filepath.Join(dataDir, journalName))
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 	case err != nil:
-		return false, err
+		return out, interrupted(dataDir, err)
 	default:
-		var j journal
-		if json.Unmarshal(b, &j) != nil || j.Aside == nil {
-			return false, fmt.Errorf("O diário da restauração interrompida (%s) está ilegível; confira os arquivos *.antes-restauracao-* em %s.", journalName, dataDir)
+		j, err := parseJournal(b)
+		if err != nil {
+			return out, fmt.Errorf("O diário da restauração interrompida (%s) está ilegível ou incompleto, então nada foi desfeito; confira os arquivos *.antes-restauracao-* em %s (veja \"Backup do painel e recuperação\" em docs/INSTALACAO.md).", journalName, dataDir)
 		}
 		if err := undoSwap(dataDir, j); err != nil {
-			return false, fmt.Errorf("Falha ao desfazer a restauração interrompida: %v", err)
+			if errors.Is(err, fs.ErrPermission) {
+				return out, interrupted(dataDir, err)
+			}
+			return out, fmt.Errorf("Falha ao desfazer a restauração interrompida: %v", err)
 		}
-		repaired = true
+		out.Repaired = true
 	}
 	_ = os.Remove(filepath.Join(dataDir, journalName+".tmp"))
 	entries, err := os.ReadDir(dataDir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return repaired, nil
+			return out, nil
 		}
-		return repaired, err
+		return out, err
 	}
 	for _, e := range entries {
 		n := e.Name()
 		if e.IsDir() && (strings.HasPrefix(n, ".snapshot-") || strings.HasPrefix(n, ".restore-")) {
-			if err := os.RemoveAll(filepath.Join(dataDir, n)); err != nil {
-				return repaired, err
+			if err := removeAll(filepath.Join(dataDir, n)); err != nil {
+				out.Leftovers = append(out.Leftovers, n)
 			}
 		}
 	}
-	return repaired, nil
+	return out, nil
+}
+
+// parseJournal reads a swap journal and refuses an incomplete one: every file of the swap
+// must be listed (a missing entry would read as "absent before the swap", and its undo would
+// remove the live file) and the staging dir must be a restore's.
+func parseJournal(b []byte) (journal, error) {
+	var j journal
+	if err := json.Unmarshal(b, &j); err != nil {
+		return j, err
+	}
+	if !strings.HasPrefix(j.Staging, ".restore-") || strings.ContainsAny(j.Staging, `/\:`) || strings.Contains(j.Staging, "..") {
+		return j, errors.New("staging inválido")
+	}
+	for _, name := range swapNames {
+		if _, ok := j.Aside[name]; !ok {
+			return j, fmt.Errorf("falta %s", name)
+		}
+	}
+	return j, nil
 }
 
 func syncDir(dir string) {
