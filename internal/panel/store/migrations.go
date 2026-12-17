@@ -1,0 +1,45 @@
+package store
+
+// migrations are applied in order, each in its own transaction.
+var migrations = []string{
+	`CREATE TABLE nodes (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		token_hash TEXT NOT NULL UNIQUE,
+		hostname TEXT NOT NULL DEFAULT '',
+		agent_version TEXT NOT NULL DEFAULT '',
+		is_local INTEGER NOT NULL DEFAULT 0,
+		total_mb INTEGER NOT NULL DEFAULT 0,
+		swap_mb INTEGER NOT NULL DEFAULT 0,
+		cpus INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL,
+		last_seen INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE TABLE bots (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		node_id TEXT NOT NULL REFERENCES nodes(id),
+		language TEXT NOT NULL,
+		entry TEXT NOT NULL,
+		memory_mb INTEGER NOT NULL,
+		enabled INTEGER NOT NULL DEFAULT 1,
+		status TEXT NOT NULL DEFAULT 'stopped',
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	);
+	CREATE INDEX bots_node ON bots(node_id);
+	CREATE TABLE bot_env (
+		bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+		key TEXT NOT NULL,
+		value BLOB NOT NULL,
+		PRIMARY KEY (bot_id, key)
+	);
+	CREATE TABLE sessions (
+		token_hash TEXT PRIMARY KEY,
+		expires_at INTEGER NOT NULL
+	);
+	CREATE TABLE settings (
+		key TEXT PRIMARY KEY,
+		value TEXT NOT NULL
+	);`,
+}

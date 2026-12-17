@@ -1,0 +1,341 @@
+// Package store is the panel's SQLite persistence layer.
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"litehost/internal/panel/secret"
+	"litehost/internal/protocol"
+)
+
+// ErrNotFound is returned when a row does not exist.
+var ErrNotFound = errors.New("não encontrado")
+
+type Node struct {
+	ID, Name, TokenHash, Hostname, AgentVersion string
+	IsLocal                                     bool
+	TotalMB, SwapMB, CPUs                       int
+	CreatedAt, LastSeen                         time.Time
+}
+
+type Bot struct {
+	ID, Name, NodeID string
+	Language         protocol.Language
+	Entry            string
+	MemoryMB         int
+	Enabled          bool
+	Status           protocol.BotStatus
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+}
+
+type Store struct {
+	db  *sql.DB
+	box *secret.Box
+}
+
+// Open opens (creating if needed) the database and runs migrations.
+func Open(path string, box *secret.Box) (*Store, error) {
+	q := url.Values{}
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "foreign_keys(1)")
+	q.Add("_pragma", "busy_timeout(5000)")
+	dsn := "file:" + url.PathEscape(path) + "?" + q.Encode()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	s := &Store{db: db, box: box}
+	if err := s.migrate(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) migrate() error {
+	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY)`); err != nil {
+		return err
+	}
+	var cur int
+	if err := s.db.QueryRow(`SELECT COALESCE(MAX(version),0) FROM schema_version`).Scan(&cur); err != nil {
+		return err
+	}
+	for i := cur; i < len(migrations); i++ {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(migrations[i]); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("migração %d: %w", i+1, err)
+		}
+		if _, err := tx.Exec(`INSERT INTO schema_version(version) VALUES (?)`, i+1); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ts(t time.Time) int64 { return t.Unix() }
+
+func fromTS(v int64) time.Time {
+	if v == 0 {
+		return time.Time{}
+	}
+	return time.Unix(v, 0).UTC()
+}
+
+func checkAffected(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ---- nodes ----
+
+const nodeCols = `id, name, token_hash, hostname, agent_version, is_local, total_mb, swap_mb, cpus, created_at, last_seen`
+
+type scanner interface{ Scan(...any) error }
+
+func scanNode(r scanner) (Node, error) {
+	var n Node
+	var local int
+	var created, seen int64
+	if err := r.Scan(&n.ID, &n.Name, &n.TokenHash, &n.Hostname, &n.AgentVersion, &local,
+		&n.TotalMB, &n.SwapMB, &n.CPUs, &created, &seen); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Node{}, ErrNotFound
+		}
+		return Node{}, err
+	}
+	n.IsLocal = local != 0
+	n.CreatedAt, n.LastSeen = fromTS(created), fromTS(seen)
+	return n, nil
+}
+
+func (s *Store) CreateNode(name, tokenHash string, isLocal bool) (Node, error) {
+	id := protocol.NewBotID()
+	now := time.Now()
+	if _, err := s.db.Exec(`INSERT INTO nodes(id, name, token_hash, is_local, created_at) VALUES (?,?,?,?,?)`,
+		id, name, tokenHash, b2i(isLocal), ts(now)); err != nil {
+		return Node{}, err
+	}
+	return scanNode(s.db.QueryRow(`SELECT `+nodeCols+` FROM nodes WHERE id=?`, id))
+}
+
+func (s *Store) NodeByTokenHash(h string) (Node, error) {
+	return scanNode(s.db.QueryRow(`SELECT `+nodeCols+` FROM nodes WHERE token_hash=?`, h))
+}
+
+func (s *Store) ListNodes() ([]Node, error) {
+	rows, err := s.db.Query(`SELECT ` + nodeCols + ` FROM nodes ORDER BY created_at, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Node
+	for rows.Next() {
+		n, err := scanNode(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateNodeInfo(id string, h protocol.Hello, seen time.Time) error {
+	return checkAffected(s.db.Exec(`UPDATE nodes SET hostname=?, agent_version=?, total_mb=?, swap_mb=?, cpus=?, last_seen=? WHERE id=?`,
+		h.Hostname, h.AgentVersion, h.TotalMB, h.SwapMB, h.CPUs, ts(seen), id))
+}
+
+func (s *Store) DeleteNode(id string) error {
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM bots WHERE node_id=?`, id).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return errors.New("Remova os bots desta máquina primeiro.")
+	}
+	return checkAffected(s.db.Exec(`DELETE FROM nodes WHERE id=?`, id))
+}
+
+// ---- bots ----
+
+const botCols = `id, name, node_id, language, entry, memory_mb, enabled, status, created_at, updated_at`
+
+func scanBot(r scanner) (Bot, error) {
+	var b Bot
+	var en int
+	var created, updated int64
+	if err := r.Scan(&b.ID, &b.Name, &b.NodeID, &b.Language, &b.Entry, &b.MemoryMB, &en, &b.Status, &created, &updated); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Bot{}, ErrNotFound
+		}
+		return Bot{}, err
+	}
+	b.Enabled = en != 0
+	b.CreatedAt, b.UpdatedAt = fromTS(created), fromTS(updated)
+	return b, nil
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func (s *Store) CreateBot(b Bot) error {
+	now := ts(time.Now())
+	status := b.Status
+	if status == "" {
+		status = protocol.StatusStopped
+	}
+	_, err := s.db.Exec(`INSERT INTO bots(`+botCols+`) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		b.ID, b.Name, b.NodeID, string(b.Language), b.Entry, b.MemoryMB, b2i(b.Enabled), string(status), now, now)
+	return err
+}
+
+func (s *Store) GetBot(id string) (Bot, error) {
+	return scanBot(s.db.QueryRow(`SELECT `+botCols+` FROM bots WHERE id=?`, id))
+}
+
+func (s *Store) ListBots() ([]Bot, error) {
+	rows, err := s.db.Query(`SELECT ` + botCols + ` FROM bots ORDER BY created_at, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Bot
+	for rows.Next() {
+		b, err := scanBot(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// UpdateBot updates name, node, language, entry, memory and enabled.
+func (s *Store) UpdateBot(b Bot) error {
+	return checkAffected(s.db.Exec(`UPDATE bots SET name=?, node_id=?, language=?, entry=?, memory_mb=?, enabled=?, updated_at=? WHERE id=?`,
+		b.Name, b.NodeID, string(b.Language), b.Entry, b.MemoryMB, b2i(b.Enabled), ts(time.Now()), b.ID))
+}
+
+func (s *Store) SetBotStatus(id string, st protocol.BotStatus) error {
+	return checkAffected(s.db.Exec(`UPDATE bots SET status=?, updated_at=? WHERE id=?`, string(st), ts(time.Now()), id))
+}
+
+func (s *Store) DeleteBot(id string) error {
+	return checkAffected(s.db.Exec(`DELETE FROM bots WHERE id=?`, id))
+}
+
+// ---- env ----
+
+func (s *Store) GetEnv(botID string) (map[string]string, error) {
+	rows, err := s.db.Query(`SELECT key, value FROM bot_env WHERE bot_id=?`, botID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var k string
+		var v []byte
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		plain, err := s.box.Open(v)
+		if err != nil {
+			return nil, fmt.Errorf("variável %s: %w", k, err)
+		}
+		out[k] = string(plain)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SetEnv(botID string, env map[string]string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM bot_env WHERE bot_id=?`, botID); err != nil {
+		return err
+	}
+	for k, v := range env {
+		if _, err := tx.Exec(`INSERT INTO bot_env(bot_id, key, value) VALUES (?,?,?)`, botID, k, s.box.Seal([]byte(v))); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ---- settings ----
+
+func (s *Store) GetSetting(key string) (string, error) {
+	var v string
+	err := s.db.QueryRow(`SELECT value FROM settings WHERE key=?`, key).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return v, err
+}
+
+func (s *Store) SetSetting(key, value string) error {
+	_, err := s.db.Exec(`INSERT INTO settings(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
+	return err
+}
+
+// ---- sessions ----
+
+func (s *Store) CreateSession(tokenHash string, expires time.Time) error {
+	_, err := s.db.Exec(`INSERT OR REPLACE INTO sessions(token_hash, expires_at) VALUES (?,?)`, tokenHash, ts(expires))
+	return err
+}
+
+func (s *Store) SessionValid(tokenHash string, now time.Time) (bool, error) {
+	var exp int64
+	err := s.db.QueryRow(`SELECT expires_at FROM sessions WHERE token_hash=?`, tokenHash).Scan(&exp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return exp > ts(now), nil
+}
+
+func (s *Store) DeleteSession(tokenHash string) error {
+	_, err := s.db.Exec(`DELETE FROM sessions WHERE token_hash=?`, tokenHash)
+	return err
+}
+
+func (s *Store) DeleteAllSessions() error {
+	_, err := s.db.Exec(`DELETE FROM sessions`)
+	return err
+}

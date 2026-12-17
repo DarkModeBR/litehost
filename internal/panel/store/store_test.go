@@ -1,0 +1,242 @@
+package store
+
+import (
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"litehost/internal/panel/secret"
+	"litehost/internal/protocol"
+)
+
+func newStore(t *testing.T) (*Store, string, *secret.Box) {
+	t.Helper()
+	dir := t.TempDir()
+	box, err := secret.LoadOrCreateKey(filepath.Join(dir, "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "panel.db")
+	s, err := Open(path, box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s, path, box
+}
+
+func mkBot(t *testing.T, s *Store) (Node, Bot) {
+	t.Helper()
+	n, err := s.CreateNode("vps1", "hash1", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Bot{ID: "abcd1234", Name: "meubot", NodeID: n.ID, Language: protocol.LangNode,
+		Entry: "index.js", MemoryMB: 128, Enabled: true, Status: protocol.StatusStopped}
+	if err := s.CreateBot(b); err != nil {
+		t.Fatal(err)
+	}
+	return n, b
+}
+
+func TestEnvEncryptedAtRest(t *testing.T) {
+	s, _, _ := newStore(t)
+	_, b := mkBot(t, s)
+	if got, err := s.GetEnv(b.ID); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("empty env: %v %v", got, err)
+	}
+	if err := s.SetEnv(b.ID, map[string]string{"TOKEN": "segredo"}); err != nil {
+		t.Fatal(err)
+	}
+	var raw []byte
+	if err := s.db.QueryRow(`SELECT value FROM bot_env WHERE bot_id=? AND key='TOKEN'`, b.ID).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "segredo") {
+		t.Fatal("stored in plaintext")
+	}
+	got, err := s.GetEnv(b.ID)
+	if err != nil || got["TOKEN"] != "segredo" {
+		t.Fatalf("got %v %v", got, err)
+	}
+	if err := s.SetEnv(b.ID, map[string]string{"OUTRO": "1"}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.GetEnv(b.ID)
+	if len(got) != 1 || got["OUTRO"] != "1" {
+		t.Fatalf("replace failed: %v", got)
+	}
+}
+
+func TestBotCRUD(t *testing.T) {
+	s, _, _ := newStore(t)
+	_, b := mkBot(t, s)
+	bots, err := s.ListBots()
+	if err != nil || len(bots) != 1 || bots[0].Name != "meubot" {
+		t.Fatalf("%v %v", bots, err)
+	}
+	if err := s.SetBotStatus(b.ID, protocol.StatusRunning); err != nil {
+		t.Fatal(err)
+	}
+	g, _ := s.GetBot(b.ID)
+	if g.Status != protocol.StatusRunning || g.CreatedAt.IsZero() {
+		t.Fatalf("%+v", g)
+	}
+	g.Name = "novo"
+	g.MemoryMB = 256
+	if err := s.UpdateBot(g); err != nil {
+		t.Fatal(err)
+	}
+	g2, _ := s.GetBot(b.ID)
+	if g2.Name != "novo" || g2.MemoryMB != 256 {
+		t.Fatalf("%+v", g2)
+	}
+	if err := s.UpdateBot(Bot{ID: "zzzzzzzz"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("got %v", err)
+	}
+	if err := s.SetBotStatus("zzzzzzzz", protocol.StatusStopped); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := s.GetBot("zzzzzzzz"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("got %v", err)
+	}
+	s.SetEnv(b.ID, map[string]string{"A": "b"})
+	if err := s.DeleteBot(b.ID); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	s.db.QueryRow(`SELECT COUNT(*) FROM bot_env`).Scan(&n)
+	if n != 0 {
+		t.Fatalf("env rows left: %d", n)
+	}
+}
+
+func TestNodes(t *testing.T) {
+	s, _, _ := newStore(t)
+	n, _ := mkBot(t, s)
+	if !protocol.ValidBotID(n.ID) {
+		t.Fatalf("id %q", n.ID)
+	}
+	got, err := s.NodeByTokenHash("hash1")
+	if err != nil || got.ID != n.ID {
+		t.Fatalf("%v %v", got, err)
+	}
+	if _, err := s.NodeByTokenHash("nope"); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	seen := time.Unix(1700000000, 0)
+	if err := s.UpdateNodeInfo(n.ID, protocol.Hello{AgentVersion: "1.0", Hostname: "h", TotalMB: 1000, SwapMB: 2000, CPUs: 2}, seen); err != nil {
+		t.Fatal(err)
+	}
+	ns, _ := s.ListNodes()
+	if len(ns) != 1 || ns[0].Hostname != "h" || ns[0].CPUs != 2 || !ns[0].LastSeen.Equal(seen) || ns[0].LastSeen.Location() != time.UTC {
+		t.Fatalf("%+v", ns)
+	}
+	if err := s.UpdateNodeInfo("zzzzzzzz", protocol.Hello{}, seen); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+}
+
+func TestDeleteNodeWithBots(t *testing.T) {
+	s, _, _ := newStore(t)
+	n, b := mkBot(t, s)
+	err := s.DeleteNode(n.ID)
+	if err == nil || err.Error() != "Remova os bots desta máquina primeiro." {
+		t.Fatalf("got %v", err)
+	}
+	s.DeleteBot(b.ID)
+	if err := s.DeleteNode(n.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteNode(n.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestSessions(t *testing.T) {
+	s, _, _ := newStore(t)
+	now := time.Now()
+	if err := s.CreateSession("t1", now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := s.SessionValid("t1", now); !ok {
+		t.Fatal("should be valid")
+	}
+	if ok, _ := s.SessionValid("t1", now.Add(2*time.Hour)); ok {
+		t.Fatal("should be expired")
+	}
+	if ok, _ := s.SessionValid("nope", now); ok {
+		t.Fatal("unknown valid")
+	}
+	s.CreateSession("t2", now.Add(time.Hour))
+	if err := s.DeleteSession("t1"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := s.SessionValid("t1", now); ok {
+		t.Fatal("deleted valid")
+	}
+	if err := s.DeleteAllSessions(); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := s.SessionValid("t2", now); ok {
+		t.Fatal("all should be gone")
+	}
+}
+
+func TestSettings(t *testing.T) {
+	s, _, _ := newStore(t)
+	if _, err := s.GetSetting("domain"); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	s.SetSetting("domain", "a")
+	s.SetSetting("domain", "b")
+	if v, _ := s.GetSetting("domain"); v != "b" {
+		t.Fatalf("got %q", v)
+	}
+}
+
+func TestReopenKeepsData(t *testing.T) {
+	s, path, box := newStore(t)
+	_, b := mkBot(t, s)
+	s.SetEnv(b.ID, map[string]string{"TOKEN": "x"})
+	s.SetSetting("admin_hash", "h")
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := Open(path, box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	if bots, _ := s2.ListBots(); len(bots) != 1 {
+		t.Fatalf("bots %v", bots)
+	}
+	if e, _ := s2.GetEnv(b.ID); e["TOKEN"] != "x" {
+		t.Fatalf("env %v", e)
+	}
+	if v, _ := s2.GetSetting("admin_hash"); v != "h" {
+		t.Fatal("setting")
+	}
+	var v int
+	s2.db.QueryRow(`SELECT COUNT(*) FROM schema_version`).Scan(&v)
+	if v != len(migrations) {
+		t.Fatalf("schema_version rows %d want %d", v, len(migrations))
+	}
+}
+
+func TestPragmas(t *testing.T) {
+	s, _, _ := newStore(t)
+	var jm string
+	var fk, bt int
+	s.db.QueryRow(`PRAGMA journal_mode`).Scan(&jm)
+	s.db.QueryRow(`PRAGMA foreign_keys`).Scan(&fk)
+	s.db.QueryRow(`PRAGMA busy_timeout`).Scan(&bt)
+	if jm != "wal" || fk != 1 || bt != 5000 {
+		t.Fatalf("pragmas: %s %d %d", jm, fk, bt)
+	}
+	if err := s.CreateBot(Bot{ID: "abcd1234", NodeID: "nonexist"}); err == nil {
+		t.Fatal("FK not enforced")
+	}
+}
