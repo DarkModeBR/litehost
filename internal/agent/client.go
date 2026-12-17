@@ -1,0 +1,485 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"litehost/internal/protocol"
+)
+
+const (
+	readLimit      = 4 << 20
+	pingEvery      = 30 * time.Second
+	queueSize      = 1024
+	sendBlockMax   = 5 * time.Second
+	metricsEvery   = 5 * time.Second
+	maxZipBytes    = 110 << 20
+	fetchTimeout   = 15 * time.Minute
+	backoffMin     = time.Second
+	backoffMax     = 30 * time.Second
+	backoffResetAt = 60 * time.Second
+)
+
+// Ops is the set of bot operations the panel can request (implemented by *Deployer).
+type Ops interface {
+	Deploy(ctx context.Context, req protocol.DeployReq) error
+	PreviewUpdate(ctx context.Context, botID string, zipFiles []string) (protocol.PreviewUpdateResp, error)
+	Start(ctx context.Context, id string) error
+	Stop(ctx context.Context, id string) error
+	Restart(ctx context.Context, id string) error
+	Restore(ctx context.Context, id string) error
+	Delete(ctx context.Context, id string) error
+	SetEnv(ctx context.Context, id string, env map[string]string) error
+	SetConfig(ctx context.Context, spec protocol.BotSpec) error
+	States(ctx context.Context) []protocol.BotState
+}
+
+// Config is the agent's on-disk configuration.
+type Config struct {
+	PanelURL string `json:"panelUrl"`
+	Token    string `json:"token"`
+}
+
+// LoadConfig reads and validates the agent config file.
+func LoadConfig(path string) (Config, error) {
+	var c Config
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return c, fmt.Errorf("não foi possível ler a configuração: %w", err)
+	}
+	if err := json.Unmarshal(b, &c); err != nil {
+		return c, fmt.Errorf("configuração inválida: %w", err)
+	}
+	if c.PanelURL == "" || c.Token == "" {
+		return c, errors.New("configuração incompleta: panelUrl e token são obrigatórios")
+	}
+	return c, nil
+}
+
+// Client keeps the agent connected to the panel.
+type Client struct {
+	PanelURL, Token, Version string
+	Ops                      Ops
+	Metrics                  *Collector
+	Logs                     *LogManager
+	HelloInfo                func() protocol.Hello
+
+	mu     sync.Mutex
+	cur    *session
+	runCtx context.Context
+}
+
+// baseURL validates PanelURL (https only; plain http only for loopback) and returns it without a trailing slash.
+func (c *Client) baseURL() (*url.URL, error) {
+	u, err := url.Parse(strings.TrimRight(c.PanelURL, "/"))
+	if err != nil || u.Host == "" {
+		return nil, errors.New("URL do painel inválida")
+	}
+	switch {
+	case u.Scheme == "https":
+	case u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost"):
+	default:
+		return nil, errors.New("a URL do painel deve usar https://")
+	}
+	return u, nil
+}
+
+func (c *Client) wsURL() (string, error) {
+	u, err := c.baseURL()
+	if err != nil {
+		return "", err
+	}
+	if u.Scheme == "https" {
+		u.Scheme = "wss"
+	} else {
+		u.Scheme = "ws"
+	}
+	return u.String() + "/api/agent/ws", nil
+}
+
+// Run connects to the panel and serves until ctx is cancelled, reconnecting with backoff.
+func (c *Client) Run(ctx context.Context) error {
+	wsurl, err := c.wsURL()
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.runCtx = ctx
+	c.mu.Unlock()
+	delay := backoffMin
+	for {
+		start := time.Now()
+		err := c.connectOnce(ctx, wsurl)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if time.Since(start) >= backoffResetAt {
+			delay = backoffMin
+		}
+		slog.Warn("conexão com o painel encerrada", "error", errText(err), "retry_in", delay.String())
+		jitter := 0.8 + 0.4*rand.Float64()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(float64(delay) * jitter)):
+		}
+		if delay *= 2; delay > backoffMax {
+			delay = backoffMax
+		}
+	}
+}
+
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+type session struct {
+	c      *Client
+	conn   *websocket.Conn
+	ctx    context.Context
+	cancel context.CancelFunc
+	out    chan protocol.Envelope
+
+	mu     sync.Mutex
+	ticker context.CancelFunc // metrics loop
+}
+
+func (c *Client) connectOnce(ctx context.Context, wsurl string) error {
+	dctx, dcancel := context.WithTimeout(ctx, 20*time.Second)
+	conn, _, err := websocket.Dial(dctx, wsurl, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + c.Token}},
+	})
+	dcancel()
+	if err != nil {
+		return err
+	}
+	conn.SetReadLimit(readLimit)
+	sctx, cancel := context.WithCancel(ctx)
+	s := &session{c: c, conn: conn, ctx: sctx, cancel: cancel, out: make(chan protocol.Envelope, queueSize)}
+	defer func() {
+		cancel()
+		c.mu.Lock()
+		if c.cur == s {
+			c.cur = nil
+		}
+		c.mu.Unlock()
+		s.stopMetrics()
+		if c.Logs != nil {
+			c.Logs.UnsubscribeAll()
+		}
+		_ = conn.CloseNow()
+	}()
+
+	var hello protocol.Hello
+	if c.HelloInfo != nil {
+		hello = c.HelloInfo()
+	}
+	hello.AgentVersion = c.Version
+	if hello.Bots == nil {
+		hello.Bots = []protocol.BotState{}
+	}
+	env, err := protocol.NewEnvelope("", protocol.TypeHello, hello)
+	if err != nil {
+		return err
+	}
+	if err := writeEnv(sctx, conn, env); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.cur = s
+	c.mu.Unlock()
+	slog.Info("conectado ao painel")
+
+	go s.writer()
+	go s.pinger()
+	return s.reader()
+}
+
+func writeEnv(ctx context.Context, conn *websocket.Conn, env protocol.Envelope) error {
+	b, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+	wctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	return conn.Write(wctx, websocket.MessageText, b)
+}
+
+func (s *session) writer() {
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case env := <-s.out:
+			if err := writeEnv(s.ctx, s.conn, env); err != nil {
+				slog.Warn("falha ao enviar ao painel", "error", err.Error())
+				s.cancel()
+				_ = s.conn.CloseNow()
+				return
+			}
+		}
+	}
+}
+
+func (s *session) pinger() {
+	t := time.NewTicker(pingEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-t.C:
+			pctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+			err := s.conn.Ping(pctx)
+			cancel()
+			if err != nil {
+				slog.Warn("ping ao painel falhou", "error", err.Error())
+				s.cancel()
+				_ = s.conn.CloseNow()
+				return
+			}
+		}
+	}
+}
+
+// send enqueues env. Replies and bot.status are reliable (block up to 5 s); the rest are dropped when the queue is full.
+func (s *session) send(env protocol.Envelope) {
+	switch env.Type {
+	case protocol.TypeReply, protocol.TypeBotStatus:
+		t := time.NewTimer(sendBlockMax)
+		defer t.Stop()
+		select {
+		case s.out <- env:
+		case <-s.ctx.Done():
+		case <-t.C:
+			slog.Warn("fila de envio cheia; mensagem descartada", "type", env.Type)
+		}
+	default:
+		select {
+		case s.out <- env:
+		default:
+		}
+	}
+}
+
+// Emit enqueues an event for the panel; it is dropped while disconnected. Safe for concurrent use.
+func (c *Client) Emit(env protocol.Envelope) {
+	c.mu.Lock()
+	s := c.cur
+	c.mu.Unlock()
+	if s != nil {
+		s.send(env)
+	}
+}
+
+func (s *session) reader() error {
+	for {
+		_, data, err := s.conn.Read(s.ctx)
+		if err != nil {
+			return err
+		}
+		var env protocol.Envelope
+		if err := json.Unmarshal(data, &env); err != nil {
+			s.reply("", nil, errors.New("requisição inválida"))
+			continue
+		}
+		go s.dispatch(env)
+	}
+}
+
+func (s *session) reply(id string, payload any, err error) {
+	env := protocol.Envelope{ID: id, Type: protocol.TypeReply}
+	if err != nil {
+		env.Error = err.Error()
+	} else if payload != nil {
+		if raw, merr := json.Marshal(payload); merr == nil {
+			env.Payload = raw
+		}
+	}
+	s.send(env)
+}
+
+func (s *session) dispatch(env protocol.Envelope) {
+	if !protocol.IsAgentCommand(env.Type) {
+		s.reply(env.ID, nil, errors.New("comando desconhecido"))
+		return
+	}
+	payload, err := s.c.handle(s, env)
+	s.reply(env.ID, payload, err)
+}
+
+var errBadRequest = errors.New("requisição inválida")
+
+func (c *Client) handle(s *session, env protocol.Envelope) (any, error) {
+	ctx := s.ctx
+	ops := c.Ops
+	if ops == nil {
+		return nil, errors.New("agente não configurado")
+	}
+	var ref protocol.BotRef
+	switch env.Type {
+	case protocol.TypeDeploy:
+		var req protocol.DeployReq
+		if env.Decode(&req) != nil {
+			return nil, errBadRequest
+		}
+		c.mu.Lock()
+		bg := c.runCtx
+		c.mu.Unlock()
+		go func() {
+			if err := ops.Deploy(bg, req); err != nil {
+				slog.Error("deploy falhou", "bot", req.Spec.ID, "error", err.Error())
+			}
+		}()
+		return struct{}{}, nil
+	case protocol.TypePreviewUpdate:
+		var req protocol.PreviewUpdateReq
+		if env.Decode(&req) != nil {
+			return nil, errBadRequest
+		}
+		return ops.PreviewUpdate(ctx, req.BotID, req.ZipFiles)
+	case protocol.TypeSetEnv:
+		var req protocol.SetEnvReq
+		if env.Decode(&req) != nil {
+			return nil, errBadRequest
+		}
+		return nil, ops.SetEnv(ctx, req.BotID, req.Env)
+	case protocol.TypeSetConfig:
+		var req protocol.SetConfigReq
+		if env.Decode(&req) != nil {
+			return nil, errBadRequest
+		}
+		return nil, ops.SetConfig(ctx, req.Spec)
+	case protocol.TypeMetricsSub:
+		s.startMetrics()
+		return nil, nil
+	case protocol.TypeMetricsUnsub:
+		s.stopMetrics()
+		return nil, nil
+	}
+	// remaining commands take a BotRef
+	if env.Decode(&ref) != nil {
+		return nil, errBadRequest
+	}
+	switch env.Type {
+	case protocol.TypeStart:
+		return nil, ops.Start(ctx, ref.BotID)
+	case protocol.TypeStop:
+		return nil, ops.Stop(ctx, ref.BotID)
+	case protocol.TypeRestart:
+		return nil, ops.Restart(ctx, ref.BotID)
+	case protocol.TypeRestore:
+		return nil, ops.Restore(ctx, ref.BotID)
+	case protocol.TypeDelete:
+		return nil, ops.Delete(ctx, ref.BotID)
+	case protocol.TypeLogsSub:
+		if c.Logs != nil && protocol.ValidBotID(ref.BotID) {
+			c.Logs.Subscribe(ref.BotID)
+		}
+		return nil, nil
+	case protocol.TypeLogsUnsub:
+		if c.Logs != nil && protocol.ValidBotID(ref.BotID) {
+			c.Logs.Unsubscribe(ref.BotID)
+		}
+		return nil, nil
+	}
+	return nil, errors.New("comando desconhecido")
+}
+
+func (s *session) startMetrics() {
+	if s.c.Metrics == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ticker != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(s.ctx)
+	s.ticker = cancel
+	go func() {
+		t := time.NewTicker(metricsEvery)
+		defer t.Stop()
+		for {
+			if m, err := s.c.Metrics.Sample(time.Now()); err == nil {
+				if env, err := protocol.NewEnvelope("", protocol.TypeMetrics, m); err == nil {
+					s.send(env)
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+		}
+	}()
+}
+
+func (s *session) stopMetrics() {
+	s.mu.Lock()
+	if s.ticker != nil {
+		s.ticker()
+		s.ticker = nil
+	}
+	s.mu.Unlock()
+}
+
+// Fetch downloads the uploaded zip for botID from the panel into a temp file.
+func (c *Client) Fetch(ctx context.Context, botID string) (string, func(), error) {
+	if !protocol.ValidBotID(botID) {
+		return "", nil, fmt.Errorf("id de bot inválido: %q", botID)
+	}
+	u, err := c.baseURL()
+	if err != nil {
+		return "", nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String()+"/api/agent/download/"+botID, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	resp, err := (&http.Client{Timeout: fetchTimeout}).Do(req)
+	if err != nil {
+		return "", nil, fmt.Errorf("falha ao baixar o zip do painel: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", nil, fmt.Errorf("o painel recusou o download do zip (HTTP %d)", resp.StatusCode)
+	}
+	f, err := os.CreateTemp("", "litehost-zip-*.zip")
+	if err != nil {
+		return "", nil, err
+	}
+	name := f.Name()
+	cleanup := func() { _ = os.Remove(name) }
+	_ = f.Chmod(0o600)
+	n, err := io.Copy(f, io.LimitReader(resp.Body, maxZipBytes+1))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("falha ao baixar o zip do painel: %w", err)
+	}
+	if n > maxZipBytes {
+		cleanup()
+		return "", nil, errors.New("o zip excede o limite de 110 MB")
+	}
+	return name, cleanup, nil
+}
