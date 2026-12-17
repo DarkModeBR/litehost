@@ -3,8 +3,16 @@ package api_test
 import (
 	"archive/zip"
 	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -102,5 +110,85 @@ func TestPanelBackupStatusAndStart(t *testing.T) {
 	r.json(t, &view)
 	if !view.Last.Available {
 		t.Fatalf("view online %s", r.body)
+	}
+}
+
+// A snapshot that fails after bytes were sent drops the connection: the browser sees a cut
+// download, never a zip that looks whole.
+func TestPanelBackupDownloadAbortsAfterFirstByte(t *testing.T) {
+	f := setup(t, 0)
+	f.login()
+	noise := make([]byte, 64<<10)
+	if _, err := rand.Read(noise); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.SetSetting("ruido", hex.EncodeToString(noise)); err != nil { // panel.db fills the zip's buffer
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(f.up.Dir)
+	if err := os.Remove(filepath.Join(dir, "secret.key")); err != nil { // read after panel.db
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest("GET", f.srv.URL+"/api/panel-backup/download", nil)
+	req.Header.Set("Origin", origin)
+	for _, c := range f.client.Jar.Cookies(req.URL) {
+		req.AddCookie(c)
+	}
+	res, err := f.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 || res.Header.Get("Content-Type") != "application/zip" {
+		t.Fatalf("%d %v", res.StatusCode, res.Header)
+	}
+	body, err := io.ReadAll(res.Body)
+	if err == nil {
+		t.Fatalf("download ended cleanly after the snapshot failed (%d bytes)", len(body))
+	}
+	if len(body) == 0 {
+		t.Fatal("nothing was sent before the failure")
+	}
+}
+
+// While a panel backup runs, the download probe answers 409 at once (it would only wait).
+func TestPanelBackupDownloadBusyWhileRunning(t *testing.T) {
+	f := setup(t, 0)
+	f.login()
+	release, err := f.jobs().Heavy(context.Background(), "painel")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	// The fixture's machine (not the panel's) is online, so "Fazer agora" starts and then
+	// queues on the slot; its agent refuses the tunnel, so the backup ends fast once released.
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004})
+	a.Handle(func(env protocol.Envelope) (any, error) { return nil, errors.New("recusado no teste") })
+	if r := f.do("POST", "/api/panel-backup", nil, nil); r.code != 202 {
+		t.Fatalf("start %d %s", r.code, r.body)
+	}
+	for _, path := range []string{"/api/panel-backup/download?probe=1", "/api/panel-backup/download"} {
+		r := f.do("GET", path, nil, nil)
+		if r.code != 409 || r.errMsg(t) != panelbackup.ErrBusyDownload.Error() {
+			t.Fatalf("%s: %d %s", path, r.code, r.body)
+		}
+	}
+	release()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var st struct {
+			Running bool `json:"running"`
+		}
+		f.do("GET", "/api/panel-backup", nil, nil).json(t, &st)
+		if !st.Running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("backup never ended")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if r := f.do("GET", "/api/panel-backup/download?probe=1", nil, nil); r.code != 200 {
+		t.Fatalf("probe after: %d %s", r.code, r.body)
 	}
 }

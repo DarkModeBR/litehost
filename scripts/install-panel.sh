@@ -153,6 +153,15 @@ main() {
   echo "==> Baixando o painel"
   download litehost-panel "$bin/litehost-panel"
 
+  if [ -n "$restore" ]; then
+    # Confere o zip inteiro agora (cada arquivo lido, CRC conferido), antes dos passos demorados.
+    echo "==> Conferindo o backup do painel"
+    if ! "$bin/litehost-panel" restore-backup --check "$restore" >/dev/null; then
+      echo "Erro: $restore não é um backup do painel válido (veja a mensagem acima). Nada foi instalado." >&2
+      exit 1
+    fi
+  fi
+
   echo "==> Preparando a máquina (pacotes, Node, etc.; pode demorar alguns minutos)"
   "$bin/litehost-panel" provision-script | bash
 
@@ -302,11 +311,27 @@ UNIT
   : >"$marker"
   chown litehost:litehost "$marker"
 
+  # O zip do backup tem a chave que abre as variáveis dos bots: com o painel restaurado, ele
+  # não fica nesta máquina (as cópias continuam na máquina que guarda os backups do painel).
+  local removed=0
+  if [ -n "$restore" ] && [ -f "$restore" ]; then
+    if command -v shred >/dev/null 2>&1; then
+      shred -u "$restore" && removed=1
+    else
+      rm -f "$restore" && removed=1
+    fi
+  fi
+
   echo
   echo "Painel pronto: https://$domain"
   if [ -n "$restore" ]; then
-    echo "Painel restaurado do backup: a senha é a mesma do painel antigo (esqueceu? veja "Esqueci a senha" em docs/INSTALACAO.md)."
+    echo "Painel restaurado do backup: a senha é a mesma do painel antigo (esqueceu? veja “Esqueci a senha” em docs/INSTALACAO.md)."
     echo "As outras máquinas reconectam sozinhas assim que o DuckDNS apontar para esta VPS."
+    if [ "$removed" -eq 1 ]; then
+      echo "O zip do backup ($restore) foi apagado desta máquina: ele tem a chave das variáveis dos bots."
+    else
+      echo "Apague o zip do backup desta máquina: sudo shred -u $restore"
+    fi
   fi
   echo "Lembrete: abra as portas 80 e 443 (TCP, origem 0.0.0.0/0) na Security List da VCN no console da Oracle,"
   echo "senão o certificado não será emitido e o painel não abrirá. Veja docs/INSTALACAO.md."

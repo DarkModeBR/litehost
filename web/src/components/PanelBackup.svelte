@@ -2,13 +2,24 @@
   // Configurações → Backup do painel: the panel's own copy (database, the key that opens the
   // bots' variables, certificates), kept on a machine of another account. "Fazer agora" runs
   // one in the background (progress as panel.backup events); "Baixar agora" asks the panel
-  // first (probe) so a refusal shows as a toast, then hands the browser a plain link.
+  // first (probe) so a refusal shows as a toast, then hands the browser a plain link; while a
+  // backup runs it waits (both copy the database). The status is asked again every few
+  // seconds while one runs, so a lost done/failed event can't leave the card stuck.
   import { onMount } from 'svelte'
+  import { get } from 'svelte/store'
   import { api } from '../lib/api.js'
   import { nodeOnline, onPanelBackup, panelBackup } from '../lib/live.js'
   import { formatBytes, formatDate, since } from '../lib/format.js'
   import { jobText } from '../lib/backups.js'
-  import { PANEL_BACKUP_KEEP, PANEL_BACKUP_URL, panelBackupView, panelDownloadUrl, panelProbeUrl } from '../lib/panelbackup.js'
+  import {
+    PANEL_BACKUP_KEEP,
+    PANEL_BACKUP_POLL_MS,
+    PANEL_BACKUP_URL,
+    liveProgress,
+    panelBackupView,
+    panelDownloadUrl,
+    panelProbeUrl,
+  } from '../lib/panelbackup.js'
   import { toast } from '../lib/toast.js'
 
   let res = $state(null)
@@ -16,11 +27,15 @@
   let starting = $state(false)
   let probing = $state(false)
   let now = $state(Date.now())
+  // The live event the panel already said is over (see liveProgress).
+  let staleLive = $state(null)
 
   async function load() {
+    const before = get(panelBackup)
     try {
       res = await api('GET', PANEL_BACKUP_URL)
       loadError = ''
+      if (!res.running) staleLive = before
     } catch (e) {
       if (e.status !== 401) loadError = e.message
     }
@@ -47,8 +62,16 @@
   })
 
   const view = $derived(panelBackupView(res, now))
-  const live = $derived($panelBackup?.phase === 'running' ? $panelBackup : null)
+  const live = $derived(liveProgress($panelBackup, staleLive))
   const running = $derived(!!live || view.running)
+
+  // While a backup runs, ask the panel again now and then: the card leaves "Em andamento…"
+  // even if the done/failed event never arrives.
+  $effect(() => {
+    if (!running) return
+    const t = setInterval(load, PANEL_BACKUP_POLL_MS)
+    return () => clearInterval(t)
+  })
   // The holder's state now (live), else what the panel said when the page loaded.
   const holderOnline = $derived(view.copy ? ($nodeOnline[view.copy.nodeId] ?? view.copy.available) : false)
 
@@ -66,6 +89,7 @@
   }
 
   async function download() {
+    if (running) return
     probing = true
     try {
       await api('GET', panelProbeUrl)
@@ -161,8 +185,12 @@
       <button class="btn btn-primary" type="button" disabled={starting || running} onclick={backupNow}>
         <i class="bi bi-cloud-arrow-up" class:spin={starting || running} aria-hidden="true"></i>{running ? 'Em andamento…' : starting ? 'Iniciando…' : 'Fazer agora'}
       </button>
-      <button class="btn" type="button" disabled={probing} onclick={download}>
-        <i class="bi bi-download" aria-hidden="true"></i>{probing ? 'Preparando…' : 'Baixar agora'}
+      <button class="btn" type="button" disabled={probing || running} onclick={download}>
+        <i class="bi {running ? 'bi-hourglass-split' : 'bi-download'}" aria-hidden="true"></i>{running
+          ? 'Aguardando o backup em andamento…'
+          : probing
+            ? 'Preparando…'
+            : 'Baixar agora'}
       </button>
     </div>
 

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -235,5 +236,47 @@ func TestLegacyZipStillServedAfterInterruptedMigration(t *testing.T) {
 		if r.code != 200 || !bytes.Equal(r.body, data) {
 			t.Fatalf("run %d: %d, %d bytes", i, r.code, len(r.body))
 		}
+	}
+}
+
+// After the panel is recovered from a panel backup the versions are listed but their zips are
+// gone: the list says so, and preview and rollback answer 410 with a clear message.
+func TestVersionWithoutZipIsUnavailable(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.addBot("abcd1234", f.node.ID)
+	old, _ := f.promoteFiles("abcd1234", nodeZip)
+	cur, _ := f.promoteFiles("abcd1234", map[string]string{"package.json": "{}", "index.js": "// v2"})
+	if err := os.Remove(f.up.VersionPath("abcd1234", old.ID)); err != nil {
+		t.Fatal(err)
+	}
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004})
+	calls := 0
+	a.Handle(func(env protocol.Envelope) (any, error) { calls++; return struct{}{}, nil })
+	f.login()
+
+	var list []struct {
+		ID        string `json:"id"`
+		Available bool   `json:"available"`
+	}
+	r := f.do("GET", "/api/bots/abcd1234/versions", nil, nil)
+	r.json(t, &list)
+	avail := map[string]bool{}
+	for _, v := range list {
+		avail[v.ID] = v.Available
+	}
+	if r.code != 200 || len(list) != 2 || avail[old.ID] || !avail[cur.ID] {
+		t.Fatalf("%d %s", r.code, r.body)
+	}
+	for _, op := range []string{"preview", "apply"} {
+		r := f.doJSON("POST", "/api/bots/abcd1234/versions/"+old.ID+"/"+op, map[string]any{})
+		if r.code != http.StatusGone || !strings.Contains(string(r.body), "não está disponível") {
+			t.Fatalf("%s: %d %s", op, r.code, r.body)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("agent called %d times", calls)
+	}
+	if c, _ := f.st.CurrentVersion("abcd1234"); c.ID != cur.ID {
+		t.Fatalf("current changed: %+v", c)
 	}
 }

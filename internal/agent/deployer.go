@@ -19,7 +19,7 @@ var ErrBusy = errors.New("Já existe uma operação em andamento neste bot.")
 var errExists = errors.New("Este bot já existe; use a atualização.")
 
 var (
-	errNoBot      = errors.New("Bot não encontrado.")
+	errNoBot      = errors.New(protocol.MsgBotNotFound)
 	errNoPrev     = errors.New("Não há versão anterior para restaurar.")
 	errInstFailed = errors.New("A instalação falhou; envie o zip novamente ou restaure a versão anterior.")
 )

@@ -38,7 +38,7 @@ Comandos:
   setup              configura domínio e senha (--domain, --data, --force); senha via stdin
   reset-password     troca a senha e encerra as sessões (--data); senha via stdin
   add-node           cria uma máquina e imprime o token (--name, --local, --reuse-local, --data)
-  restore-backup <z> repõe um backup do painel com o painel parado (--data, --force)
+  restore-backup <z> repõe um backup do painel com o painel parado (--data, --force; --check só confere o zip)
   provision-script   imprime o script de preparação da máquina
   extract-agent <p>  grava o binário do agente em <p>
   version            mostra a versão`

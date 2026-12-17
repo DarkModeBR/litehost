@@ -102,6 +102,31 @@ func TestPanelPutKeepsSeven(t *testing.T) {
 	}
 }
 
+// A copy whose name sorts older than the 7 kept (a panel restored with its clock behind) is
+// what the panel now counts as its backup: the retention never deletes the copy it confirms.
+func TestPanelConfirmNeverPrunesTheConfirmedCopy(t *testing.T) {
+	s := newPanelStore(t)
+	ctx := context.Background()
+	for i := 2; i <= 8; i++ {
+		if _, err := s.Put(panelName(i), bytes.NewReader([]byte("x"))); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Confirm(ctx, panelName(i), 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Put(panelName(1), bytes.NewReader([]byte("velho"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm(ctx, panelName(1), 5); err != nil {
+		t.Fatal(err)
+	}
+	got := panelFiles(t, s)
+	if len(got) != 7 || got[0] != panelName(1)+".zip" || got[1] != panelName(3)+".zip" {
+		t.Fatalf("files %v", got)
+	}
+}
+
 func TestPanelPutFailureRemovesPart(t *testing.T) {
 	s := newPanelStore(t)
 	_, err := s.Put(panelName(1), &failingReader{data: []byte("meio"), err: errors.New("a origem falhou")})

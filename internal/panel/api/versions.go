@@ -23,6 +23,22 @@ type versionView struct {
 	Size      int64  `json:"size"`
 	FileCount int    `json:"fileCount"`
 	Current   bool   `json:"current"`
+	// Available is false when the version's zip is not on the panel's disk (the panel was
+	// recovered from a panel backup, which does not carry the zips): it can't be applied.
+	Available bool `json:"available"`
+}
+
+// msgVersionGone answers a preview or rollback of a version whose zip is gone (410).
+const msgVersionGone = "O arquivo desta versão não está disponível neste painel (o painel foi recuperado de um backup, que não guarda os zips das versões). Para voltar a esse código, envie o zip de novo por Atualizar."
+
+// versionAvailable reports whether the version's zip is on disk.
+func (s *server) versionAvailable(botID, versionID string) bool {
+	p := s.up.VersionPath(botID, versionID)
+	if p == "" {
+		return false
+	}
+	fi, err := os.Stat(p)
+	return err == nil && fi.Mode().IsRegular()
 }
 
 func (s *server) listVersions(w http.ResponseWriter, r *http.Request) {
@@ -37,7 +53,8 @@ func (s *server) listVersions(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]versionView, 0, len(vs))
 	for _, v := range vs {
-		out = append(out, versionView{ID: v.ID, CreatedAt: v.CreatedAt.Unix(), Size: v.Size, FileCount: v.FileCount, Current: v.Current})
+		out = append(out, versionView{ID: v.ID, CreatedAt: v.CreatedAt.Unix(), Size: v.Size, FileCount: v.FileCount,
+			Current: v.Current, Available: s.versionAvailable(b.ID, v.ID)})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -75,7 +92,7 @@ func (s *server) previewVersion(w http.ResponseWriter, r *http.Request) {
 	}
 	l, err := s.up.OpenVersion(b.ID, v.ID)
 	if errors.Is(err, uploads.ErrNoVersionZip) {
-		writeError(w, http.StatusNotFound, err.Error())
+		writeError(w, http.StatusGone, msgVersionGone)
 		return
 	}
 	if err != nil {
@@ -129,8 +146,8 @@ func (s *server) applyVersion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, msgOffline)
 		return
 	}
-	if fi, err := os.Stat(s.up.VersionPath(b.ID, v.ID)); err != nil || !fi.Mode().IsRegular() {
-		writeError(w, http.StatusNotFound, uploads.ErrNoVersionZip.Error())
+	if !s.versionAvailable(b.ID, v.ID) {
+		writeError(w, http.StatusGone, msgVersionGone)
 		return
 	}
 	env, err := s.st.AgentEnv(b)

@@ -887,6 +887,11 @@ func TestSchedulerHooks(t *testing.T) {
 	if strings.Join(calls, ",") != "catchup,bots" {
 		t.Fatalf("calls %v", calls)
 	}
+	// A hook that panics does not take the scheduler down.
+	sc.AfterBots = func(context.Context) { panic("defeito") }
+	sc.AfterCatchUp = sc.AfterBots
+	sc.CatchUp(context.Background())
+	sc.Round(context.Background(), nil)
 }
 
 func TestSchedulerRoundRetriesBusyOnce(t *testing.T) {

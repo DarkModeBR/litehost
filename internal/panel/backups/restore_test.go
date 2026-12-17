@@ -378,3 +378,102 @@ func TestRestoreSafetyBackupFailureAborts(t *testing.T) {
 		t.Fatal("lock or protection leaked")
 	}
 }
+
+// lostBot is an archive handler for a machine that does not have the bot: the agent's
+// not-found answer (a machine reinstalled from a panel backup).
+func lostBot(c *websocket.Conn) { _ = tunnel.CloseErr(c, protocol.MsgBotNotFound) }
+
+// A restore onto the bot's own machine, which answers that it does not have the bot (the bot
+// lived on a panel machine reinstalled from a panel backup), creates the bot there.
+func TestRestoreSameNodeRecreatesMissingBot(t *testing.T) {
+	e := newEnv(t)
+	src, hold := e.machine("principal", "c1"), e.machine("guarda", "c2")
+	b := e.bot("abcd1234", src.node.ID)
+	zip := randBytes(t, 32<<10)
+	e.okBackupOf(srcBackup, b.ID, hold.node.ID, store.BackupAuto, "", int64(len(zip)))
+	fs := e.agent(src, 50)
+	fs.archive = lostBot
+	fh := e.agent(hold, 50)
+	fh.setStored(srcBackup, zip)
+	ev := e.captureEvents()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := e.svc.Restore(ctx, b.ID, srcBackup, ""); err != nil {
+		t.Fatal(err)
+	}
+	data, args, confirms := fs.restores()
+	if len(confirms) != 1 {
+		t.Fatalf("confirms %d", len(confirms))
+	}
+	tid := confirms[0].TunnelID
+	if a := args[tid]; !a.Create || a.Spec == nil || a.Spec.ID != b.ID || !bytes.Equal(data[tid], zip) {
+		t.Fatalf("args %+v, %d bytes", a, len(data[tid]))
+	}
+	if cmds := fs.commands(); len(cmds) != 0 {
+		t.Fatalf("commands %v", cmds)
+	}
+	list, _ := e.st.ListBackups(b.ID)
+	for _, x := range list {
+		if x.Kind == store.BackupSafety {
+			t.Fatalf("failed safety record kept: %+v", x)
+		}
+	}
+	if got, _ := e.st.GetBot(b.ID); got.NodeID != src.node.ID {
+		t.Fatalf("node changed: %+v", got)
+	}
+	if phase, _ := lastPhase(ev.of("restore")); phase != "done" {
+		t.Fatalf("restore events: %+v", ev.of("restore"))
+	}
+}
+
+// Any other safety-backup failure still stops the restore before anything changes.
+func TestRestoreSameNodeOtherSafetyFailureAborts(t *testing.T) {
+	e := newEnv(t)
+	src, hold := e.machine("principal", "c1"), e.machine("guarda", "c2")
+	b := e.bot("abcd1234", src.node.ID)
+	e.okBackupOf(srcBackup, b.ID, hold.node.ID, store.BackupAuto, "", 4)
+	fs := e.agent(src, 50)
+	fs.archive = func(c *websocket.Conn) { _ = tunnel.CloseErr(c, "Bot não encontrado na pasta antiga.") }
+	fh := e.agent(hold, 50)
+	fh.setStored(srcBackup, []byte("dado"))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	err := e.svc.Restore(ctx, b.ID, srcBackup, "")
+	if err == nil || !strings.Contains(err.Error(), "backup de segurança") {
+		t.Fatalf("err %v", err)
+	}
+	if _, _, confirms := fs.restores(); len(confirms) != 0 {
+		t.Fatal("restored anyway")
+	}
+}
+
+// Restoring elsewhere a bot its online machine no longer has: no safety backup, no stop on
+// the old machine (there is nothing to stop), the bot moves to the chosen machine.
+func TestRestoreElsewhereWhenOldMachineLostBot(t *testing.T) {
+	e := newEnv(t)
+	src, hold, tgt := e.machine("principal", "c1"), e.machine("guarda", "c2"), e.machine("nova", "c3")
+	b := e.bot("abcd1234", src.node.ID)
+	e.okBackupOf(srcBackup, b.ID, hold.node.ID, store.BackupAuto, "", 4)
+	fs := e.agent(src, 50)
+	fs.archive = lostBot
+	fh := e.agent(hold, 50)
+	fh.setStored(srcBackup, []byte("dado"))
+	ft := e.agent(tgt, 50)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := e.svc.Restore(ctx, b.ID, srcBackup, tgt.node.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := e.st.GetBot(b.ID); got.NodeID != tgt.node.ID {
+		t.Fatalf("bot %+v", got)
+	}
+	for _, c := range fs.commands() {
+		if strings.HasPrefix(c, protocol.TypeStop) {
+			t.Fatalf("stop sent to the machine without the bot: %v", fs.commands())
+		}
+	}
+	if _, _, confirms := ft.restores(); len(confirms) != 1 {
+		t.Fatal("no restore on the new machine")
+	}
+}

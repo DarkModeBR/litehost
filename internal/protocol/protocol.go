@@ -400,6 +400,11 @@ func NewBackupID() string {
 // ValidBackupID reports whether id is 16 lowercase hex chars.
 func ValidBackupID(id string) bool { return backupIDRe.MatchString(id) }
 
+// MsgBotNotFound is the agent's answer for a bot it does not have (an archive, restore or
+// command naming an unknown bot). The panel recognizes it: a restore onto a machine that lost
+// the bot (one reinstalled from a panel backup) creates the bot there instead.
+const MsgBotNotFound = "Bot não encontrado."
+
 // ValidPanelBackupName reports whether name is a panel backup name: AAAAMMDD-HHMMSS.
 func ValidPanelBackupName(name string) bool { return panelBkRe.MatchString(name) }
 

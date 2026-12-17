@@ -51,6 +51,17 @@ func (sc *Scheduler) hour() int {
 	return sc.Hour
 }
 
+// runHook runs a scheduler hook (the panel's own backup), recovering a panic so it can't
+// take the scheduler's goroutine, and the panel with it, down.
+func runHook(ctx context.Context, name string, fn func(context.Context)) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("pânico em tarefa agendada", "hook", name, "panic", fmt.Sprint(r))
+		}
+	}()
+	fn(ctx)
+}
+
 // runOne backs up one bot. A panic is recovered and logged, so one bad bot can't take the
 // panel down (and crash-loop it through the catch-up at every start).
 func (sc *Scheduler) runOne(ctx context.Context, botID string) (err error) {
@@ -109,7 +120,7 @@ func (sc *Scheduler) CatchUp(ctx context.Context) {
 		sc.round(ctx, stale, false)
 	}
 	if sc.AfterCatchUp != nil && ctx.Err() == nil {
-		sc.AfterCatchUp(ctx)
+		runHook(ctx, "AfterCatchUp", sc.AfterCatchUp)
 	}
 }
 
@@ -177,6 +188,6 @@ func (sc *Scheduler) round(ctx context.Context, botIDs []string, after bool) {
 		}
 	}
 	if after && sc.AfterBots != nil && ctx.Err() == nil {
-		sc.AfterBots(ctx)
+		runHook(ctx, "AfterBots", sc.AfterBots)
 	}
 }

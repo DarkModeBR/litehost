@@ -73,6 +73,53 @@ func TestRestoreBackupCommand(t *testing.T) {
 	}
 }
 
+func TestRestoreBackupCheck(t *testing.T) {
+	zp := backupOf(t)
+	dst := filepath.Join(t.TempDir(), "panel")
+	out, errOut, err := runCmd(t, "", "restore-backup", "--check", zp, "--data", dst)
+	if err != nil || out != "x.duckdns.org\n" || !strings.Contains(errOut, "íntegro") {
+		t.Fatalf("check: %q %q %v", out, errOut, err)
+	}
+	if _, err := os.Stat(dst); !os.IsNotExist(err) {
+		t.Fatalf("--check touched the data dir: %v", err)
+	}
+	b, _ := os.ReadFile(zp)
+	cut := filepath.Join(t.TempDir(), "cortado.zip")
+	os.WriteFile(cut, b[:len(b)-100], 0o600)
+	if _, _, err := runCmd(t, "", "restore-backup", "--check", cut); err == nil {
+		t.Fatal("cut zip passed --check")
+	}
+}
+
+// A restore stopped in the middle of its swap is undone by the next restore-backup (and by
+// serve, through the same panelbackup.Recover).
+func TestRestoreBackupRepairsInterruptedRestore(t *testing.T) {
+	zp := backupOf(t)
+	dst := filepath.Join(t.TempDir(), "panel")
+	if _, _, err := runCmd(t, "", "restore-backup", "--data", dst, zp); err != nil {
+		t.Fatal(err)
+	}
+	// What a crash after moving the old database aside leaves: no panel.db, a journal.
+	aside := "panel.db.antes-restauracao-20261217-101010"
+	if err := os.Rename(filepath.Join(dst, "panel.db"), filepath.Join(dst, aside)); err != nil {
+		t.Fatal(err)
+	}
+	j := `{"staging":".restore-1","aside":{"panel.db":"` + aside + `"}}`
+	if err := os.WriteFile(filepath.Join(dst, ".restauracao-em-andamento.json"), []byte(j), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, errOut, err := runCmd(t, "", "restore-backup", "--force", "--data", dst, zp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(errOut, "interrompida") {
+		t.Fatalf("stderr %q", errOut)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "panel.db")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRestoreBackupRefusesRunningPanel(t *testing.T) {
 	zp := backupOf(t)
 	dst := filepath.Join(t.TempDir(), "panel")

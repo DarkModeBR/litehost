@@ -72,6 +72,9 @@ var (
 // diskFree returns the bytes free for writes on the filesystem holding path (test hook).
 var diskFree = statFree
 
+// rename moves a file in the restore swap (test hook).
+var rename = os.Rename
+
 // CheckSpace reports whether dataDir has room for the temporary copy of the database that a
 // snapshot makes (1.2 × panel.db and its WAL).
 func CheckSpace(dataDir string) error {
@@ -280,6 +283,46 @@ func ReadManifest(zipPath string) (Manifest, error) {
 	return Manifest{}, fmt.Errorf("O backup não tem o arquivo %s.", manifestName)
 }
 
+// Check validates a panel backup zip without restoring it: the same entry rules as Restore,
+// a readable manifest, and every entry read to the end (so a damaged or cut zip fails its
+// CRC here, before an installation spends minutes on other steps). The database itself is
+// only checked (integrity_check, key) by Restore.
+func Check(zipPath string) (Manifest, error) {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return Manifest{}, errNotBackup
+	}
+	defer zr.Close()
+	files, err := checkEntries(zr.File)
+	if err != nil {
+		return Manifest{}, err
+	}
+	m, err := parseManifest(files[manifestName])
+	if err != nil {
+		return Manifest{}, err
+	}
+	buf := make([]byte, copyBuffer)
+	for name, f := range files {
+		rc, err := f.Open()
+		if err != nil {
+			return Manifest{}, errNotBackup
+		}
+		limit := entryLimit(name)
+		n, err := io.CopyBuffer(io.Discard, io.LimitReader(rc, limit+1), buf)
+		rc.Close()
+		if err != nil {
+			return Manifest{}, fmt.Errorf("O arquivo %q do backup está danificado: %v", name, err)
+		}
+		if n > limit {
+			return Manifest{}, fmt.Errorf("O arquivo %q do backup é grande demais.", name)
+		}
+		if name == keyName && n != keySize {
+			return Manifest{}, errors.New("A chave secret.key do backup é inválida.")
+		}
+	}
+	return m, nil
+}
+
 // Restore puts the panel backup zipPath in dataDir: it validates every entry, unpacks into a
 // temporary dir inside dataDir, checks that panel.db opens, passes PRAGMA integrity_check and
 // that secret.key opens its sealed values, and only then swaps the files in. It refuses when
@@ -288,6 +331,9 @@ func ReadManifest(zipPath string) (Manifest, error) {
 // Files are written 0600 and dirs 0700; when run as root they get dataDir's owner.
 // The panel must not be running (the caller checks).
 func Restore(zipPath, dataDir string, force bool) (Manifest, error) {
+	if _, err := os.Lstat(filepath.Join(dataDir, journalName)); err == nil {
+		return Manifest{}, errors.New("Uma restauração anterior foi interrompida no meio; rode Recover (o restore-backup e o painel fazem isso ao iniciar) antes de restaurar de novo.")
+	}
 	dbPath := filepath.Join(dataDir, dbName)
 	if _, err := os.Lstat(dbPath); err == nil && !force {
 		return Manifest{}, ErrExists
@@ -438,56 +484,201 @@ func verify(dbPath, keyPath string) (string, error) {
 	return domain, nil
 }
 
+// journalName is written in the data dir for the length of a restore's swap: if the machine
+// stops half-way, Recover (at the panel's start, or the next restore-backup) puts the files
+// that were there before back in place.
+const journalName = ".restauracao-em-andamento.json"
+
+// swapNames are the panel's files a restore replaces (the database's sidecars only move
+// aside); swapIns are the ones it brings, in order (panel.db last).
+var (
+	swapNames = []string{dbName, dbName + "-wal", dbName + "-shm", dbName + "-journal", keyName, acmeDir}
+	swapIns   = []string{keyName, acmeDir, dbName}
+)
+
+type journal struct {
+	Staging string            `json:"staging"` // the staging dir's name in the data dir
+	Aside   map[string]string `json:"aside"`   // file name → the name it was moved to ("" = absent)
+}
+
 // swapIn moves the current panel files aside (<name>.antes-restauracao-<ts>) and the staged
-// ones into dataDir, panel.db last. On failure it puts the old files back as well as it can.
+// ones into dataDir, panel.db last. A journal makes the swap recoverable: on failure it is
+// undone at once; after a crash, Recover undoes it.
 func swapIn(staging, dataDir string) error {
 	stamp := time.Now().Format("20060102-150405")
-	type moved struct{ from, to string }
-	var aside, in []moved
-	undo := func() {
-		for i := len(in) - 1; i >= 0; i-- {
-			_ = os.RemoveAll(in[i].to)
-		}
-		for i := len(aside) - 1; i >= 0; i-- {
-			_ = os.Rename(aside[i].to, aside[i].from)
-		}
-	}
-	for _, name := range []string{dbName, dbName + "-wal", dbName + "-shm", dbName + "-journal", keyName, acmeDir} {
+	j := journal{Staging: filepath.Base(staging), Aside: map[string]string{}}
+	for _, name := range swapNames {
 		p := filepath.Join(dataDir, name)
 		if _, err := os.Lstat(p); err != nil {
+			j.Aside[name] = ""
 			continue
 		}
-		to := p + ".antes-restauracao-" + stamp
+		to := name + ".antes-restauracao-" + stamp
 		for i := 2; ; i++ {
-			if _, err := os.Lstat(to); errors.Is(err, fs.ErrNotExist) {
+			if _, err := os.Lstat(filepath.Join(dataDir, to)); errors.Is(err, fs.ErrNotExist) {
 				break
 			}
-			to = fmt.Sprintf("%s.antes-restauracao-%s-%d", p, stamp, i)
+			to = fmt.Sprintf("%s.antes-restauracao-%s-%d", name, stamp, i)
 		}
-		if err := os.Rename(p, to); err != nil {
-			undo()
-			return fmt.Errorf("Falha ao guardar %s: %v", name, err)
-		}
-		aside = append(aside, moved{p, to})
+		j.Aside[name] = to
 	}
-	for _, name := range []string{keyName, acmeDir, dbName} {
+	if err := writeJournal(dataDir, j); err != nil {
+		return fmt.Errorf("Falha ao preparar a troca dos arquivos: %v", err)
+	}
+	fail := func(err error) error {
+		if uerr := undoSwap(dataDir, j); uerr != nil {
+			return fmt.Errorf("%v (e a troca não pôde ser desfeita: %v; ela será desfeita na próxima vez que o painel iniciar)", err, uerr)
+		}
+		return err
+	}
+	for _, name := range swapNames {
+		if j.Aside[name] == "" {
+			continue
+		}
+		if err := rename(filepath.Join(dataDir, name), filepath.Join(dataDir, j.Aside[name])); err != nil {
+			return fail(fmt.Errorf("Falha ao guardar %s: %v", name, err))
+		}
+	}
+	for _, name := range swapIns {
 		from := filepath.Join(staging, name)
 		if _, err := os.Lstat(from); err != nil {
 			continue // no acme/ in the backup
 		}
 		to := filepath.Join(dataDir, name)
-		if err := os.Rename(from, to); err != nil {
-			undo()
-			return fmt.Errorf("Falha ao colocar %s no lugar: %v", name, err)
+		if err := rename(from, to); err != nil {
+			return fail(fmt.Errorf("Falha ao colocar %s no lugar: %v", name, err))
 		}
-		in = append(in, moved{from, to})
 		if err := chownLike(dataDir, to); err != nil {
-			undo()
-			return fmt.Errorf("Falha ao ajustar o dono de %s: %v", name, err)
+			return fail(fmt.Errorf("Falha ao ajustar o dono de %s: %v", name, err))
 		}
 	}
 	syncDir(dataDir)
+	if err := os.Remove(filepath.Join(dataDir, journalName)); err != nil {
+		return fmt.Errorf("Falha ao concluir a troca dos arquivos: %v", err)
+	}
+	syncDir(dataDir)
 	return nil
+}
+
+func writeJournal(dataDir string, j journal) error {
+	b, _ := json.Marshal(j)
+	tmp := filepath.Join(dataDir, journalName+".tmp")
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(dataDir, journalName)); err != nil {
+		return err
+	}
+	syncDir(dataDir)
+	return nil
+}
+
+// undoSwap puts back what a swap moved aside and removes what it brought in (a file that was
+// absent before the swap can only have come from the backup), then drops the journal.
+func undoSwap(dataDir string, j journal) error {
+	var errs []error
+	for _, name := range swapNames {
+		p := filepath.Join(dataDir, name)
+		aside := j.Aside[name]
+		if aside == "" {
+			if isSwapIn(name) {
+				if err := os.RemoveAll(p); err != nil {
+					errs = append(errs, err)
+				}
+			}
+			continue
+		}
+		if !validAside(name, aside) {
+			errs = append(errs, fmt.Errorf("nome inválido no diário da restauração: %q", aside))
+			continue
+		}
+		ap := filepath.Join(dataDir, aside)
+		if _, err := os.Lstat(ap); err != nil {
+			continue // never moved: the old file is still in place
+		}
+		if err := os.RemoveAll(p); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if err := os.Rename(ap, p); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(dataDir, journalName)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	syncDir(dataDir)
+	return nil
+}
+
+func isSwapIn(name string) bool {
+	for _, n := range swapIns {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
+// validAside accepts only the names swapIn gives (a journal is never trusted to move
+// anything outside the data dir).
+func validAside(name, aside string) bool {
+	rest, ok := strings.CutPrefix(aside, name+".antes-restauracao-")
+	return ok && rest != "" && !strings.ContainsAny(rest, `/\:`) && !strings.Contains(rest, "..")
+}
+
+// Recover makes dataDir safe to open: a restore that stopped in the middle of its swap is
+// undone (the files that were there before go back; repaired=true), and the temporary dirs
+// a crash can leave (.snapshot-*, .restore-*, each with a copy of the database) are removed.
+// Call it holding the data dir's lock, before the database is opened.
+func Recover(dataDir string) (repaired bool, err error) {
+	b, err := os.ReadFile(filepath.Join(dataDir, journalName))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return false, err
+	default:
+		var j journal
+		if json.Unmarshal(b, &j) != nil || j.Aside == nil {
+			return false, fmt.Errorf("O diário da restauração interrompida (%s) está ilegível; confira os arquivos *.antes-restauracao-* em %s.", journalName, dataDir)
+		}
+		if err := undoSwap(dataDir, j); err != nil {
+			return false, fmt.Errorf("Falha ao desfazer a restauração interrompida: %v", err)
+		}
+		repaired = true
+	}
+	_ = os.Remove(filepath.Join(dataDir, journalName+".tmp"))
+	entries, err := os.ReadDir(dataDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return repaired, nil
+		}
+		return repaired, err
+	}
+	for _, e := range entries {
+		n := e.Name()
+		if e.IsDir() && (strings.HasPrefix(n, ".snapshot-") || strings.HasPrefix(n, ".restore-")) {
+			if err := os.RemoveAll(filepath.Join(dataDir, n)); err != nil {
+				return repaired, err
+			}
+		}
+	}
+	return repaired, nil
 }
 
 func syncDir(dir string) {

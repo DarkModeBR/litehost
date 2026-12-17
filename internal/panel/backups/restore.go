@@ -243,27 +243,43 @@ func (s *Service) runJob(ctx context.Context, j *job, first string, fn func(cont
 func (s *Service) restore(ctx context.Context, j *job) (string, error) {
 	same := j.target.ID == j.bot.NodeID
 	oldOnline := s.isOnline(j.bot.NodeID)
+	missing := false // the bot's machine answered that it does not have the bot
 	if same || oldOnline {
-		if _, err := s.RunLocked(ctx, j.bot.ID, store.BackupSafety, j.backup.ID); err != nil {
-			return "", fmt.Errorf("Não foi possível fazer o backup de segurança, então nada foi alterado: %s", message(err))
+		if rec, err := s.RunLocked(ctx, j.bot.ID, store.BackupSafety, j.backup.ID); err != nil {
+			if message(err) != protocol.MsgBotNotFound {
+				return "", fmt.Errorf("Não foi possível fazer o backup de segurança, então nada foi alterado: %s", message(err))
+			}
+			// The machine lost the bot (it ran on a panel machine reinstalled from a panel
+			// backup): there is nothing there to protect, and on that machine the restore
+			// creates the bot again. The failed safety record would only confuse the list.
+			missing = true
+			slog.Info("bot ausente na máquina; a restauração vai recriá-lo", "bot", j.bot.ID, "node", j.bot.NodeID)
+			if rec.ID != "" {
+				if derr := s.St.DeleteBackupRecord(rec.ID); derr != nil {
+					slog.Warn("falha ao apagar o registro do backup de segurança", "bot", j.bot.ID, "error", derr.Error())
+				}
+			}
 		}
 	}
 	args, _ := json.Marshal(protocol.StoreArgs{BackupID: j.backup.ID})
 	src := protocol.TunnelOpenReq{Kind: protocol.TunnelStoreGet, BotID: j.bot.ID, Args: args}
 	msg := "Backup restaurado. O bot está reinstalando as dependências e liga em seguida."
 	if same {
-		ra, err := s.restoreArgs(j.bot, false)
+		ra, err := s.restoreArgs(j.bot, missing)
 		if err != nil {
 			return "", err
 		}
-		if err := s.pipeRestore(ctx, j, j.backup.NodeID, src, holderErr, ra, nil, nil); err != nil {
+		var opened bool
+		if err := s.pipeRestore(ctx, j, j.backup.NodeID, src, holderErr, ra, nil, &opened); err != nil {
 			if strings.HasPrefix(message(err), protocol.RestoreSwappedPrefix) {
 				s.pointVersion(j) // the files are the backup's even though the bot did not come up
+			} else if missing && opened {
+				s.dropHalfMade(j.bot.ID, j.target.ID)
 			}
 			return "", err
 		}
 	} else {
-		if err := s.relocate(ctx, j, j.backup.NodeID, src, holderErr, oldOnline); err != nil {
+		if err := s.relocate(ctx, j, j.backup.NodeID, src, holderErr, oldOnline && !missing); err != nil {
 			return "", err
 		}
 		msg = fmt.Sprintf("Backup restaurado na máquina %s. O bot está reinstalando as dependências e liga em seguida.", j.target.Name)
@@ -424,6 +440,15 @@ func (s *Service) forgetTombstone(botID, nodeID string) {
 // under the bot's job lock and only while the bot does not live on that machine. While the
 // machine is offline, or after the retries, the tombstone stays and the hub deletes the copy
 // when the machine reconnects.
+// dropHalfMade removes, best effort, what a failed restore that was creating the bot on its
+// own machine may have left there: the bot was missing on it before, so it is missing again.
+// No tombstone: the bot still belongs to that machine and a later restore recreates it.
+func (s *Service) dropHalfMade(botID, nodeID string) {
+	if err := s.botCall(context.Background(), nodeID, protocol.TypeDelete, botID); err != nil && message(err) != protocol.MsgBotNotFound {
+		slog.Warn("falha ao remover a cópia incompleta do bot", "bot", botID, "node", nodeID, "error", err.Error())
+	}
+}
+
 func (s *Service) dropGhost(botID, nodeID string) {
 	if _, err := s.St.AddTombstone(botID, nodeID); err != nil { // normally already there (relocate)
 		slog.Warn("falha ao marcar a cópia incompleta do bot para remoção", "bot", botID, "node", nodeID, "error", err.Error())

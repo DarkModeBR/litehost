@@ -2,11 +2,15 @@ package panelbackup
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -70,6 +74,7 @@ type Service struct {
 	confirmWait time.Duration
 	stall       time.Duration
 	emit        func(hub.Event)
+	pick        func() (string, bool, error) // replaces Target
 }
 
 func (s *Service) now() time.Time {
@@ -133,6 +138,21 @@ func (s *Service) Last() (Status, bool, error) { return s.status(SettingLast) }
 // LastOK returns the last successful backup (found=false when there was none).
 func (s *Service) LastOK() (Status, bool, error) { return s.status(SettingLastOK) }
 
+// errInternal is recorded for a panic in a panel backup.
+var errInternal = errors.New("Erro interno durante o backup do painel.")
+
+// recordFailure records a failed attempt and tells the browsers; it never panics itself (it
+// runs from the recovery of a panic).
+func (s *Service) recordFailure(st Status) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("pânico ao registrar a falha do backup do painel", "panic", fmt.Sprint(r))
+		}
+	}()
+	s.record(st)
+	s.event("failed", st.Error, 0)
+}
+
 func (s *Service) record(st Status) {
 	b, _ := json.Marshal(st)
 	if err := s.St.SetSetting(SettingLast, string(b)); err != nil {
@@ -160,6 +180,9 @@ func localNode(nodes []store.Node) store.Node {
 // one is online (sameAccount=false), else one of the same account; the machine of the last
 // good copy is kept while it qualifies.
 func (s *Service) Target() (nodeID string, sameAccount bool, err error) {
+	if s.pick != nil {
+		return s.pick()
+	}
 	nodes, err := s.St.ListNodes()
 	if err != nil {
 		return "", false, err
@@ -187,18 +210,27 @@ func (s *Service) nodeName(id string) string {
 }
 
 // Run makes a panel backup now and waits for it. A failure (no machine, transfer, confirm) is
-// recorded as the last attempt and returned. ErrRunning when one is already in progress.
-func (s *Service) Run(ctx context.Context) (Status, error) {
+// recorded as the last attempt and returned. ErrRunning when one is already in progress. A
+// panic anywhere in it is recovered and recorded as a failure (it runs on the scheduler's
+// goroutine, which must survive).
+func (s *Service) Run(ctx context.Context) (out Status, outErr error) {
 	if err := s.begin(); err != nil {
 		return Status{}, err
 	}
 	defer s.end()
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("pânico no backup do painel", "panic", fmt.Sprint(r))
+			out = Status{At: time.Now().Unix(), Error: errInternal.Error()}
+			outErr = errInternal
+			s.recordFailure(out)
+		}
+	}()
 	s.event("running", "Preparando o backup do painel…", 0)
 	target, _, err := s.Target()
 	if err != nil {
 		st := Status{At: s.now().Unix(), Error: err.Error()}
-		s.record(st)
-		s.event("failed", st.Error, 0)
+		s.recordFailure(st)
 		return st, err
 	}
 	return s.transfer(ctx, target)
@@ -230,6 +262,11 @@ func (s *Service) Start() error {
 
 // Daily runs after each day's round of bot backups (Scheduler.AfterBots).
 func (s *Service) Daily(ctx context.Context) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("pânico no backup diário do painel", "panic", fmt.Sprint(r))
+		}
+	}()
 	if _, err := s.Run(ctx); err != nil && !errors.Is(err, ErrRunning) {
 		slog.Warn("backup do painel falhou", "error", err.Error())
 	}
@@ -238,6 +275,11 @@ func (s *Service) Daily(ctx context.Context) {
 // CatchUp runs a panel backup when the last attempt is missing, failed, or older than 26 h
 // (Scheduler.AfterCatchUp, at the panel's start): a restart alone does not back up again.
 func (s *Service) CatchUp(ctx context.Context) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("pânico no backup atrasado do painel", "panic", fmt.Sprint(r))
+		}
+	}()
 	last, found, err := s.Last()
 	if err != nil {
 		slog.Error("falha ao ler o estado do backup do painel", "error", err.Error())
@@ -263,15 +305,14 @@ func (s *Service) transfer(ctx context.Context, target string) (out Status, outE
 	st := Status{At: s.now().Unix(), NodeID: target, NodeName: s.nodeName(target)}
 	fail := func(err error) (Status, error) {
 		st.Size, st.Error = 0, message(err)
-		s.record(st)
-		s.event("failed", st.Error, 0)
+		s.recordFailure(st)
 		slog.Warn("backup do painel falhou", "node", target, "error", st.Error)
 		return st, errors.New(st.Error)
 	}
 	defer func() {
 		if r := recover(); r != nil {
 			slog.Error("pânico no backup do painel", "panic", fmt.Sprint(r))
-			out, outErr = fail(errors.New("Erro interno durante o backup do painel."))
+			out, outErr = fail(errInternal)
 		}
 	}()
 
@@ -307,7 +348,7 @@ func (s *Service) transfer(ctx context.Context, target string) (out Status, outE
 	stop := make(chan struct{})
 	go s.watch(tctx, cancel, &last, stop)
 	pw := &progressWriter{w: tunnel.NewWriter(tctx, conn), last: &last}
-	err = Snapshot(tctx, s.St.DB(), s.DataDir, pw)
+	err = s.snapshot(tctx, pw)
 	close(stop)
 	if err == nil && tctx.Err() != nil {
 		err = tctx.Err()
@@ -403,9 +444,36 @@ func message(err error) string {
 	return err.Error()
 }
 
-// CheckDownload reports whether a download would start (the data dir has room for the
-// temporary copy of the database).
-func (s *Service) CheckDownload() error { return CheckSpace(s.DataDir) }
+// ErrBusyDownload: a download waits for the panel backup in progress (both copy the database).
+var ErrBusyDownload = errors.New("Aguarde o backup do painel em andamento terminar para baixar uma cópia.")
+
+// CheckDownload reports whether a download would start now: no panel backup in progress
+// (it would wait for it) and room in the data dir for the temporary copy of the database.
+func (s *Service) CheckDownload() error {
+	if s.Running() {
+		return ErrBusyDownload
+	}
+	return CheckSpace(s.DataDir)
+}
+
+// snapshot writes a Snapshot of the panel's database to w through a connection of its own:
+// the store has a single connection, which VACUUM INTO would hold for the whole copy,
+// stalling every request; in WAL mode this reader blocks no one.
+func (s *Service) snapshot(ctx context.Context, w io.Writer) error {
+	path := filepath.Join(s.DataDir, dbName)
+	if _, err := os.Stat(path); err != nil {
+		return fmt.Errorf("Banco do painel não encontrado em %s: %v", s.DataDir, err)
+	}
+	q := url.Values{}
+	q.Add("_pragma", "busy_timeout(10000)")
+	db, err := sql.Open("sqlite", "file:"+url.PathEscape(path)+"?"+q.Encode())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	return Snapshot(ctx, db, s.DataDir, w)
+}
 
 // Download streams a fresh snapshot of the panel into w, holding a heavy-transfer slot (the
 // temporary database copy costs disk and I/O on the panel's small machine).
@@ -415,5 +483,5 @@ func (s *Service) Download(ctx context.Context, w io.Writer) error {
 		return err
 	}
 	defer release()
-	return Snapshot(ctx, s.St.DB(), s.DataDir, w)
+	return s.snapshot(ctx, w)
 }

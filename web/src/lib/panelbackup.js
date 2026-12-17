@@ -33,3 +33,16 @@ export function panelBackupView(res, now = Date.now()) {
     stale: isStale(copy, now),
   }
 }
+
+/** How often the card asks the panel again while a backup runs (in case an event is lost). */
+export const PANEL_BACKUP_POLL_MS = 5000
+
+/**
+ * liveProgress(live, stale) → the live panel.backup event to show as progress, or null: only a
+ * running one, and not `stale`, the live value the panel already said is over (it was there
+ * when a status request was sent and the answer said running:false; its done/failed event was
+ * lost, as on a reconnect or a panel restart mid-backup).
+ */
+export function liveProgress(live, stale) {
+  return live && live.phase === 'running' && live !== stale ? live : null
+}

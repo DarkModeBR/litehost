@@ -71,6 +71,15 @@ func cmdServe(args []string, stderr io.Writer) error {
 		return err
 	}
 	defer unlock()
+	// A restore-backup stopped half-way is undone before the database is opened (else a
+	// missing panel.db would become a new, empty one), and crash leftovers are removed.
+	repaired, err := panelbackup.Recover(*data)
+	if err != nil {
+		return err
+	}
+	if repaired {
+		slog.Warn("uma restauração do backup do painel tinha sido interrompida no meio; ela foi desfeita e os arquivos de antes voltaram ao lugar")
+	}
 	st, err := openStore(*data)
 	if err != nil {
 		return err

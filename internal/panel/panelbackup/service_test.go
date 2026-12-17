@@ -205,6 +205,15 @@ func (e *env) last() Status {
 	return st
 }
 
+func (e *env) lastEvent() hub.Event {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.events) == 0 {
+		return hub.Event{}
+	}
+	return e.events[len(e.events)-1]
+}
+
 func TestPanelTargetAvoidsLocalAccount(t *testing.T) {
 	e := newEnv(t)
 	local, ltok := e.node("principal", "conta-a", true)
@@ -373,6 +382,10 @@ func TestPanelBackupStartIsExclusive(t *testing.T) {
 	if _, err := e.svc.Run(context.Background()); !errors.Is(err, ErrRunning) {
 		t.Fatalf("run while running %v", err)
 	}
+	// A download would queue behind it: the probe says so instead of hanging.
+	if err := e.svc.CheckDownload(); !errors.Is(err, ErrBusyDownload) {
+		t.Fatalf("download probe while running %v", err)
+	}
 	release()
 	deadline := time.Now().Add(10 * time.Second)
 	for e.svc.Running() {
@@ -434,5 +447,46 @@ func TestPanelBackupDownloadStreamsSnapshot(t *testing.T) {
 	os.WriteFile(zp, buf.Bytes(), 0o600)
 	if m, err := ReadManifest(zp); err != nil || m.Domain != "painel.duckdns.org" {
 		t.Fatalf("manifest %+v, %v", m, err)
+	}
+}
+
+func TestPanelBackupPanicIsRecorded(t *testing.T) {
+	e := newEnv(t)
+	e.svc.pick = func() (string, bool, error) { panic("defeito") }
+	e.svc.Daily(context.Background()) // must not take the scheduler down
+	if e.svc.Running() {
+		t.Fatal("slot not released")
+	}
+	if st := e.last(); st.Error != errInternal.Error() {
+		t.Fatalf("status %+v", st)
+	}
+	if ev := e.lastEvent(); ev.Phase != "failed" {
+		t.Fatalf("last event %+v", ev)
+	}
+	if _, err := e.svc.Run(context.Background()); !errors.Is(err, errInternal) {
+		t.Fatalf("run %v", err)
+	}
+	e.svc.CatchUp(context.Background())
+}
+
+func TestPanelSnapshotUsesItsOwnConnection(t *testing.T) {
+	e := newEnv(t)
+	// Hold the store's only connection, as a long request would: the database copy must not
+	// wait for it.
+	conn, err := e.st.DB().Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var buf bytes.Buffer
+	if err := e.svc.snapshot(ctx, &buf); err != nil {
+		t.Fatal(err)
+	}
+	zp := filepath.Join(t.TempDir(), "p.zip")
+	os.WriteFile(zp, buf.Bytes(), 0o600)
+	if _, err := Check(zp); err != nil {
+		t.Fatal(err)
 	}
 }

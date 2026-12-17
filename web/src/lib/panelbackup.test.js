@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest'
-import { panelBackupView, isStale, panelDownloadUrl, panelProbeUrl, PANEL_BACKUP_KEEP } from './panelbackup.js'
+import { panelBackupView, isStale, liveProgress, panelDownloadUrl, panelProbeUrl, PANEL_BACKUP_KEEP } from './panelbackup.js'
 
 const HOUR = 3600 * 1000
 const now = Date.UTC(2026, 11, 17, 12, 0, 0)
@@ -48,4 +48,21 @@ test('download urls', () => {
   expect(panelDownloadUrl).toBe('/api/panel-backup/download')
   expect(panelProbeUrl).toBe('/api/panel-backup/download?probe=1')
   expect(PANEL_BACKUP_KEEP).toBe(7)
+})
+
+describe('liveProgress', () => {
+  test('only a running event is progress', () => {
+    const run = { phase: 'running', message: 'Copiando o painel…', bytes: 10 }
+    expect(liveProgress(run, null)).toBe(run)
+    expect(liveProgress({ phase: 'done', message: '', bytes: 0 }, null)).toBe(null)
+    expect(liveProgress({}, null)).toBe(null)
+    expect(liveProgress(null, null)).toBe(null)
+  })
+
+  test('a running event the panel already said is over is ignored; a newer one is shown', () => {
+    const lost = { phase: 'running', message: 'Copiando o painel…', bytes: 10 }
+    expect(liveProgress(lost, lost)).toBe(null)
+    const next = { phase: 'running', message: 'Preparando o backup do painel…', bytes: 0 }
+    expect(liveProgress(next, lost)).toBe(next)
+  })
 })

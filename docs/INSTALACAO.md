@@ -116,12 +116,12 @@ Digite a nova senha (mínimo 12 caracteres) e pressione Enter. Todas as sessões
 
 Além dos backups de cada bot, o painel faz um backup **de si mesmo** todo dia, logo depois dos backups dos bots (04:00, horário do painel). Se o painel ficou fora quando chegou a hora, ele faz a cópia uns minutos depois de voltar, caso a última tenha falhado ou tenha mais de 26 horas.
 
-**O que vai na cópia:** o banco do painel (`panel.db`: bots, máquinas, variáveis, configurações e o registro dos backups), a chave `secret.key`, que abre as variáveis dos bots, e os certificados HTTPS (`acme/`). Os arquivos dos bots **não** vão: eles têm os próprios backups, guardados nas máquinas. Os zips das versões (aba Versões) também ficam de fora; depois de uma recuperação, o bot continua com os arquivos que estão na máquina dele, mas para "voltar versão" ou atualizar envie um zip novo.
+**O que vai na cópia:** o banco do painel (`panel.db`: bots, máquinas, variáveis, configurações e o registro dos backups), a chave `secret.key`, que abre as variáveis dos bots, e os certificados HTTPS (`acme/`). Os arquivos dos bots **não** vão: eles têm os próprios backups, guardados nas máquinas. Os zips das versões (aba Versões) também ficam de fora; depois de uma recuperação, o bot continua com os arquivos que estão na máquina dele, e as versões antigas aparecem como "arquivo indisponível".
 
 **Onde fica:** numa máquina que **não** é a principal e, sempre que houver uma online, de **outra conta** da Oracle (preencha a **Conta** de cada máquina em **Máquinas**). Lá as cópias ficam em `/var/lib/litehost/panel-backups/`, com nomes `AAAAMMDD-HHMMSS.zip`; ficam as 7 mais novas. Em **Configurações → Backup do painel** você vê quando foi a última cópia, em qual máquina ela está, o tamanho e o erro da última tentativa, se houve. Ali também estão:
 
 - **Fazer agora:** faz uma cópia na hora.
-- **Baixar agora:** gera uma cópia nova e baixa no seu computador.
+- **Baixar agora:** gera uma cópia nova e baixa no seu computador (fica indisponível enquanto um backup do painel está em andamento: os dois copiam o banco).
 
 > **Guarde o zip em lugar privado.** Ele contém a chave que abre as variáveis dos bots (tokens, senhas). Nas máquinas, as cópias são do root com permissão `0600`, e o download pelo painel exige login. Não mande o arquivo por e-mail ou chat e apague as cópias temporárias depois de usar.
 
@@ -136,41 +136,45 @@ Se a VPS principal sumiu (conta perdida, instância apagada):
    ssh ubuntu@IP-DA-MAQUINA 'sudo ls -l /var/lib/litehost/panel-backups/'
    ```
 
-3. Traga a mais nova para o seu computador. O jeito mais simples é ler o arquivo com `sudo` e gravar a saída:
+3. Traga a mais nova para uma pasta só sua no seu computador. O zip nunca deve ficar legível por outros usuários: crie a pasta com permissão `700` e grave com `umask 077` (o arquivo nasce `600`):
 
    ```bash
-   ssh ubuntu@IP-DA-MAQUINA 'sudo cat /var/lib/litehost/panel-backups/<arquivo>.zip' > painel.zip
+   install -d -m 700 ~/litehost-restore
+   ( umask 077; ssh ubuntu@IP-DA-MAQUINA 'sudo cat /var/lib/litehost/panel-backups/<arquivo>.zip' > ~/litehost-restore/painel.zip )
    ```
 
-   Ou, se preferir `scp`, copie para `/tmp` dando o arquivo ao usuário `ubuntu`, baixe e apague a cópia temporária:
+   Esses comandos são de Linux/macOS. No Windows, rode-os no **Git Bash** ou no **WSL** (o `>` do PowerShell estraga arquivos binários).
+
+4. Envie o zip para uma pasta privada da VPS nova (nunca para `/tmp`):
 
    ```bash
-   ssh ubuntu@IP-DA-MAQUINA 'sudo cp /var/lib/litehost/panel-backups/<arquivo>.zip /tmp/painel.zip && sudo chown ubuntu:ubuntu /tmp/painel.zip && sudo chmod 0600 /tmp/painel.zip'
-   scp ubuntu@IP-DA-MAQUINA:/tmp/painel.zip painel.zip
-   ssh ubuntu@IP-DA-MAQUINA 'rm /tmp/painel.zip'
+   ssh ubuntu@IP-DA-VPS-NOVA 'install -d -m 700 ~/litehost-restore'
+   scp ~/litehost-restore/painel.zip ubuntu@IP-DA-VPS-NOVA:litehost-restore/painel.zip
    ```
 
-4. Envie o zip para a VPS nova e deixe-o só para o root:
-
-   ```bash
-   scp painel.zip ubuntu@IP-DA-VPS-NOVA:/tmp/painel.zip
-   ssh ubuntu@IP-DA-VPS-NOVA 'sudo mv /tmp/painel.zip /root/painel.zip && sudo chmod 0600 /root/painel.zip'
-   ```
+   O `scp` mantém a permissão `600` do arquivo, e a pasta `700` não deixa outros usuários nem listá-la.
 
 5. **No DuckDNS, troque o IP do seu domínio para o IP da VPS nova** (como no passo 1). Isso é manual: o painel não mexe no DuckDNS.
 6. Na VPS nova, rode o instalador apontando para o zip:
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/DarkModeBR/litehost/main/scripts/install-panel.sh | sudo LITEHOST_RESTORE=/root/painel.zip bash
+   curl -fsSL https://raw.githubusercontent.com/DarkModeBR/litehost/main/scripts/install-panel.sh | sudo LITEHOST_RESTORE=/home/ubuntu/litehost-restore/painel.zip bash
    ```
 
-   Ele não pergunta nada: o domínio vem do backup e a senha é a mesma do painel antigo. Ele confere o zip (só aceita `panel.db`, `secret.key`, `acme/` e `manifest.json`; o banco precisa passar no `integrity_check` e a chave precisa abrir as variáveis), põe os arquivos no lugar e instala o agente local. A máquina principal continua com o mesmo nome e conta no painel e ganha um token novo.
+   Ele não pergunta nada: o domínio vem do backup e a senha é a mesma do painel antigo. Logo depois de baixar o painel, antes dos passos demorados, ele confere o zip inteiro (só aceita `panel.db`, `secret.key`, `acme/` e `manifest.json`; um zip cortado ou danificado para a instalação ali). Depois confere o banco (`integrity_check`) e se a chave abre as variáveis, põe os arquivos no lugar e instala o agente local. A máquina principal continua com o mesmo nome e conta no painel e ganha um token novo. **Quando tudo termina bem, o instalador apaga o zip da VPS nova** (com `shred -u`); se der errado, o zip fica lá para você rodar de novo.
+
+7. Apague a cópia do seu computador:
+
+   ```bash
+   shred -u ~/litehost-restore/painel.zip && rmdir ~/litehost-restore
+   ```
 
 Depois disso:
 
 - As outras máquinas reconectam sozinhas assim que o domínio apontar para a VPS nova (mesmo domínio, mesmos tokens).
-- Os bots que rodavam na VPS principal antiga sumiram com ela (aparecem como "Não encontrado"): abra cada um e use **Backups → Restaurar**, escolhendo **outra máquina**.
+- Os bots que rodavam na VPS principal antiga sumiram com ela (aparecem como "Não encontrado"): abra cada um e use **Backups → Restaurar**. Pode escolher a própria máquina principal (o painel vê que ela não tem o bot e o cria de novo) ou outra máquina.
 - Se a VPS nova é de outra conta da Oracle, atualize a **Conta** da máquina principal em **Máquinas**.
+- Na aba **Versões** dos bots, as versões aparecem com **arquivo indisponível**: o backup do painel não guarda os zips enviados, então não dá para voltar para elas. Para voltar a um código antigo, envie o zip de novo por **Atualizar**.
 
 **Se a cópia restaurada for antiga:** o painel volta ao estado daquele dia. Bots criados depois dela ficam desconhecidos para o painel: os arquivos deles continuam nas máquinas (o painel não apaga o que não conhece) e você pode enviá-los de novo como bots novos. Bots apagados depois da cópia voltam a aparecer; apague-os de novo. Backups de bots feitos depois da cópia não aparecem na lista (os arquivos ficam nas máquinas que os guardam).
 
@@ -185,7 +189,9 @@ sudo chown -R litehost:litehost /var/lib/litehost/panel
 sudo systemctl start litehost-panel
 ```
 
-O `restore-backup` se recusa a rodar com o painel ligado e, sem `--force`, se já existir um painel na pasta.
+O `restore-backup` se recusa a rodar com o painel ligado e, sem `--force`, se já existir um painel na pasta. Para só conferir um zip, sem restaurar nada: `litehost-panel restore-backup --check <zip>`.
+
+**Se a restauração for interrompida no meio** (queda de energia, a VPS reiniciou): nada se perde. A troca dos arquivos é registrada num diário (`.restauracao-em-andamento.json`, na pasta de dados), e na próxima vez que o painel iniciar, ou que você rodar o `restore-backup`, ela é desfeita: os arquivos de antes voltam ao lugar. Depois é só rodar o `restore-backup` de novo. Se precisar fazer à mão, os arquivos de antes estão na pasta de dados com o sufixo `.antes-restauracao-<data>`: tire o sufixo deles (apagando antes o que estiver no lugar) com o painel parado.
 
 ## Perguntas frequentes
 

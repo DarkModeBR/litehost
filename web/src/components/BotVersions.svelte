@@ -6,12 +6,13 @@
   import { formatBytes, formatDate, since } from '../lib/format.js'
   import { onBotJob } from '../lib/live.js'
   import { normalizePreview, applyBody, pluralize as n } from '../lib/conflicts.js'
+  import { versionAvailable } from '../lib/versions.js'
   import Modal from './Modal.svelte'
   import ConflictReview from './ConflictReview.svelte'
 
   let { bot, disabled = false, onrolledback } = $props()
 
-  let versions = $state(null) // [{id, createdAt (unix s), size, fileCount, current}]
+  let versions = $state(null) // [{id, createdAt (unix s), size, fileCount, current, available}]
   let loadError = $state('')
 
   let open = $state(false)
@@ -129,13 +130,24 @@
             <p class="when">
               <strong>{formatDate(v.createdAt * 1000)}</strong>
               {#if v.current}<span class="tag"><i class="bi bi-check2" aria-hidden="true"></i>atual</span>{/if}
+              {#if !versionAvailable(v)}
+                <span class="tag gone" title="O zip desta versão não está neste painel (ele foi recuperado de um backup do painel, que não guarda os zips). Envie o zip de novo por Atualizar.">
+                  <i class="bi bi-file-earmark-x" aria-hidden="true"></i>arquivo indisponível
+                </span>
+              {/if}
             </p>
             <p class="muted meta num">
               {since(v.createdAt * 1000)} · {formatBytes(v.size)} · {n(v.fileCount, 'arquivo', 'arquivos')}
             </p>
           </div>
           {#if !v.current}
-            <button class="btn btn-sm" type="button" {disabled} onclick={() => choose(v)}>
+            <button
+              class="btn btn-sm"
+              type="button"
+              disabled={disabled || !versionAvailable(v)}
+              title={versionAvailable(v) ? undefined : 'O arquivo desta versão não está disponível neste painel.'}
+              onclick={() => choose(v)}
+            >
               <i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>Voltar para esta versão
             </button>
           {/if}
@@ -273,6 +285,9 @@
   }
   .versions .btn {
     flex: none;
+  }
+  .tag.gone {
+    color: var(--warn-ink);
   }
   .empty.small {
     padding: 24px 16px;

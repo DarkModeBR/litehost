@@ -93,7 +93,11 @@ func (s *server) downloadPanelBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.pb.CheckDownload(); err != nil {
-		writeError(w, http.StatusServiceUnavailable, err.Error())
+		code := http.StatusServiceUnavailable
+		if errors.Is(err, panelbackup.ErrBusyDownload) {
+			code = http.StatusConflict // a panel backup is running: the download would only wait
+		}
+		writeError(w, code, err.Error())
 		return
 	}
 	if r.URL.Query().Get("probe") != "" {

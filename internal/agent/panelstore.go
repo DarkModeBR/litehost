@@ -139,7 +139,7 @@ func (s *PanelStore) Confirm(ctx context.Context, name string, size int64) error
 		return writeFailure(err)
 	}
 	syncDir(s.Dir)
-	s.prune()
+	s.prune(name)
 	return nil
 }
 
@@ -160,14 +160,21 @@ func (s *PanelStore) List() []string {
 	return out
 }
 
-// prune keeps the newest panelKeep confirmed copies. Partial files and anything else in the
-// dir are never touched.
-func (s *PanelStore) prune() {
-	names := s.List()
-	for len(names) > panelKeep {
-		if err := os.Remove(s.final(names[0])); err != nil {
-			slog.Warn("falha ao apagar backup antigo do painel", "name", names[0], "error", err.Error())
+// prune keeps panelKeep confirmed copies: keep (the copy just confirmed, which the panel now
+// counts as its backup, even when its name sorts older than the others, as after a clock or
+// time-zone change) and the newest of the rest. Partial files and anything else in the dir
+// are never touched.
+func (s *PanelStore) prune(keep string) {
+	var others []string
+	for _, n := range s.List() {
+		if n != keep {
+			others = append(others, n)
 		}
-		names = names[1:]
+	}
+	for len(others) > panelKeep-1 {
+		if err := os.Remove(s.final(others[0])); err != nil {
+			slog.Warn("falha ao apagar backup antigo do painel", "name", others[0], "error", err.Error())
+		}
+		others = others[1:]
 	}
 }

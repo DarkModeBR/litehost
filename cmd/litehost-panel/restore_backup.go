@@ -13,9 +13,12 @@ import (
 // cmdRestoreBackup is `restore-backup [--data DIR] [--force] <zip>`: it puts a panel backup
 // (database, secret.key, certificates) in the data dir of a panel that is not running. The
 // restored domain is printed alone on stdout (the installer reads it); the rest goes to stderr.
+// With --check it only validates the zip (every entry read, its CRC checked) and prints the
+// domain, touching no data dir: the installer runs it before its slow steps.
 func cmdRestoreBackup(args []string, stdout, stderr io.Writer) error {
 	fs, data := newFlags("restore-backup", stderr)
 	force := fs.Bool("force", false, "substituir um painel existente (os arquivos atuais ficam guardados)")
+	check := fs.Bool("check", false, "só conferir o zip, sem restaurar")
 	// Flags may come before or after the zip.
 	var pos []string
 	for {
@@ -29,11 +32,20 @@ func cmdRestoreBackup(args []string, stdout, stderr io.Writer) error {
 		args = fs.Args()[1:]
 	}
 	if len(pos) != 1 {
-		return errors.New("uso: litehost-panel restore-backup [--data DIR] [--force] <backup.zip>")
+		return errors.New("uso: litehost-panel restore-backup [--data DIR] [--force | --check] <backup.zip>")
 	}
 	zipPath := pos[0]
 	if fi, err := os.Stat(zipPath); err != nil || !fi.Mode().IsRegular() {
 		return fmt.Errorf("não consegui ler o backup %s", zipPath)
+	}
+	if *check {
+		m, err := panelbackup.Check(zipPath)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stderr, "O backup do painel de %s está íntegro (domínio %s).\n", backupWhen(m), m.Domain)
+		fmt.Fprintln(stdout, strings.TrimSpace(m.Domain))
+		return nil
 	}
 	if panelActive() {
 		return errors.New("O painel está rodando. Pare-o antes de restaurar: sudo systemctl stop litehost-panel")
@@ -46,18 +58,28 @@ func cmdRestoreBackup(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	defer release()
+	repaired, err := panelbackup.Recover(*data)
+	if err != nil {
+		return err
+	}
+	if repaired {
+		fmt.Fprintln(stderr, "Uma restauração anterior tinha sido interrompida no meio; ela foi desfeita e os arquivos de antes voltaram ao lugar.")
+	}
 	m, err := panelbackup.Restore(zipPath, *data, *force)
 	if err != nil {
 		return err
 	}
-	when := "data desconhecida"
-	if !m.CreatedAt.IsZero() {
-		when = m.CreatedAt.Local().Format("02/01/2006 15:04")
-	}
-	fmt.Fprintf(stderr, "Backup do painel de %s restaurado em %s (domínio %s).\n", when, *data, m.Domain)
+	fmt.Fprintf(stderr, "Backup do painel de %s restaurado em %s (domínio %s).\n", backupWhen(m), *data, m.Domain)
 	if *force {
 		fmt.Fprintln(stderr, "Os arquivos anteriores ficaram guardados com o sufixo .antes-restauracao-<data>.")
 	}
 	fmt.Fprintln(stdout, strings.TrimSpace(m.Domain))
 	return nil
+}
+
+func backupWhen(m panelbackup.Manifest) string {
+	if m.CreatedAt.IsZero() {
+		return "data desconhecida"
+	}
+	return m.CreatedAt.Local().Format("02/01/2006 15:04")
 }
