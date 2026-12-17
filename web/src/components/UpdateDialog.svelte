@@ -10,7 +10,7 @@
 
   let step = $state('upload') // upload | loading | preview | confirm | sending
   let upload = $state(null) // {uploadId, fileCount, fileName}
-  let preview = $state(null) // {conflicts, dataFileCount, detection}
+  let preview = $state(null) // {conflicts (capped list), conflictCount, dataFileCount, detection}
   let overwrite = $state({}) // path → true
   let replaceAll = $state(false)
   let wipeOk = $state(false)
@@ -36,7 +36,13 @@
     error = ''
     try {
       const p = await api('POST', `/api/bots/${bot.id}/update/preview`, { uploadId: res.uploadId })
-      preview = { conflicts: p.conflicts ?? [], dataFileCount: p.dataFileCount ?? 0, detection: p.detection }
+      const conflicts = p.conflicts ?? []
+      preview = {
+        conflicts,
+        conflictCount: Math.max(p.conflictCount ?? 0, conflicts.length),
+        dataFileCount: p.dataFileCount ?? 0,
+        detection: p.detection,
+      }
       overwrite = {}
       step = 'preview'
     } catch (e) {
@@ -110,7 +116,7 @@
       {#if preview.conflicts.length}
         <fieldset class="conflicts">
           <legend>
-            O zip traz {n(preview.conflicts.length, 'arquivo', 'arquivos')} com o mesmo nome de dados do bot.
+            O zip traz {n(preview.conflictCount, 'arquivo', 'arquivos')} com o mesmo nome de dados do bot.
             Por padrão os dados atuais ficam. Marque o que deve ser sobrescrito.
           </legend>
           <button class="btn btn-sm btn-ghost" type="button" onclick={toggleAll}>
@@ -127,6 +133,12 @@
               </li>
             {/each}
           </ul>
+          {#if preview.conflictCount > preview.conflicts.length}
+            <p class="muted more">
+              e mais {preview.conflictCount - preview.conflicts.length} que não cabem na lista: esses mantêm os dados
+              atuais. Para trocar todos, use "Substituir tudo".
+            </p>
+          {/if}
         </fieldset>
       {/if}
       <p class="kept num">
@@ -168,6 +180,13 @@
           ? ` e ${n(chosen.length, 'será sobrescrito', 'serão sobrescritos')}`
           : ''}.
       </p>
+      {#if chosen.length}
+        <p class="warn">
+          "Restaurar versão anterior" volta só o código: {chosen.length === 1
+            ? 'o arquivo sobrescrito não volta ao que era e é apagado'
+            : 'os arquivos sobrescritos não voltam ao que eram e são apagados'} se você restaurar depois.
+        </p>
+      {/if}
     {/if}
     {#if error}<p class="form-error" role="alert">{error}</p>{/if}
     <div class="actions">

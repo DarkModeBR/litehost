@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest'
-import { nextDelay, applyEvent } from './live.js'
+import { nextDelay, applyEvent, delayAfterClose } from './live.js'
 
 test('reconnect backoff doubles from 1 s up to a 15 s cap', () => {
   const seq = [1000]
@@ -19,4 +19,12 @@ test('applyEvent updates the matching state', () => {
     nodeOnline: { n0000001: false },
     metrics: { n0000001: m },
   })
+})
+
+test('backoff resets only after the socket stayed up for more than 5 s', () => {
+  // A socket the hub drops right after it opens must keep backing off, not loop at 1 s.
+  expect(delayAfterClose(8000, 300)).toBe(8000)
+  expect(delayAfterClose(8000, 5000)).toBe(8000)
+  expect(delayAfterClose(8000, 5001)).toBe(1000)
+  expect(delayAfterClose(15000, 60000)).toBe(1000)
 })

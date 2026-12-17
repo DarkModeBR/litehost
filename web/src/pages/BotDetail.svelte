@@ -194,7 +194,7 @@
     {:else if tab === 'settings'}
       <div id="panel-settings" role="tabpanel" aria-labelledby="tab-settings">
         {#key settingsKey}
-          <BotSettings {bot} busy={offline || installing} onchange={onSettingsChange} />
+          <BotSettings {bot} {offline} busy={offline || installing} onchange={onSettingsChange} />
         {/key}
       </div>
     {/if}

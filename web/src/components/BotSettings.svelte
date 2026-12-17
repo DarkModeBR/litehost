@@ -1,11 +1,12 @@
 <script>
-  // Configurações tab: name / RAM / entry (PATCH), restore previous code (R10), typed-name delete.
+  // Configurações tab: name / RAM / entry (PATCH), restore previous code (R10), typed-name delete
+  // (with an offline-only "delete from the panel" when the bot's machine is gone, R28).
   import { untrack } from 'svelte'
   import { api } from '../lib/api.js'
   import { navigate } from '../lib/router.js'
   import { toast } from '../lib/toast.js'
 
-  let { bot, busy = false, onchange } = $props()
+  let { bot, busy = false, offline = false, onchange } = $props()
 
   const uid = $props.id()
   // The form is seeded once; the parent remounts it ({#key}) when the bot changes elsewhere.
@@ -57,7 +58,7 @@
     try {
       await api('POST', `/api/bots/${bot.id}/restore`)
       restoreAsk = false
-      toast.info('Versão anterior restaurada. Acompanhe a reinstalação no console.')
+      toast.info('Restauração iniciada. Acompanhe a reinstalação no console.')
       onchange?.()
     } catch (err) {
       if (err.status !== 401) restoreError = err.message
@@ -72,8 +73,8 @@
     deleting = true
     deleteError = ''
     try {
-      await api('DELETE', `/api/bots/${bot.id}`)
-      toast.info(`Bot ${bot.name} apagado.`)
+      await api('DELETE', `/api/bots/${bot.id}${offline ? '?force=1' : ''}`)
+      toast.info(offline ? `Bot ${bot.name} removido do painel.` : `Bot ${bot.name} apagado.`)
       navigate('#/bots')
     } catch (err) {
       if (err.status !== 401) deleteError = err.message
@@ -151,9 +152,17 @@
 
   <form class="panel block danger" aria-labelledby="{uid}-del" onsubmit={remove}>
     <h2 id="{uid}-del">Apagar bot</h2>
-    <p class="muted">
-      Para o bot e apaga da máquina o código, os dados, as variáveis e o usuário do sistema. Não dá para desfazer.
-    </p>
+    {#if offline}
+      <p class="muted">
+        A máquina deste bot está offline, então ele só pode ser apagado do painel: somem daqui o registro, as
+        variáveis e o zip. Se a VPS voltar, os arquivos do bot (e o próprio bot, se estava ligado) podem continuar
+        lá. Não dá para desfazer.
+      </p>
+    {:else}
+      <p class="muted">
+        Para o bot e apaga da máquina o código, os dados, as variáveis e o usuário do sistema. Não dá para desfazer.
+      </p>
+    {/if}
     <div class="field">
       <label for="{uid}-typed">Digite <strong class="exact">{bot.name}</strong> para confirmar</label>
       <input id="{uid}-typed" class="input" autocomplete="off" spellcheck="false" bind:value={typed} disabled={deleting} />
@@ -161,7 +170,7 @@
     {#if deleteError}<p class="form-error" role="alert">{deleteError}</p>{/if}
     <div>
       <button class="btn btn-danger" type="submit" disabled={typed !== bot.name || deleting}>
-        {deleting ? 'Apagando…' : 'Apagar bot'}
+        {deleting ? 'Apagando…' : offline ? 'Apagar mesmo assim (máquina offline)' : 'Apagar bot'}
       </button>
     </div>
   </form>

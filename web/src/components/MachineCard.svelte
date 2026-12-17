@@ -10,14 +10,18 @@
   let confirming = $state(false)
   let busy = $state(false)
   let error = $state('')
+  let typed = $state('')
 
   const totalMB = $derived(m?.memTotalMb || node.totalMb)
+  // A machine that is gone can be removed together with its bots (R28; offline only).
+  const withBots = $derived(!online && node.botCount > 0)
 
   async function remove() {
+    if (withBots && typed !== node.name) return
     busy = true
     error = ''
     try {
-      await api('DELETE', `/api/nodes/${node.id}`)
+      await api('DELETE', `/api/nodes/${node.id}${withBots ? '?withBots=1' : ''}`)
       ondeleted?.()
     } catch (e) {
       error = e.message
@@ -74,18 +78,33 @@
   <footer>
     {#if node.isLocal}<span class="tag">Também roda o painel</span>{/if}
     {#if !confirming}
-      <button class="btn btn-ghost btn-sm" type="button" onclick={() => { confirming = true; error = '' }}>Remover</button>
+      <button class="btn btn-ghost btn-sm" type="button" onclick={() => { confirming = true; error = ''; typed = '' }}>
+        {withBots ? 'Remover máquina e seus bots' : 'Remover'}
+      </button>
     {/if}
   </footer>
 
   {#if confirming}
     <div class="confirm" role="group" aria-label="Confirmar remoção">
-      <p>Remover <strong>{node.name}</strong>? A chave desta máquina deixa de valer e o agente não consegue mais se conectar.</p>
+      {#if withBots}
+        <p>
+          Remover <strong>{node.name}</strong> e {node.botCount === 1 ? 'o bot dela' : `os ${node.botCount} bots dela`} do
+          painel? A chave desta máquina deixa de valer e os bots, as variáveis e os zips somem daqui. Como a máquina
+          está offline, nada é apagado nela: se a VPS voltar, os arquivos dos bots (e os bots que estavam ligados)
+          podem continuar lá. Não dá para desfazer.
+        </p>
+        <label class="typed">
+          Digite <strong class="exact">{node.name}</strong> para confirmar
+          <input class="input" autocomplete="off" spellcheck="false" bind:value={typed} disabled={busy} />
+        </label>
+      {:else}
+        <p>Remover <strong>{node.name}</strong>? A chave desta máquina deixa de valer e o agente não consegue mais se conectar.</p>
+      {/if}
       {#if error}<p class="form-error" role="alert">{error}</p>{/if}
       <div class="buttons">
         <button class="btn btn-ghost btn-sm" type="button" onclick={() => (confirming = false)}>Cancelar</button>
-        <button class="btn btn-danger btn-sm" type="button" disabled={busy} onclick={remove}>
-          {busy ? 'Removendo…' : 'Remover máquina'}
+        <button class="btn btn-danger btn-sm" type="button" disabled={busy || (withBots && typed !== node.name)} onclick={remove}>
+          {busy ? 'Removendo…' : withBots ? 'Remover máquina e seus bots' : 'Remover máquina'}
         </button>
       </div>
     </div>
@@ -175,6 +194,15 @@
     border-radius: var(--r-sm);
     background: #22161b;
     font-size: 0.9rem;
+  }
+  .typed {
+    display: grid;
+    gap: 6px;
+  }
+  .exact {
+    font-family: var(--mono);
+    font-weight: 600;
+    user-select: all;
   }
   .buttons {
     display: flex;

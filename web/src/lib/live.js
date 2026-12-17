@@ -1,4 +1,5 @@
-// One shared WebSocket to /api/ws with auto-reconnect (1 s doubling to a 15 s cap).
+// One shared WebSocket to /api/ws with auto-reconnect (1 s doubling to a 15 s cap; the delay
+// resets only after a connection stayed up for more than 5 s).
 // Events: bot.status, node.status, metrics, log. Log subscriptions survive reconnects.
 import { writable } from 'svelte/store'
 import { api } from './api.js'
@@ -10,9 +11,15 @@ export const connected = writable(false)
 
 const MIN_DELAY = 1000
 const MAX_DELAY = 15000
+const STABLE_MS = 5000
 
 export function nextDelay(prev) {
   return Math.min(Math.max(prev, MIN_DELAY / 2) * 2, MAX_DELAY)
+}
+
+/** delayAfterClose(delay, upMs): back to 1 s only if the socket had been up for more than 5 s. */
+export function delayAfterClose(delay, upMs) {
+  return upMs > STABLE_MS ? MIN_DELAY : delay
 }
 
 /** Applies a hub event to plain state; returns the changed key (botStatus|nodeOnline|metrics) or null. */
@@ -62,6 +69,7 @@ export function primeBots(bots) {
 let ws = null
 let active = false
 let delay = MIN_DELAY
+let openedAt = 0
 let timer = null
 const logSubs = new Map() // botId → Set<onLine>
 
@@ -76,7 +84,7 @@ function connect() {
   const sock = new WebSocket(`${proto}//${window.location.host}/api/ws`)
   ws = sock
   sock.onopen = () => {
-    delay = MIN_DELAY
+    openedAt = Date.now()
     connected.set(true)
     for (const botId of logSubs.keys()) send({ type: 'logs.subscribe', botId })
   }
@@ -98,6 +106,8 @@ function connect() {
   sock.onclose = () => {
     if (ws !== sock) return
     ws = null
+    if (openedAt) delay = delayAfterClose(delay, Date.now() - openedAt)
+    openedAt = 0
     connected.set(false)
     if (active) scheduleReconnect()
   }
