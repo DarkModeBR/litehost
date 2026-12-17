@@ -50,22 +50,64 @@ func HashTree(dir string) (Manifest, error) {
 		if !d.Type().IsRegular() {
 			return nil // dirs, symlinks, devices, ...
 		}
-		f, err := root.Open(rel)
+		sum, err := hashRootFile(root, rel)
 		if err != nil {
 			return err
 		}
-		defer f.Close()
-		h := sha256.New()
-		if _, err := io.Copy(h, f); err != nil {
-			return err
-		}
-		m[slash] = hex.EncodeToString(h.Sum(nil))
+		m[slash] = sum
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	return m, nil
+}
+
+// HashFiles hashes only the given "/" paths under dir (M17: an update must not re-read the
+// data it kept). Missing, ignored and non-regular paths are left out; a path that leaves dir
+// is an error. Symlinks are never followed out of dir (os.Root).
+func HashFiles(dir string, paths []string) (Manifest, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	m := Manifest{}
+	for _, p := range paths {
+		if zipx.IsIgnored(p) {
+			continue
+		}
+		rel := filepath.FromSlash(p)
+		fi, err := root.Lstat(rel)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !fi.Mode().IsRegular() {
+			continue
+		}
+		sum, err := hashRootFile(root, rel)
+		if err != nil {
+			return nil, err
+		}
+		m[p] = sum
+	}
+	return m, nil
+}
+
+func hashRootFile(root *os.Root, rel string) (string, error) {
+	f, err := root.Open(rel)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // LoadManifest reads a manifest; a missing file yields an empty manifest.

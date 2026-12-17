@@ -516,19 +516,10 @@ func (d *Deployer) resume(spec protocol.BotSpec, cause error) error {
 	return cause
 }
 
-// hashWritten hashes only the files an extraction wrote.
+// hashWritten hashes only the files an extraction wrote, without reading the rest of the
+// tree: the data an update kept (SQLite files, caches) was already hashed by prepareUpdate.
 func (d *Deployer) hashWritten(id string, written []string) (Manifest, error) {
-	all, err := HashTree(d.Lay.AppDir(id))
-	if err != nil {
-		return nil, err
-	}
-	m := Manifest{}
-	for _, p := range written {
-		if h, ok := all[p]; ok {
-			m[p] = h
-		}
-	}
-	return m, nil
+	return HashFiles(d.Lay.AppDir(id), written)
 }
 
 // setMode chmods path (through the test hook when set).

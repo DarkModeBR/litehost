@@ -108,3 +108,26 @@ func TestLoadManifestOversize(t *testing.T) {
 		t.Error("expected error for oversize")
 	}
 }
+
+// M17: an update hashes only what the extraction wrote; big data files it kept are never read.
+func TestHashFilesOnlyNamedPaths(t *testing.T) {
+	d := t.TempDir()
+	for _, f := range []string{"a.js", "lib/b.js", "data.db", "node_modules/x.js"} {
+		p := filepath.Join(d, filepath.FromSlash(f))
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte(f), 0o644)
+	}
+	os.Mkdir(filepath.Join(d, "dir"), 0o755)
+	m, err := HashFiles(d, []string{"a.js", "lib/b.js", "gone.js", "node_modules/x.js", "dir"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, _ := HashTree(d)
+	want := Manifest{"a.js": all["a.js"], "lib/b.js": all["lib/b.js"]}
+	if !reflect.DeepEqual(m, want) {
+		t.Fatalf("got %v want %v", m, want)
+	}
+	if _, err := HashFiles(d, []string{"../escape"}); err == nil {
+		t.Fatal("a path outside dir must be an error")
+	}
+}
