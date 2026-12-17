@@ -6,6 +6,7 @@ export const DEFAULT_NODE_ICON = 'bi-hdd-rack'
 export const DEFAULT_NODE_COLOR = '#a3a3a3'
 export const NODE_NAME_MAX = 40
 export const NODE_DESC_MAX = 120
+export const NODE_ACCOUNT_MAX = 40
 
 export const NODE_ICONS = [
   'bi-hdd-rack',
@@ -108,15 +109,17 @@ export function nodeColor(node) {
 const runes = (s) => [...s].length
 
 /**
- * checkNodeMeta({name, description, icon, color}) → {body, error}. body is what PATCH sends
- * (trimmed, colour lower-cased); error is '' or the same pt-BR message the server would give.
+ * checkNodeMeta({name, description, icon, color, account}) → {body, error}. body is what PATCH
+ * sends (every field, trimmed, colour lower-cased); error is '' or the same pt-BR message the
+ * server would give.
  */
-export function checkNodeMeta({ name, description, icon, color } = {}) {
+export function checkNodeMeta({ name, description, icon, color, account } = {}) {
   const body = {
     name: String(name ?? '').trim(),
     description: String(description ?? '').trim(),
     icon: String(icon ?? ''),
     color: String(color ?? '').toLowerCase(),
+    account: String(account ?? '').trim(),
   }
   let error = ''
   if (!body.name) error = 'Informe um nome.'
@@ -126,5 +129,18 @@ export function checkNodeMeta({ name, description, icon, color } = {}) {
     error = `Descrição inválida (até ${NODE_DESC_MAX} caracteres).`
   } else if (!validIcon(body.icon)) error = 'Ícone inválido.'
   else if (!validColor(body.color)) error = 'Cor inválida.'
+  else if (runes(body.account) > NODE_ACCOUNT_MAX || CONTROL_RE.test(body.account)) {
+    error = `Conta inválida (até ${NODE_ACCOUNT_MAX} caracteres).`
+  }
   return { body, error }
+}
+
+/** accountOptions(nodes) → the distinct accounts filled in on the machines, sorted (pt-BR). */
+export function accountOptions(nodes) {
+  const set = new Set()
+  for (const n of nodes ?? []) {
+    const a = String(n?.account ?? '').trim()
+    if (a) set.add(a)
+  }
+  return [...set].sort((a, b) => a.localeCompare(b, 'pt-BR', { sensitivity: 'base' }))
 }

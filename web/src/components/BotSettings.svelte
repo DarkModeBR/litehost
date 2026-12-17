@@ -155,12 +155,14 @@
     {#if offline}
       <p class="muted">
         A máquina deste bot está offline, então ele só pode ser apagado do painel: somem daqui o registro, as
-        variáveis e o zip. Se a VPS voltar, os arquivos do bot (e o próprio bot, se estava ligado) podem continuar
-        lá. Não dá para desfazer.
+        variáveis, o zip e todos os backups (os guardados em máquinas offline são apagados quando elas voltarem).
+        Se a VPS voltar, os arquivos do bot (e o próprio bot, se estava ligado) podem continuar lá. Não dá para
+        desfazer.
       </p>
     {:else}
       <p class="muted">
-        Para o bot e apaga da máquina o código, os dados, as variáveis e o usuário do sistema. Não dá para desfazer.
+        Para o bot e apaga da máquina o código, os dados, as variáveis e o usuário do sistema, e apaga também todos
+        os backups dele guardados nas outras máquinas. Não dá para desfazer.
       </p>
     {/if}
     <div class="field">

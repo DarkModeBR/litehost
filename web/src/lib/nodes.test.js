@@ -59,9 +59,20 @@ describe('checkNodeMeta', () => {
   const ok = { name: ' vps-sp-1 ', description: '  Principal  ', icon: 'bi-cloud', color: '#3B82F6' }
   test('trims and lower-cases what it sends', () => {
     expect(checkNodeMeta(ok)).toEqual({
-      body: { name: 'vps-sp-1', description: 'Principal', icon: 'bi-cloud', color: '#3b82f6' },
+      body: { name: 'vps-sp-1', description: 'Principal', icon: 'bi-cloud', color: '#3b82f6', account: '' },
       error: '',
     })
+    expect(checkNodeMeta({ ...ok, account: '  Oracle 1 ' }).body.account).toBe('Oracle 1')
+  })
+  test('account: optional, up to 40 runes, no control characters', () => {
+    expect(checkNodeMeta({ ...ok, account: 'ç'.repeat(40) }).error).toBe('')
+    expect(checkNodeMeta({ ...ok, account: 'ç'.repeat(41) }).error).toBe('Conta inválida (até 40 caracteres).')
+    expect(checkNodeMeta({ ...ok, account: 'a\tb' }).error).toBe('Conta inválida (até 40 caracteres).')
+  })
+  test('accountOptions lists the distinct accounts in use, sorted', async () => {
+    const { accountOptions } = await import('./nodes.js')
+    expect(accountOptions([{ account: 'B' }, { account: ' a ' }, { account: '' }, {}, { account: 'B' }])).toEqual(['a', 'B'])
+    expect(accountOptions(null)).toEqual([])
   })
   test('empty description is fine', () => {
     expect(checkNodeMeta({ ...ok, description: '' }).error).toBe('')

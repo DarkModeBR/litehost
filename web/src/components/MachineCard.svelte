@@ -66,6 +66,12 @@
       <dt><i class="bi bi-globe2" aria-hidden="true"></i>IP</dt>
       <dd><CopyText text={node.ip} label="Copiar IP de {node.name}" /></dd>
     </div>
+    <div>
+      <dt><i class="bi bi-person-badge" aria-hidden="true"></i>Conta</dt>
+      <dd class="account" class:unset={!node.account} title={node.account ? undefined : 'Defina em Editar'}>
+        {node.account || 'Não informada'}
+      </dd>
+    </div>
     {#if node.description && node.hostname}
       <div>
         <dt><i class="bi bi-pc-display" aria-hidden="true"></i>Host</dt>
@@ -248,6 +254,17 @@
     justify-content: flex-end;
     min-width: 0;
     margin: 0;
+  }
+  .account {
+    overflow: hidden;
+    font-size: 0.84rem;
+    font-weight: 550;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .account.unset {
+    color: var(--muted);
+    font-weight: 400;
   }
   .host {
     overflow: hidden;

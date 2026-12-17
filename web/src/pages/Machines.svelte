@@ -6,6 +6,7 @@
   import AddMachine from '../components/AddMachine.svelte'
   import MachineEdit from '../components/MachineEdit.svelte'
   import SkeletonCards from '../components/SkeletonCards.svelte'
+  import { accountOptions } from '../lib/nodes.js'
 
   let nodes = $state(null)
   let loadError = $state('')
@@ -102,4 +103,4 @@
 </section>
 
 <AddMachine bind:open={adding} oncreated={load} />
-<MachineEdit bind:open={editOpen} node={editing} onsaved={saved} />
+<MachineEdit bind:open={editOpen} node={editing} accounts={accountOptions(nodes)} onsaved={saved} />

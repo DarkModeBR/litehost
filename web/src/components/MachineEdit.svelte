@@ -1,11 +1,12 @@
 <script>
-  // Editar máquina: name, description, icon and colour → PATCH /api/nodes/{id}.
+  // Editar máquina: name, description, account, icon and colour → PATCH /api/nodes/{id} (every field).
   import { api } from '../lib/api.js'
   import { toast } from '../lib/toast.js'
   import {
     NODE_COLORS,
     NODE_NAME_MAX,
     NODE_DESC_MAX,
+    NODE_ACCOUNT_MAX,
     checkNodeMeta,
     iconLabel,
     iconOptions,
@@ -15,13 +16,15 @@
   import Modal from './Modal.svelte'
   import NodeMark from './NodeMark.svelte'
 
-  let { open = $bindable(false), node = null, onsaved } = $props()
+  // accounts: the accounts already used on other machines, offered as suggestions.
+  let { open = $bindable(false), node = null, accounts = [], onsaved } = $props()
 
   const uid = $props.id()
   let name = $state('')
   let description = $state('')
   let icon = $state('')
   let color = $state('')
+  let account = $state('')
   let error = $state('')
   let busy = $state(false)
 
@@ -32,6 +35,7 @@
       description = node.description ?? ''
       icon = nodeIcon(node)
       color = nodeColor(node)
+      account = node.account ?? ''
       error = ''
       busy = false
     }
@@ -44,7 +48,7 @@
 
   async function save(e) {
     e.preventDefault()
-    const { body, error: msg } = checkNodeMeta({ name, description, icon, color })
+    const { body, error: msg } = checkNodeMeta({ name, description, icon, color, account })
     error = msg
     if (msg) return
     busy = true
@@ -71,7 +75,10 @@
           <strong>{name.trim() || 'Sem nome'}</strong>
           <span>{description.trim() || node.hostname || 'Sem descrição'}</span>
         </div>
-        {#if node.ip}<span class="pv-ip mono">{node.ip}</span>{/if}
+        <div class="pv-side">
+          {#if account.trim()}<span class="tag pv-acc"><i class="bi bi-person-badge" aria-hidden="true"></i>{account.trim()}</span>{/if}
+          {#if node.ip}<span class="pv-ip mono">{node.ip}</span>{/if}
+        </div>
       </div>
 
       <fieldset class="grid2" disabled={busy}>
@@ -100,6 +107,32 @@
             bind:value={description}
             aria-describedby="{uid}-count"
           />
+        </div>
+      </fieldset>
+
+      <fieldset class="account" disabled={busy}>
+        <div class="field">
+          <label for="{uid}-acc">Conta <span class="opt">(opcional)</span></label>
+          <div class="acc-input">
+            <i class="bi bi-person-badge" aria-hidden="true"></i>
+            <input
+              id="{uid}-acc"
+              class="input"
+              maxlength={NODE_ACCOUNT_MAX}
+              autocomplete="off"
+              list="{uid}-accounts"
+              placeholder="Ex.: Oracle — conta 1"
+              bind:value={account}
+              aria-describedby="{uid}-acc-hint"
+            />
+          </div>
+          <datalist id="{uid}-accounts">
+            {#each accounts as a (a)}<option value={a}></option>{/each}
+          </datalist>
+          <p id="{uid}-acc-hint" class="hint">
+            A conta da nuvem onde esta VPS foi criada. Os backups de um bot vão para uma máquina de outra conta,
+            assim uma conta perdida não leva as cópias junto.
+          </p>
         </div>
       </fieldset>
 
@@ -182,9 +215,38 @@
     color: var(--muted);
     font-size: 0.84rem;
   }
+  .pv-side {
+    display: grid;
+    justify-items: end;
+    gap: 6px;
+    min-width: 0;
+  }
+  .pv-acc {
+    max-width: 200px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   .pv-ip {
     color: var(--muted);
     font-size: 0.8rem;
+  }
+  .opt {
+    color: var(--muted);
+    font-weight: 400;
+  }
+  .acc-input {
+    position: relative;
+  }
+  .acc-input .bi {
+    position: absolute;
+    top: 50%;
+    left: 12px;
+    color: var(--faint);
+    transform: translateY(-50%);
+    pointer-events: none;
+  }
+  .acc-input .input {
+    padding-left: 36px;
   }
   .grid2 {
     display: grid;

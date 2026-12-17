@@ -1,7 +1,7 @@
 <script>
   import { onMount, untrack } from 'svelte'
   import { api } from '../lib/api.js'
-  import { botStatus, nodeOnline, metrics, connected, primeBots, primeNodes, onNodeUpdated } from '../lib/live.js'
+  import { botStatus, botJobs, nodeOnline, metrics, connected, primeBots, primeNodes, onNodeUpdated } from '../lib/live.js'
   import { displayStatus, formatMB, formatPercent, languageIcon, languageLabel, statusTone } from '../lib/format.js'
   import { toast } from '../lib/toast.js'
   import StatusBadge from '../components/StatusBadge.svelte'
@@ -12,6 +12,8 @@
   import UpdateDialog from '../components/UpdateDialog.svelte'
   import BotVersions from '../components/BotVersions.svelte'
   import NodeMark from '../components/NodeMark.svelte'
+  import BotBackups from '../components/BotBackups.svelte'
+  import { jobLabel, jobText } from '../lib/backups.js'
 
   let { id } = $props()
 
@@ -26,6 +28,7 @@
 
   const TABS = [
     { id: 'console', label: 'Console', icon: 'bi-terminal' },
+    { id: 'backups', label: 'Backups', icon: 'bi-shield-check' },
     { id: 'env', label: 'Variáveis', icon: 'bi-key' },
     { id: 'versions', label: 'Versões', icon: 'bi-clock-history' },
     { id: 'settings', label: 'Configurações', icon: 'bi-sliders' },
@@ -75,6 +78,8 @@
   const usedMB = $derived(live && metric ? metric.memBytes / 1048576 : null)
   const offline = $derived(status === 'offline')
   const installing = $derived(raw === 'installing')
+  // A long operation running on the bot (backup, restore, move, rollback), from bot.job events.
+  const job = $derived($botJobs[id]?.phase === 'running' ? $botJobs[id] : null)
 
   const VERB = { start: 'Ligando…', stop: 'Desligando…', restart: 'Reiniciando…' }
 
@@ -169,6 +174,12 @@
           <div class="name-line">
             <h1>{bot.name}</h1>
             <StatusBadge {status} />
+            {#if job}
+              <span class="job" role="status" title={jobText(job)}>
+                <span class="job-spin" aria-hidden="true"></span>
+                <span class="job-text"><strong>{jobLabel(job.job)}</strong>{#if jobText(job)}<span class="muted"> · {jobText(job)}</span>{/if}</span>
+              </span>
+            {/if}
           </div>
           <dl class="facts">
             <div>
@@ -242,6 +253,10 @@
       <div id="panel-env" class="tabpanel" role="tabpanel" aria-labelledby="tab-env">
         <BotEnv botId={id} />
       </div>
+    {:else if tab === 'backups'}
+      <div id="panel-backups" class="tabpanel" role="tabpanel" aria-labelledby="tab-backups">
+        <BotBackups {bot} {offline} />
+      </div>
     {:else if tab === 'versions'}
       <div id="panel-versions" class="tabpanel" role="tabpanel" aria-labelledby="tab-versions">
         <BotVersions {bot} disabled={offline || installing} onrolledback={onRolledBack} />
@@ -303,6 +318,37 @@
   }
   h1 {
     overflow-wrap: anywhere;
+  }
+  .job {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 100%;
+    padding: 3px 11px 3px 9px;
+    border: 1px solid rgb(59 130 246 / 0.25);
+    border-radius: var(--r-pill);
+    background: var(--busy-bg);
+    color: var(--busy-ink);
+    font-size: 0.78rem;
+    animation: rise var(--t) var(--ease);
+  }
+  .job-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .job-text .muted {
+    color: var(--busy-ink);
+    opacity: 0.8;
+  }
+  .job-spin {
+    flex: none;
+    width: 11px;
+    height: 11px;
+    border: 2px solid rgb(96 165 250 / 0.3);
+    border-top-color: var(--busy-ink);
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
   }
   .facts {
     display: flex;
