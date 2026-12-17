@@ -9,6 +9,7 @@ import (
 
 	"litehost/internal/panel/auth"
 	"litehost/internal/panel/store"
+	"litehost/internal/panel/uploads"
 	"litehost/internal/protocol"
 )
 
@@ -45,7 +46,25 @@ func (s *server) agentDownload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "Acesso negado.")
 		return
 	}
-	f, err := os.Open(s.up.BotZip(botID))
+	var ver store.Version
+	if q := r.URL.Query().Get("version"); q != "" {
+		if !uploads.ValidVersionID(q) {
+			writeError(w, http.StatusBadRequest, msgBadRequest)
+			return
+		}
+		ver, err = s.st.GetVersion(botID, q)
+	} else {
+		ver, err = s.st.CurrentVersion(botID)
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "O zip deste bot não foi encontrado.")
+		return
+	}
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	f, err := os.Open(s.up.VersionPath(botID, ver.ID))
 	if errors.Is(err, os.ErrNotExist) {
 		writeError(w, http.StatusNotFound, "O zip deste bot não foi encontrado.")
 		return

@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest'
-import { nextDelay, applyEvent, delayAfterClose, bumpedNodes, onNodeUpdated, nodeRev } from './live.js'
+import { nextDelay, applyEvent, delayAfterClose, bumpedNodes, onNodeUpdated, nodeRev, botJobs, onBotJob } from './live.js'
 
 test('reconnect backoff doubles from 1 s up to a 15 s cap', () => {
   const seq = [1000]
@@ -77,4 +77,39 @@ test('onNodeUpdated fires on new node.updated counts only, not on subscribe or r
   off()
   nodeRev.set({ a: 9 })
   expect(calls).toEqual([['a'], ['a', 'b']])
+})
+
+test('bot.job keeps the latest job event per bot', () => {
+  const s = { botStatus: {}, nodeOnline: {}, metrics: {}, nodeRev: {}, botJobs: {} }
+  expect(applyEvent(s, { type: 'bot.job', botId: 'b0000001', job: 'rollback', phase: 'running', message: 'Voltando…' })).toBe('botJobs')
+  expect(s.botJobs.b0000001).toEqual({ job: 'rollback', phase: 'running', message: 'Voltando…', bytes: 0 })
+  applyEvent(s, { type: 'bot.job', botId: 'b0000001', job: 'rollback', phase: 'done', bytes: 2048 })
+  expect(s.botJobs.b0000001).toEqual({ job: 'rollback', phase: 'done', message: '', bytes: 2048 })
+  applyEvent(s, { type: 'bot.job', botId: 'b0000002', job: 'backup', phase: 'failed', message: 'Disco cheio.' })
+  expect(Object.keys(s.botJobs)).toEqual(['b0000001', 'b0000002'])
+})
+
+test('malformed bot.job events are ignored', () => {
+  const s = { botStatus: {}, nodeOnline: {}, metrics: {}, nodeRev: {}, botJobs: {} }
+  for (const ev of [
+    { type: 'bot.job' },
+    { type: 'bot.job', botId: 'b0000001' },
+    { type: 'bot.job', botId: 'b0000001', job: 'backup' },
+    { type: 'bot.job', botId: 'b0000001', job: 'backup', phase: 'exploded' },
+    { type: 'bot.job', botId: { x: 1 }, job: 'backup', phase: 'done' },
+    { type: 'bot.job', botId: 'b0000001', job: 42, phase: 'done' },
+  ]) {
+    expect(applyEvent(s, ev)).toBe(null)
+  }
+  expect(s.botJobs).toEqual({})
+})
+
+test('onBotJob fires for new events of that bot only', () => {
+  const seen = []
+  const off = onBotJob('b0000001', (j) => seen.push(j.phase))
+  botJobs.set({ b0000001: { job: 'rollback', phase: 'running', message: '', bytes: 0 } })
+  botJobs.set({ b0000001: { job: 'rollback', phase: 'running', message: '', bytes: 0 }, b0000002: { job: 'backup', phase: 'done', message: '', bytes: 0 } })
+  botJobs.set({ b0000001: { job: 'rollback', phase: 'done', message: '', bytes: 0 } })
+  off()
+  expect(seen).toEqual(['running', 'running', 'done'])
 })

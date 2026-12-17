@@ -10,6 +10,7 @@
   import BotEnv from '../components/BotEnv.svelte'
   import BotSettings from '../components/BotSettings.svelte'
   import UpdateDialog from '../components/UpdateDialog.svelte'
+  import BotVersions from '../components/BotVersions.svelte'
   import NodeMark from '../components/NodeMark.svelte'
 
   let { id } = $props()
@@ -26,6 +27,7 @@
   const TABS = [
     { id: 'console', label: 'Console', icon: 'bi-terminal' },
     { id: 'env', label: 'Variáveis', icon: 'bi-key' },
+    { id: 'versions', label: 'Versões', icon: 'bi-clock-history' },
     { id: 'settings', label: 'Configurações', icon: 'bi-sliders' },
   ]
 
@@ -117,6 +119,16 @@
     tab = 'console'
     settingsKey++
     toast.info('Atualização iniciada. Acompanhe a instalação no console.')
+  }
+
+  function onRolledBack(b) {
+    if (b) {
+      bot = b
+      primeBots([b])
+    }
+    tab = 'console'
+    settingsKey++
+    toast.info('Voltando a versão. Acompanhe a instalação no console.')
   }
 </script>
 
@@ -229,6 +241,10 @@
     {#if tab === 'env'}
       <div id="panel-env" class="tabpanel" role="tabpanel" aria-labelledby="tab-env">
         <BotEnv botId={id} />
+      </div>
+    {:else if tab === 'versions'}
+      <div id="panel-versions" class="tabpanel" role="tabpanel" aria-labelledby="tab-versions">
+        <BotVersions {bot} disabled={offline || installing} onrolledback={onRolledBack} />
       </div>
     {:else if tab === 'settings'}
       <div id="panel-settings" class="tabpanel" role="tabpanel" aria-labelledby="tab-settings">

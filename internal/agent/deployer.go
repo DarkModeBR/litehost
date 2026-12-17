@@ -25,7 +25,7 @@ var (
 )
 
 // Fetcher obtains the uploaded zip for a bot; cleanup is always called.
-type Fetcher func(ctx context.Context, botID string) (zipPath string, cleanup func(), err error)
+type Fetcher func(ctx context.Context, botID, versionID string) (zipPath string, cleanup func(), err error)
 
 // Deployer composes the agent building blocks into the bot lifecycle.
 type Deployer struct {
@@ -240,11 +240,11 @@ func (d *Deployer) writeEnv(id string, env map[string]string) error {
 }
 
 // openZip fetches and inspects the uploaded zip. The returned cleanup must be called.
-func (d *Deployer) openZip(ctx context.Context, id string) (*zipx.Listing, func(), error) {
+func (d *Deployer) openZip(ctx context.Context, id, versionID string) (*zipx.Listing, func(), error) {
 	if d.Fetch == nil {
 		return nil, nil, errors.New("envio de zip não configurado")
 	}
-	p, cleanup, err := d.Fetch(ctx, id)
+	p, cleanup, err := d.Fetch(ctx, id, versionID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("falha ao obter o zip: %w", err)
 	}
@@ -352,7 +352,7 @@ func (d *Deployer) create(ctx context.Context, req protocol.DeployReq) error {
 	if _, exists := d.State.Get(id); exists {
 		return errExists
 	}
-	l, closeZip, err := d.openZip(ctx, id)
+	l, closeZip, err := d.openZip(ctx, id, req.VersionID)
 	if err != nil {
 		return err
 	}
@@ -413,7 +413,7 @@ func (d *Deployer) update(ctx context.Context, req protocol.DeployReq) error {
 			return err
 		}
 	}
-	l, closeZip, err := d.openZip(ctx, id)
+	l, closeZip, err := d.openZip(ctx, id, req.VersionID)
 	if err != nil {
 		return err
 	}

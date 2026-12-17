@@ -334,3 +334,73 @@ func TestSetNodeIP(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestAddVersionKeepsThree(t *testing.T) {
+	s, _, _ := newStore(t)
+	_, b := mkBot(t, s)
+	base := time.Now().Add(-time.Hour)
+	var dropped []string
+	for i, id := range []string{"v1", "v2", "v3", "v4", "v5"} {
+		rm, err := s.AddVersion(Version{ID: id, BotID: b.ID, CreatedAt: base.Add(time.Duration(i) * time.Minute), Size: int64(i + 1), FileCount: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dropped = append(dropped, rm...)
+	}
+	if len(dropped) != 2 || dropped[0] != "v1" || dropped[1] != "v2" {
+		t.Fatalf("dropped %v", dropped)
+	}
+	vs, err := s.ListVersions(b.ID)
+	if err != nil || len(vs) != 3 || vs[0].ID != "v5" || vs[2].ID != "v3" {
+		t.Fatalf("%v %v", vs, err)
+	}
+	if !vs[0].Current || vs[1].Current || vs[2].Current {
+		t.Fatalf("current flags %+v", vs)
+	}
+	if vs[0].Size != 5 || vs[0].FileCount != 2 {
+		t.Fatalf("%+v", vs[0])
+	}
+	// Versions die with their bot.
+	if err := s.DeleteBot(b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if vs, _ := s.ListVersions(b.ID); len(vs) != 0 {
+		t.Fatal("versions kept")
+	}
+}
+
+func TestSetCurrentVersion(t *testing.T) {
+	s, _, _ := newStore(t)
+	_, b := mkBot(t, s)
+	if _, err := s.CurrentVersion(b.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("no versions: %v", err)
+	}
+	now := time.Now()
+	for i, id := range []string{"v1", "v2"} {
+		if _, err := s.AddVersion(Version{ID: id, BotID: b.ID, CreatedAt: now.Add(time.Duration(i) * time.Second)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c, _ := s.CurrentVersion(b.ID); c.ID != "v2" {
+		t.Fatalf("%+v", c)
+	}
+	if err := s.SetCurrentVersion(b.ID, "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := s.CurrentVersion(b.ID); c.ID != "v1" || !c.Current {
+		t.Fatalf("%+v", c)
+	}
+	if v2, _ := s.GetVersion(b.ID, "v2"); v2.Current {
+		t.Fatal("v2 still current")
+	}
+	if err := s.SetCurrentVersion(b.ID, "nope"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown: %v", err)
+	}
+	// A new upload after a rollback becomes current again and the oldest goes.
+	if _, err := s.AddVersion(Version{ID: "v3", BotID: b.ID, CreatedAt: now.Add(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := s.CurrentVersion(b.ID); c.ID != "v3" {
+		t.Fatalf("%+v", c)
+	}
+}

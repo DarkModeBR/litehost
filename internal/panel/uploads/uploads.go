@@ -1,7 +1,7 @@
 // Package uploads stores uploaded bot zips: pending uploads (identified by a random id) and
-// the current zip of every bot, which the agents download.
+// the last few zips of every bot (one is current), which the agents download.
 //
-// Layout: <Dir>/incoming/<uploadId>.zip (pending, mode 0600) and <Dir>/bots/<botId>.zip.
+// Layout: <Dir>/incoming/<uploadId>.zip (pending, mode 0600) and <Dir>/bots/<botId>/<versionId>.zip.
 // Every id is validated against a strict format before it is used in a path.
 package uploads
 
@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"litehost/internal/panel/store"
 	"litehost/internal/protocol"
 	"litehost/internal/zipx"
 )
@@ -39,7 +40,8 @@ func ValidID(id string) bool { return uploadIDRe.MatchString(id) }
 
 // Uploads manages the files under Dir.
 type Uploads struct {
-	Dir string
+	Dir   string
+	Store *store.Store // versions of every bot's zips
 }
 
 func (u *Uploads) incoming() string { return filepath.Join(u.Dir, "incoming") }
@@ -123,22 +125,147 @@ func (u *Uploads) Open(id string) (path string, l *zipx.Listing, err error) {
 	return path, l, nil
 }
 
-// Promote makes a pending upload the bot's current zip (replacing any previous one).
-func (u *Uploads) Promote(uploadID, botID string) error {
+// Promote makes a pending upload the bot's newest and current version, stored as
+// <Dir>/bots/<botID>/<versionID>.zip. Only the newest store.MaxVersions are kept; the files of
+// the pruned ones are deleted.
+func (u *Uploads) Promote(uploadID, botID string) (store.Version, error) {
 	if !ValidID(uploadID) {
-		return ErrInvalidUpload
+		return store.Version{}, ErrInvalidUpload
 	}
 	if !protocol.ValidBotID(botID) {
-		return fmt.Errorf("id de bot inválido: %q", botID)
+		return store.Version{}, fmt.Errorf("id de bot inválido: %q", botID)
+	}
+	if u.Store == nil {
+		return store.Version{}, errors.New("uploads: sem store")
 	}
 	src := filepath.Join(u.incoming(), uploadID+".zip")
 	if fi, err := os.Lstat(src); err != nil || !fi.Mode().IsRegular() {
-		return ErrInvalidUpload
+		return store.Version{}, ErrInvalidUpload
 	}
-	if err := os.MkdirAll(u.bots(), 0o700); err != nil {
+	l, err := inspect(src)
+	if err != nil {
+		return store.Version{}, err
+	}
+	fi, err := os.Stat(src)
+	if err != nil {
+		return store.Version{}, err
+	}
+	v := store.Version{ID: NewVersionID(), BotID: botID, CreatedAt: time.Now(), Size: fi.Size(), FileCount: len(l.Files), Current: true}
+	if err := os.MkdirAll(u.botDir(botID), 0o700); err != nil {
+		return store.Version{}, err
+	}
+	dst := u.VersionPath(botID, v.ID)
+	if err := os.Rename(src, dst); err != nil {
+		return store.Version{}, err
+	}
+	removed, err := u.Store.AddVersion(v)
+	if err != nil {
+		os.Remove(dst)
+		return store.Version{}, err
+	}
+	for _, id := range removed {
+		os.Remove(u.VersionPath(botID, id))
+	}
+	return v, nil
+}
+
+var versionIDRe = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+// ValidVersionID reports whether id has the format of a version id (16 lowercase hex chars).
+func ValidVersionID(id string) bool { return versionIDRe.MatchString(id) }
+
+// NewVersionID returns a fresh random version id.
+func NewVersionID() string { return newID()[:16] }
+
+func (u *Uploads) botDir(botID string) string { return filepath.Join(u.bots(), botID) }
+
+// VersionPath is the path of one stored zip ("" for an invalid bot or version id).
+func (u *Uploads) VersionPath(botID, versionID string) string {
+	if !protocol.ValidBotID(botID) || !ValidVersionID(versionID) {
+		return ""
+	}
+	return filepath.Join(u.botDir(botID), versionID+".zip")
+}
+
+// ErrNoVersionZip is returned when a version's zip is not on disk.
+var ErrNoVersionZip = errors.New("O zip desta versão não foi encontrado.")
+
+// OpenVersion inspects a stored version's zip (for the update preview and detection).
+func (u *Uploads) OpenVersion(botID, versionID string) (*zipx.Listing, error) {
+	p := u.VersionPath(botID, versionID)
+	if p == "" {
+		return nil, ErrInvalidUpload
+	}
+	if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
+		return nil, ErrNoVersionZip
+	}
+	return inspect(p)
+}
+
+// RemoveBot deletes every stored zip of a bot (and a legacy single zip, if any).
+func (u *Uploads) RemoveBot(botID string) error {
+	if !protocol.ValidBotID(botID) {
+		return nil
+	}
+	err := os.RemoveAll(u.botDir(botID))
+	if lerr := os.Remove(filepath.Join(u.bots(), botID+".zip")); lerr != nil && !errors.Is(lerr, os.ErrNotExist) && err == nil {
+		err = lerr
+	}
+	return err
+}
+
+// MigrateLegacy moves a pre-versions <Dir>/bots/<botID>.zip into the bot's versions folder as
+// its current version. It is idempotent: bots that already have versions, or that no longer
+// exist, are left alone.
+func (u *Uploads) MigrateLegacy() error {
+	if u.Store == nil {
+		return errors.New("uploads: sem store")
+	}
+	ents, err := os.ReadDir(u.bots())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
-	return os.Rename(src, filepath.Join(u.bots(), botID+".zip"))
+	for _, e := range ents {
+		botID, ok := strings.CutSuffix(e.Name(), ".zip")
+		if !ok || !e.Type().IsRegular() || !protocol.ValidBotID(botID) {
+			continue
+		}
+		legacy := filepath.Join(u.bots(), e.Name())
+		if _, err := u.Store.GetBot(botID); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			return err
+		}
+		if _, err := u.Store.CurrentVersion(botID); err == nil {
+			continue // already versioned; the leftover file is stale
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		fi, err := os.Stat(legacy)
+		if err != nil {
+			return err
+		}
+		count := 0
+		if l, err := inspect(legacy); err == nil {
+			count = len(l.Files)
+		}
+		v := store.Version{ID: NewVersionID(), BotID: botID, CreatedAt: fi.ModTime(), Size: fi.Size(), FileCount: count, Current: true}
+		if err := os.MkdirAll(u.botDir(botID), 0o700); err != nil {
+			return err
+		}
+		if err := os.Rename(legacy, u.VersionPath(botID, v.ID)); err != nil {
+			return err
+		}
+		if _, err := u.Store.AddVersion(v); err != nil {
+			os.Rename(u.VersionPath(botID, v.ID), legacy)
+			return err
+		}
+	}
+	return nil
 }
 
 // Discard removes a pending upload (invalid ids are ignored).
@@ -146,14 +273,6 @@ func (u *Uploads) Discard(id string) {
 	if ValidID(id) {
 		os.Remove(filepath.Join(u.incoming(), id+".zip"))
 	}
-}
-
-// BotZip is the path of the bot's current zip ("" for an invalid id).
-func (u *Uploads) BotZip(botID string) string {
-	if !protocol.ValidBotID(botID) {
-		return ""
-	}
-	return filepath.Join(u.bots(), botID+".zip")
 }
 
 // Cleanup removes pending uploads (and interrupted partial files) older than olderThan.

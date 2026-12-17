@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -606,16 +607,26 @@ func (s *session) stopMetrics() {
 	s.mu.Unlock()
 }
 
-// Fetch downloads the uploaded zip for botID from the panel into a temp file.
-func (c *Client) Fetch(ctx context.Context, botID string) (string, func(), error) {
+var versionIDRe = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+// Fetch downloads a zip of botID from the panel into a temp file: the stored version versionID,
+// or the current one when it is empty.
+func (c *Client) Fetch(ctx context.Context, botID, versionID string) (string, func(), error) {
 	if !protocol.ValidBotID(botID) {
 		return "", nil, fmt.Errorf("id de bot inválido: %q", botID)
+	}
+	if versionID != "" && !versionIDRe.MatchString(versionID) {
+		return "", nil, fmt.Errorf("id de versão inválido: %q", versionID)
 	}
 	u, err := c.baseURL()
 	if err != nil {
 		return "", nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String()+"/api/agent/download/"+botID, nil)
+	target := u.String() + "/api/agent/download/" + botID
+	if versionID != "" {
+		target += "?version=" + versionID
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return "", nil, err
 	}

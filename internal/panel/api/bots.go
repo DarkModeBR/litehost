@@ -7,7 +7,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 	"unicode"
@@ -380,8 +379,8 @@ func (s *server) dropBot(id string) {
 	if err := s.st.DeleteBot(id); err != nil && !errors.Is(err, store.ErrNotFound) {
 		slog.Error("falha ao desfazer criação do bot", "bot", id, "error", err.Error())
 	}
-	if err := os.Remove(s.up.BotZip(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		slog.Error("falha ao remover zip do bot", "bot", id, "error", err.Error())
+	if err := s.up.RemoveBot(id); err != nil {
+		slog.Error("falha ao remover zips do bot", "bot", id, "error", err.Error())
 	}
 	s.hub.ClearInstallLog(id)
 }
@@ -406,12 +405,19 @@ func (s *server) createBot(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	unlock, locked := s.job.TryLock(b.ID, "deploy")
+	if !locked { // a brand-new bot id cannot be busy
+		s.dropBot(b.ID)
+		writeError(w, http.StatusConflict, msgJobBusy)
+		return
+	}
+	defer unlock()
 	if err := s.st.SetEnv(b.ID, req.Env); err != nil {
 		s.dropBot(b.ID)
 		internalError(w, r, err)
 		return
 	}
-	if err := s.up.Promote(req.UploadID, b.ID); err != nil {
+	if _, err := s.up.Promote(req.UploadID, b.ID); err != nil {
 		s.dropBot(b.ID)
 		if errors.Is(err, uploads.ErrInvalidUpload) {
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -482,8 +488,8 @@ func (s *server) forgetBot(id string) error {
 	if err := s.st.DeleteBot(id); err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
-	if err := os.Remove(s.up.BotZip(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		slog.Warn("falha ao remover zip do bot", "bot", id, "error", err.Error())
+	if err := s.up.RemoveBot(id); err != nil {
+		slog.Warn("falha ao remover zips do bot", "bot", id, "error", err.Error())
 	}
 	s.hub.ClearInstallLog(id)
 	return nil
@@ -636,6 +642,21 @@ func (s *server) previewUpdate(w http.ResponseWriter, r *http.Request) {
 		"dataFileCount": max(out.DataFileCount, len(out.DataFiles)), "detection": viewDetection(res)})
 }
 
+// validOverwrite checks the list of data files the user chose to overwrite, answering 400 if bad.
+func validOverwrite(w http.ResponseWriter, overwrite []string) bool {
+	if len(overwrite) > maxOverwrite {
+		writeError(w, http.StatusBadRequest, "Arquivos demais para sobrescrever.")
+		return false
+	}
+	for _, p := range overwrite {
+		if p == "" || len(p) > maxOverwriteLn || strings.ContainsRune(p, 0) {
+			writeError(w, http.StatusBadRequest, "Caminho inválido na lista de arquivos a sobrescrever.")
+			return false
+		}
+	}
+	return true
+}
+
 func (s *server) updateBot(w http.ResponseWriter, r *http.Request) {
 	b, ok := s.loadBot(w, r)
 	if !ok {
@@ -649,19 +670,18 @@ func (s *server) updateBot(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	if len(body.Overwrite) > maxOverwrite {
-		writeError(w, http.StatusBadRequest, "Arquivos demais para sobrescrever.")
+	if !validOverwrite(w, body.Overwrite) {
 		return
-	}
-	for _, p := range body.Overwrite {
-		if p == "" || len(p) > maxOverwriteLn || strings.ContainsRune(p, 0) {
-			writeError(w, http.StatusBadRequest, "Caminho inválido na lista de arquivos a sobrescrever.")
-			return
-		}
 	}
 	if _, ok := s.openUpload(w, r, body.UploadID); !ok {
 		return
 	}
+	unlock, locked := s.job.TryLock(b.ID, "deploy")
+	if !locked {
+		writeError(w, http.StatusConflict, msgJobBusy)
+		return
+	}
+	defer unlock()
 	if !s.hub.Online(b.NodeID) { // don't replace the zip for nothing
 		writeError(w, http.StatusServiceUnavailable, msgOffline)
 		return
@@ -672,7 +692,7 @@ func (s *server) updateBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	prev := b.Status
-	if err := s.up.Promote(body.UploadID, b.ID); err != nil {
+	if _, err := s.up.Promote(body.UploadID, b.ID); err != nil {
 		if errors.Is(err, uploads.ErrInvalidUpload) {
 			writeError(w, http.StatusBadRequest, err.Error())
 		} else {

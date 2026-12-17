@@ -18,6 +18,7 @@ import (
 
 	"litehost/internal/panel/auth"
 	"litehost/internal/panel/hub"
+	"litehost/internal/panel/jobs"
 	"litehost/internal/panel/store"
 	"litehost/internal/panel/uploads"
 	"litehost/internal/protocol"
@@ -30,6 +31,7 @@ type Config struct {
 	MaxUploadBytes int64  // default 100 MB
 	Version        string
 	LoginDelayUnit time.Duration // progressive delay per recent failure (default 1 s)
+	Jobs           *jobs.Jobs    // per-bot job lock; nil → a fresh one
 }
 
 const (
@@ -40,6 +42,7 @@ const (
 	msgBadRequest    = "Requisição inválida."
 	msgOffline       = "A máquina está offline; tente novamente quando ela voltar."
 	msgBotNotFound   = "Bot não encontrado."
+	msgJobBusy       = "Já existe uma operação em andamento neste bot."
 )
 
 type server struct {
@@ -48,6 +51,7 @@ type server struct {
 	hub *hub.Hub
 	up  *uploads.Uploads
 	lim *auth.Limiter
+	job *jobs.Jobs
 
 	verifySem chan struct{} // caps concurrent argon2 verifications (R14)
 	createMu  sync.Mutex    // serialises node choice + bot creation
@@ -58,7 +62,10 @@ func NewServer(cfg Config, st *store.Store, h *hub.Hub, up *uploads.Uploads, lim
 	if cfg.MaxUploadBytes <= 0 {
 		cfg.MaxUploadBytes = defaultMaxUpload
 	}
-	s := &server{cfg: cfg, st: st, hub: h, up: up, lim: lim, verifySem: make(chan struct{}, 2)}
+	if cfg.Jobs == nil {
+		cfg.Jobs = jobs.New()
+	}
+	s := &server{cfg: cfg, st: st, hub: h, up: up, lim: lim, job: cfg.Jobs, verifySem: make(chan struct{}, 2)}
 	mux := http.NewServeMux()
 	open := func(pattern string, fn http.HandlerFunc) { mux.Handle(pattern, fn) }
 	priv := func(pattern string, fn http.HandlerFunc) { mux.Handle(pattern, auth.RequireSession(st, fn)) }
@@ -91,6 +98,9 @@ func NewServer(cfg Config, st *store.Store, h *hub.Hub, up *uploads.Uploads, lim
 	priv("POST /api/bots/{id}/update/preview", s.previewUpdate)
 	priv("POST /api/bots/{id}/update", s.updateBot)
 	priv("GET /api/bots/{id}/install-log", s.installLog)
+	priv("GET /api/bots/{id}/versions", s.listVersions)
+	priv("POST /api/bots/{id}/versions/{vid}/preview", s.previewVersion)
+	priv("POST /api/bots/{id}/versions/{vid}/apply", s.applyVersion)
 
 	priv("GET /api/ws", h.ServeBrowser) // the hub checks Origin itself (R15)
 	open("GET /api/agent/ws", h.ServeAgent)

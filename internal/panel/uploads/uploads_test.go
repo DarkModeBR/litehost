@@ -13,6 +13,9 @@ import (
 	"time"
 
 	"litehost/internal/detect"
+	"litehost/internal/panel/secret"
+	"litehost/internal/panel/store"
+	"litehost/internal/protocol"
 )
 
 func zipBytes(t *testing.T, files map[string]string) []byte {
@@ -132,45 +135,138 @@ func TestOpenRejectsBadIDs(t *testing.T) {
 	}
 }
 
-func TestPromoteReplacesAndConsumes(t *testing.T) {
-	u := &Uploads{Dir: t.TempDir()}
+func newUploads(t *testing.T) (*Uploads, *store.Store) {
+	t.Helper()
+	dir := t.TempDir()
+	box, err := secret.LoadOrCreateKey(filepath.Join(dir, "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(dir, "panel.db"), box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return &Uploads{Dir: filepath.Join(dir, "files"), Store: st}, st
+}
+
+func addBot(t *testing.T, st *store.Store, id string) {
+	t.Helper()
+	n, err := st.CreateNode("vps"+id, "hash"+id, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateBot(store.Bot{ID: id, Name: id, NodeID: n.ID, Language: protocol.LangNode, Entry: "index.js", MemoryMB: 128, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPromoteKeepsThreeVersions(t *testing.T) {
+	u, st := newUploads(t)
+	addBot(t, st, "abcd1234")
 	id1, _, err := u.Save(bytes.NewReader(zipBytes(t, nodeProject)), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := u.Promote(id1, "abcd1234"); err != nil {
+	v1, err := u.Promote(id1, "abcd1234")
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := u.Open(id1); !errors.Is(err, ErrInvalidUpload) {
 		t.Fatal("upload not consumed")
 	}
-	second := zipBytes(t, map[string]string{"requirements.txt": "", "main.py": ""})
-	id2, _, err := u.Save(bytes.NewReader(second), 1<<20)
-	if err != nil {
-		t.Fatal(err)
+	if !v1.Current || v1.FileCount != 2 || v1.Size == 0 || !ValidVersionID(v1.ID) {
+		t.Fatalf("%+v", v1)
 	}
-	if err := u.Promote(id2, "abcd1234"); err != nil {
-		t.Fatal(err)
+	if want := filepath.Join(u.Dir, "bots", "abcd1234", v1.ID+".zip"); u.VersionPath("abcd1234", v1.ID) != want {
+		t.Fatal(u.VersionPath("abcd1234", v1.ID))
 	}
-	got, err := os.ReadFile(u.BotZip("abcd1234"))
-	if err != nil || !bytes.Equal(got, second) {
-		t.Fatalf("bot zip not replaced: %v", err)
+	if u.VersionPath("../x", v1.ID) != "" || u.VersionPath("abcd1234", "../../x") != "" {
+		t.Fatal("VersionPath accepted a bad id")
 	}
-	if want := filepath.Join(u.Dir, "bots", "abcd1234.zip"); u.BotZip("abcd1234") != want {
-		t.Fatal(u.BotZip("abcd1234"))
+	ids := []string{v1.ID}
+	for i := 0; i < 3; i++ {
+		data := zipBytes(t, map[string]string{"main.py": strings.Repeat("x", i+1), "requirements.txt": ""})
+		id, _, err := u.Save(bytes.NewReader(data), 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := u.Promote(id, "abcd1234")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(u.VersionPath("abcd1234", v.ID))
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("version file: %v", err)
+		}
+		ids = append(ids, v.ID)
 	}
-	if u.BotZip("../x") != "" {
-		t.Fatal("BotZip accepted a bad id")
+	if _, err := os.Stat(u.VersionPath("abcd1234", ids[0])); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("pruned zip kept on disk")
 	}
-	if err := u.Promote(id2, "abcd1234"); !errors.Is(err, ErrInvalidUpload) {
+	for _, id := range ids[1:] {
+		if _, err := os.Stat(u.VersionPath("abcd1234", id)); err != nil {
+			t.Fatalf("kept version missing: %v", err)
+		}
+	}
+	if c, _ := st.CurrentVersion("abcd1234"); c.ID != ids[3] {
+		t.Fatalf("current %+v", c)
+	}
+	if _, err := u.Promote(id1, "abcd1234"); !errors.Is(err, ErrInvalidUpload) {
 		t.Fatalf("promote twice: %v", err)
 	}
-	if err := u.Promote("zz", "abcd1234"); !errors.Is(err, ErrInvalidUpload) {
+	if _, err := u.Promote("zz", "abcd1234"); !errors.Is(err, ErrInvalidUpload) {
 		t.Fatal(err)
 	}
-	id3, _, _ := u.Save(bytes.NewReader(second), 1<<20)
-	if err := u.Promote(id3, "../../x"); err == nil {
+	id3, _, _ := u.Save(bytes.NewReader(zipBytes(t, nodeProject)), 1<<20)
+	if _, err := u.Promote(id3, "../../x"); err == nil {
 		t.Fatal("promote accepted bad bot id")
+	}
+	if err := u.RemoveBot("abcd1234"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(u.Dir, "bots", "abcd1234")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("bot dir kept")
+	}
+}
+
+func TestLegacyZipMigratesToVersion(t *testing.T) {
+	u, st := newUploads(t)
+	addBot(t, st, "abcd1234")
+	addBot(t, st, "efgh5678")
+	data := zipBytes(t, nodeProject)
+	if err := os.MkdirAll(filepath.Join(u.Dir, "bots"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacy := filepath.Join(u.Dir, "bots", "abcd1234.zip")
+	if err := os.WriteFile(legacy, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	orphan := filepath.Join(u.Dir, "bots", "zzzz9999.zip") // no such bot: untouched
+	if err := os.WriteFile(orphan, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ { // idempotent
+		if err := u.MigrateLegacy(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	vs, _ := st.ListVersions("abcd1234")
+	if len(vs) != 1 || !vs[0].Current || vs[0].FileCount != 2 || vs[0].Size != int64(len(data)) {
+		t.Fatalf("%+v", vs)
+	}
+	got, err := os.ReadFile(u.VersionPath("abcd1234", vs[0].ID))
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("moved zip: %v", err)
+	}
+	if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("legacy zip kept")
+	}
+	if _, err := os.Stat(orphan); err != nil {
+		t.Fatal("orphan touched")
+	}
+	if vs, _ := st.ListVersions("efgh5678"); len(vs) != 0 {
+		t.Fatalf("%+v", vs)
 	}
 }
 

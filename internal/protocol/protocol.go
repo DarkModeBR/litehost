@@ -123,6 +123,7 @@ type DeployReq struct {
 	Mode       string            `json:"mode"` // "create" | "update"
 	Overwrite  []string          `json:"overwrite,omitempty"`
 	ReplaceAll bool              `json:"replaceAll,omitempty"`
+	VersionID  string            `json:"versionId,omitempty"` // zip version to fetch; empty = the current one
 }
 
 // Tunnel kinds: what the agent does with a tunnel the panel opens.
@@ -152,6 +153,8 @@ type BotRef struct {
 type PreviewUpdateReq struct {
 	BotID    string   `json:"botId"`
 	ZipFiles []string `json:"zipFiles"`
+	// VersionID names the stored version the file list came from (informational).
+	VersionID string `json:"versionId,omitempty"`
 }
 
 // PreviewUpdateResp lists the bot's data files and the zip files that would overwrite one.

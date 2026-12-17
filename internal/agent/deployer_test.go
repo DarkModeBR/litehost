@@ -57,7 +57,7 @@ func newDep(t *testing.T, fr *FakeRunner, r Runner) *depEnv {
 	}
 	e := &depEnv{fr: fr, lay: lay}
 	e.d = &Deployer{Lay: lay, Sys: &System{R: r, Lay: lay}, State: st,
-		Fetch: func(ctx context.Context, id string) (string, func(), error) {
+		Fetch: func(ctx context.Context, id, versionID string) (string, func(), error) {
 			return e.zip, func() {}, nil
 		},
 		Emit: func(env protocol.Envelope) { e.mu.Lock(); e.events = append(e.events, env); e.mu.Unlock() }}
@@ -799,7 +799,7 @@ func TestUpdateStartsAFreshInstallLog(t *testing.T) {
 	create(t, e, true)
 	// The next update fails before installing (download error): the replay must not mix
 	// the previous install's lines with the new error.
-	e.d.Fetch = func(context.Context, string) (string, func(), error) { return "", nil, errors.New("HTTP 502") }
+	e.d.Fetch = func(context.Context, string, string) (string, func(), error) { return "", nil, errors.New("HTTP 502") }
 	err := e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(true), Mode: "update"})
 	if err == nil {
 		t.Fatal("want error")
@@ -846,5 +846,27 @@ func TestCapListBytes(t *testing.T) {
 	}
 	if size > previewListBytes || len(out) == 0 || len(out) == len(in) {
 		t.Fatalf("%d entries, %d bytes", len(out), size)
+	}
+}
+
+func TestDeployFetchesRequestedVersion(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	var gotVersion string
+	inner := e.d.Fetch
+	e.d.Fetch = func(ctx context.Context, id, versionID string) (string, func(), error) {
+		gotVersion = versionID
+		return inner(ctx, id, versionID)
+	}
+	create(t, e, true)
+	if gotVersion != "" {
+		t.Fatalf("create asked for version %q", gotVersion)
+	}
+	e.zip = mkZip(t, map[string]string{"index.js": "v1", "package.json": "{}"})
+	req := protocol.DeployReq{Spec: spec(true), Mode: "update", VersionID: "0123456789abcdef"}
+	if err := e.d.Deploy(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if gotVersion != "0123456789abcdef" {
+		t.Fatalf("update fetched version %q", gotVersion)
 	}
 }

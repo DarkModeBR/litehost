@@ -75,7 +75,7 @@ func setupWith(t *testing.T, maxUpload int64, mod func(*api.Config)) *fixture {
 		t.Fatal(err)
 	}
 	h := hub.New(st, origin)
-	up := &uploads.Uploads{Dir: filepath.Join(dir, "files")}
+	up := &uploads.Uploads{Dir: filepath.Join(dir, "files"), Store: st}
 	cfg := api.Config{Origin: origin, Dev: true, MaxUploadBytes: maxUpload, Version: "test", LoginDelayUnit: time.Millisecond}
 	if mod != nil {
 		mod(&cfg)
@@ -288,8 +288,10 @@ func TestCreateBotAuto(t *testing.T) {
 	if bot.NodeID != f.node.ID || bot.Status != "installing" {
 		t.Fatalf("bot %+v", bot)
 	}
-	if _, err := os.Stat(f.up.BotZip(bot.ID)); err != nil {
+	if cur, err := f.st.CurrentVersion(bot.ID); err != nil {
 		t.Fatal("zip not promoted")
+	} else if _, err := os.Stat(f.up.VersionPath(bot.ID, cur.ID)); err != nil {
+		t.Fatal("version file missing")
 	}
 	if e, _ := f.st.GetEnv(bot.ID); e["TOKEN"] != "x" {
 		t.Fatalf("env %v", e)
@@ -332,7 +334,7 @@ func TestAgentDownloadScoped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.up.Promote(id, "botonbbb"); err != nil {
+	if _, err := f.up.Promote(id, "botonbbb"); err != nil {
 		t.Fatal(err)
 	}
 	get := func(tok, bot string) resp {
@@ -744,10 +746,11 @@ func TestRestoreClearsInstallLog(t *testing.T) {
 func (f *fixture) promoteZip(id string) string {
 	f.t.Helper()
 	up := f.uploadID(nodeZip)
-	if err := f.up.Promote(up, id); err != nil {
+	v, err := f.up.Promote(up, id)
+	if err != nil {
 		f.t.Fatal(err)
 	}
-	return f.up.BotZip(id)
+	return f.up.VersionPath(id, v.ID)
 }
 
 func TestForceDeleteBotOnlyWhenNodeOffline(t *testing.T) {

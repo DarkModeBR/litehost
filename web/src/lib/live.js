@@ -1,6 +1,6 @@
 // One shared WebSocket to /api/ws with auto-reconnect (1 s doubling to a 15 s cap; the delay
 // resets only after a connection stayed up for more than 5 s).
-// Events: bot.status, node.status, node.updated, metrics, log. Log subscriptions survive
+// Events: bot.status, node.status, node.updated, bot.job, metrics, log. Log subscriptions survive
 // reconnects. Unknown or malformed events are ignored.
 import { writable } from 'svelte/store'
 import { api } from './api.js'
@@ -9,6 +9,7 @@ export const botStatus = writable({}) // {[botId]: status}
 export const nodeOnline = writable({}) // {[nodeId]: bool}
 export const metrics = writable({}) // {[nodeId]: {node: NodeMetrics, bots: BotMetrics[]}}
 export const nodeRev = writable({}) // {[nodeId]: count of node.updated events seen}
+export const botJobs = writable({}) // {[botId]: {job, phase, message, bytes}} the latest bot.job event
 export const connected = writable(false)
 
 const MIN_DELAY = 1000
@@ -25,7 +26,7 @@ export function delayAfterClose(delay, upMs) {
 }
 
 /**
- * Applies a hub event to plain state; returns the changed key (botStatus|nodeOnline|metrics|nodeRev)
+ * Applies a hub event to plain state; returns the changed key (botStatus|nodeOnline|metrics|nodeRev|botJobs)
  * or null for anything unknown or malformed (the state is then left untouched).
  */
 export function applyEvent(state, ev) {
@@ -48,13 +49,26 @@ export function applyEvent(state, ev) {
       if (typeof ev.nodeId !== 'string' || !ev.nodeId) return null
       state.nodeRev[ev.nodeId] = (state.nodeRev[ev.nodeId] ?? 0) + 1
       return 'nodeRev'
+    case 'bot.job':
+      // Progress of a long operation on a bot (backup, restore, move, rollback).
+      if (typeof ev.botId !== 'string' || !ev.botId || typeof ev.job !== 'string' || !ev.job) return null
+      if (!JOB_PHASES.includes(ev.phase)) return null
+      state.botJobs[ev.botId] = {
+        job: ev.job,
+        phase: ev.phase,
+        message: typeof ev.message === 'string' ? ev.message : '',
+        bytes: Number.isFinite(ev.bytes) ? ev.bytes : 0,
+      }
+      return 'botJobs'
     default:
       return null
   }
 }
 
-const state = { botStatus: {}, nodeOnline: {}, metrics: {}, nodeRev: {} }
-const stores = { botStatus, nodeOnline, metrics, nodeRev }
+const JOB_PHASES = ['running', 'done', 'failed']
+
+const state = { botStatus: {}, nodeOnline: {}, metrics: {}, nodeRev: {}, botJobs: {} }
+const stores = { botStatus, nodeOnline, metrics, nodeRev, botJobs }
 
 function publish(key) {
   stores[key].set({ ...state[key] })
@@ -195,4 +209,17 @@ export function subscribeLogs(botId, onLine) {
     logSubs.delete(botId)
     send({ type: 'logs.unsubscribe', botId })
   }
+}
+
+/**
+ * onBotJob(botId, fn) calls fn(job) for every bot.job event of that bot (not for the state
+ * present at subscribe time). Returns the unsubscribe fn.
+ */
+export function onBotJob(botId, fn) {
+  let prev = null
+  return botJobs.subscribe((all) => {
+    const cur = all?.[botId]
+    if (prev !== null && cur && cur !== prev) fn(cur)
+    prev = cur ?? undefined
+  })
 }

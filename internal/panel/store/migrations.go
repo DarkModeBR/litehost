@@ -46,4 +46,13 @@ var migrations = []string{
 	ALTER TABLE nodes ADD COLUMN description TEXT NOT NULL DEFAULT '';
 	ALTER TABLE nodes ADD COLUMN icon TEXT NOT NULL DEFAULT 'bi-hdd-rack';
 	ALTER TABLE nodes ADD COLUMN color TEXT NOT NULL DEFAULT '#a3a3a3';`,
+	`CREATE TABLE bot_versions (
+		id TEXT PRIMARY KEY,
+		bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+		created_at INTEGER NOT NULL,
+		size INTEGER NOT NULL,
+		file_count INTEGER NOT NULL,
+		current INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE INDEX bot_versions_bot ON bot_versions(bot_id);`,
 }

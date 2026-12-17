@@ -265,7 +265,7 @@ func TestClientFetch(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	c := &Client{PanelURL: srv.URL, Token: "tok"}
-	p, cleanup, err := c.Fetch(context.Background(), "abcd1234")
+	p, cleanup, err := c.Fetch(context.Background(), "abcd1234", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,12 +276,36 @@ func TestClientFetch(t *testing.T) {
 	if _, err := os.Stat(p); !os.IsNotExist(err) {
 		t.Fatal("cleanup did not remove file")
 	}
-	if _, _, err := c.Fetch(context.Background(), "zzzz9999"); err == nil || !strings.Contains(err.Error(), "404") {
+	if _, _, err := c.Fetch(context.Background(), "zzzz9999", ""); err == nil || !strings.Contains(err.Error(), "404") {
 		t.Fatalf("want 404 error, got %v", err)
 	}
 	c.Token = "bad"
-	if _, _, err := c.Fetch(context.Background(), "abcd1234"); err == nil || !strings.Contains(err.Error(), "401") {
+	if _, _, err := c.Fetch(context.Background(), "abcd1234", ""); err == nil || !strings.Contains(err.Error(), "401") {
 		t.Fatalf("want 401 error, got %v", err)
+	}
+}
+
+func TestClientFetchVersion(t *testing.T) {
+	var gotQuery string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/agent/download/abcd1234", func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.RawQuery
+		_, _ = w.Write([]byte("old"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	c := &Client{PanelURL: srv.URL, Token: "tok"}
+	p, cleanup, err := c.Fetch(context.Background(), "abcd1234", "0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	if gotQuery != "version=0123456789abcdef" {
+		t.Fatalf("query %q", gotQuery)
+	}
+	_ = p
+	if _, _, err := c.Fetch(context.Background(), "abcd1234", "../x"); err == nil {
+		t.Fatal("bad version id accepted")
 	}
 }
 

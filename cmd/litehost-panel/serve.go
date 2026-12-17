@@ -74,7 +74,10 @@ func cmdServe(args []string, stderr io.Writer) error {
 	}
 
 	h := hub.New(st, origin)
-	up := &uploads.Uploads{Dir: filepath.Join(*data, "files")}
+	up := &uploads.Uploads{Dir: filepath.Join(*data, "files"), Store: st}
+	if err := up.MigrateLegacy(); err != nil {
+		return fmt.Errorf("migrar zips antigos: %w", err)
+	}
 	apiH := api.NewServer(api.Config{Origin: origin, Dev: *dev, Version: version}, st, h, up, auth.NewLimiter(5, 15*time.Minute))
 	app := newApp(apiH, webdist.Handler(*dev))
 
