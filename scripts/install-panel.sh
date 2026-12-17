@@ -10,9 +10,9 @@ main() {
   local data=/var/lib/litehost/panel
   local marker=$data/.installed
   local bin=/usr/local/bin
-  local tmp="" domain="" pw1="" pw2="" token="" yn="" configured=0
+  local tmp="" tmp2="" newpanel="" domain="" pw1="" pw2="" token="" yn="" configured=0
 
-  trap 'rm -f "${tmp:-}"; unset pw1 pw2 token' EXIT
+  trap 'rm -f "${tmp:-}" "${tmp2:-}" "${newpanel:-}"; unset pw1 pw2 token' EXIT
 
   if [ "$REPO" = "__LITEHOST_REPO__" ] || ! [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
     echo "Erro: repositório não definido. Rode com LITEHOST_REPO=<usuario>/<repo> (ex.: sudo LITEHOST_REPO=fulano/litehost bash)." >&2
@@ -35,8 +35,8 @@ main() {
     exit 1
   fi
 
-  # Baixa um binário da última release para um arquivo temporário ao lado do destino.
-  download() { # $1 = nome do asset, $2 = destino
+  # Baixa um asset da última release para um arquivo temporário ao lado do destino (em $tmp).
+  fetch() { # $1 = nome do asset
     tmp="$(mktemp "$bin/.litehost-dl.XXXXXX")"
     curl -fsSL -o "$tmp" "https://github.com/$REPO/releases/latest/download/$1"
     if [ ! -s "$tmp" ]; then
@@ -44,6 +44,9 @@ main() {
       exit 1
     fi
     chmod 0755 "$tmp"
+  }
+  download() { # $1 = nome do asset, $2 = destino
+    fetch "$1"
     mv -f "$tmp" "$2"
     tmp=""
   }
@@ -55,10 +58,21 @@ main() {
   # ---------------- atualização: só troca os binários e reinicia ----------------
   if [ "$configured" -eq 1 ]; then
     echo "Painel já configurado: atualizando os binários."
+    # Prepara tudo em arquivos temporários; só mexe nos serviços se o download e a extração deram certo.
+    fetch litehost-panel
+    newpanel="$tmp"
+    tmp=""
+    tmp2="$bin/.litehost-agent.new"
+    "$newpanel" extract-agent "$tmp2"
+    if [ ! -s "$tmp2" ]; then
+      echo "Erro: não consegui extrair o agente." >&2
+      exit 1
+    fi
     systemctl stop litehost-panel.service litehost-agent.service 2>/dev/null || true
-    download litehost-panel "$bin/litehost-panel"
-    "$bin/litehost-panel" extract-agent "$bin/litehost-agent.new"
-    mv -f "$bin/litehost-agent.new" "$bin/litehost-agent"
+    mv -f "$newpanel" "$bin/litehost-panel"
+    mv -f "$tmp2" "$bin/litehost-agent"
+    newpanel=""
+    tmp2=""
     systemctl start litehost-panel.service
     systemctl start litehost-agent.service 2>/dev/null || true
     echo "Atualização concluída."

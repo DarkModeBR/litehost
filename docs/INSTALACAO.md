@@ -65,7 +65,13 @@ Em cada VPS extra (Ubuntu 22.04):
 
 ## Atualizar
 
-Rode de novo o mesmo comando do passo 3. Em uma máquina já configurada ele não pergunta nada: só baixa a versão mais recente do painel e do agente local e reinicia os serviços. Nas outras máquinas, rode o comando de "Adicionar máquina" novamente.
+Rode de novo o mesmo comando do passo 3. Em uma máquina já configurada ele não pergunta nada: só baixa a versão mais recente do painel e do agente local e reinicia os serviços. **Nas outras máquinas**, atualize só o agente, mantendo o token (troque `<dominio>` pelo seu domínio):
+
+```bash
+sudo curl -fsSL -o /usr/local/bin/litehost-agent.new https://<dominio>/install/litehost-agent && sudo chmod 0755 /usr/local/bin/litehost-agent.new && sudo mv /usr/local/bin/litehost-agent.new /usr/local/bin/litehost-agent && sudo systemctl restart litehost-agent
+```
+
+**Não** use "Adicionar máquina" para atualizar: ele serve só para máquinas novas. Rodar o comando dele de novo cria uma máquina duplicada e troca o token, deixando a antiga offline com os bots presos nela.
 
 ## Esqueci a senha
 
