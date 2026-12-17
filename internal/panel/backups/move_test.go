@@ -217,6 +217,26 @@ func TestJobLockReleasedOnEveryError(t *testing.T) {
 		{name: "move: restore fails", want: "sem espaço", started: true, tgtCmds: "bot.delete:abcd1234", srcCmds: "bot.stop:abcd1234,bot.start:abcd1234",
 			setup: func(r *rig) { r.tgt.restoreErr = errors.New("sem espaço") },
 			run:   func(r *rig) error { return r.e.svc.Move(context.Background(), r.b.ID, r.tgtID) }},
+		{name: "move: restore fails and restart fails", started: true,
+			want:    "sem espaço. Não foi possível religar o bot na máquina atual (systemctl falhou); use Ligar.",
+			tgtCmds: "bot.delete:abcd1234", srcCmds: "bot.stop:abcd1234,bot.start:abcd1234,bot.start:abcd1234",
+			setup: func(r *rig) {
+				r.tgt.restoreErr = errors.New("sem espaço")
+				r.src.cmdErr[protocol.TypeStart] = errors.New("systemctl falhou")
+			},
+			run: func(r *rig) error { return r.e.svc.Move(context.Background(), r.b.ID, r.tgtID) }},
+		{name: "move: restore fails, restart works on the second try", want: "sem espaço", started: true,
+			tgtCmds: "bot.delete:abcd1234", srcCmds: "bot.stop:abcd1234,bot.start:abcd1234,bot.start:abcd1234",
+			setup: func(r *rig) {
+				r.tgt.restoreErr = errors.New("sem espaço")
+				r.src.cmdErr[protocol.TypeStart] = errors.New("systemctl falhou")
+				r.src.onCmd = func(typ string) { // the first start fails, the retry works
+					if typ == protocol.TypeStart {
+						delete(r.src.cmdErr, protocol.TypeStart)
+					}
+				}
+			},
+			run: func(r *rig) error { return r.e.svc.Move(context.Background(), r.b.ID, r.tgtID) }},
 		{name: "move: busy", want: "Já existe uma operação",
 			setup: func(r *rig) { r.e.svc.Jobs.TryLock(r.b.ID, "backup") },
 			run:   func(r *rig) error { return r.e.svc.Move(context.Background(), r.b.ID, r.tgtID) }},
@@ -270,6 +290,15 @@ func TestJobLockReleasedOnEveryError(t *testing.T) {
 			}
 			if cmds := strings.Join(r.src.commands(), ","); cmds != tc.srcCmds {
 				t.Fatalf("source commands %q, want %q", cmds, tc.srcCmds)
+			}
+			if strings.Contains(err.Error(), "religar") != strings.Contains(tc.want, "religar") {
+				t.Fatalf("restart failure reported wrongly: %v", err)
+			}
+			// What was begun on the target was deleted (or never begun): no tombstone is left.
+			for _, n := range []string{r.tgtID, r.srcID} {
+				if ids := e.tombstones(n); len(ids) != 0 {
+					t.Fatalf("tombstones left on %s: %v", n, ids)
+				}
 			}
 		})
 	}
@@ -328,9 +357,18 @@ func TestMoveRetriesDeletingCopyTheTargetStillHolds(t *testing.T) {
 		t.Fatal("move succeeded")
 	}
 	waitFor(t, "retries", func() bool { return len(ft.commands()) >= 3 })
+	// Until a delete works, the copy stays tombstoned (deleted at the next reconnect otherwise).
+	if ids := e.tombstones(tgt.node.ID); len(ids) != 1 || ids[0] != b.ID {
+		t.Fatalf("target tombstones %v", ids)
+	}
+	// The source was started again, as for any failure before the switch.
+	if cmds := fs.commands(); strings.Join(cmds, ",") != "bot.stop:abcd1234,bot.start:abcd1234" {
+		t.Fatalf("source commands %v", cmds)
+	}
 	ft.mu.Lock()
 	delete(ft.cmdErr, protocol.TypeDelete) // the restore there ended: the delete goes through
 	ft.mu.Unlock()
+	waitFor(t, "tombstone cleared", func() bool { return len(e.tombstones(tgt.node.ID)) == 0 })
 	time.Sleep(200 * time.Millisecond)
 	n := len(ft.commands())
 	time.Sleep(200 * time.Millisecond)
@@ -352,11 +390,52 @@ func TestMoveRetriesDeletingCopyTheTargetStillHolds(t *testing.T) {
 	ft.cmds = nil
 	ft.mu.Unlock()
 	e.svc.dropGhost(b.ID, tgt.node.ID)
-	if err := e.st.SetBotNode(b.ID, tgt.node.ID); err != nil {
+	if err := e.st.SetBotNode(b.ID, tgt.node.ID, protocol.StatusInstalling); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(200 * time.Millisecond)
 	if got := ft.commands(); len(got) > 2 {
 		t.Fatalf("deleted the bot's live copy: %v", got)
+	}
+}
+
+// TestMoveConfirmLostTombstonesTarget: the target drops off while the panel waits for its
+// confirm. The source runs again, and the copy the target may finish is tombstoned and
+// deleted when the target reconnects.
+func TestMoveConfirmLostTombstonesTarget(t *testing.T) {
+	e := newEnv(t)
+	e.h.SetJobs(e.svc.Jobs)
+	src, tgt := e.machine("origem", "c1"), e.machine("destino", "c2")
+	b := e.bot("abcd1234", src.node.ID)
+	fs := e.agent(src, 50)
+	fs.archive = sendArchive([]byte("arquivos"))
+	ft := e.agent(tgt, 50)
+	ft.mu.Lock()
+	ft.onConfirm = func() { ft.a.Close() } // the connection drops mid-confirm, before any reply
+	ft.mu.Unlock()
+
+	err := e.svc.Move(context.Background(), b.ID, tgt.node.ID)
+	if err == nil || err.Error() != "A máquina de destino ficou offline." {
+		t.Fatalf("%v", err)
+	}
+	if cmds := fs.commands(); strings.Join(cmds, ",") != "bot.stop:abcd1234,bot.start:abcd1234" {
+		t.Fatalf("source commands %v", cmds)
+	}
+	if got, _ := e.st.GetBot(b.ID); got.NodeID != src.node.ID {
+		t.Fatalf("node switched: %+v", got)
+	}
+	if ids := e.tombstones(tgt.node.ID); len(ids) != 1 || ids[0] != b.ID {
+		t.Fatalf("target tombstones %v", ids)
+	}
+	// The target comes back with the copy it finished: the hub deletes it there.
+	waitFor(t, "target offline", func() bool { return !e.h.Online(tgt.node.ID) })
+	ft2 := e.agent(tgt, 50, protocol.BotState{ID: b.ID, Status: protocol.StatusRunning})
+	waitFor(t, "copy deleted", func() bool { return len(ft2.commands()) == 1 })
+	if cmds := ft2.commands(); cmds[0] != protocol.TypeDelete+":"+b.ID {
+		t.Fatalf("target commands %v", cmds)
+	}
+	waitFor(t, "tombstone cleared", func() bool { return len(e.tombstones(tgt.node.ID)) == 0 })
+	if got, _ := e.st.GetBot(b.ID); got.NodeID != src.node.ID {
+		t.Fatalf("the bot's live copy changed: %+v", got)
 	}
 }

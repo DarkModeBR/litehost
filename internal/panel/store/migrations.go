@@ -70,4 +70,14 @@ var migrations = []string{
 	);
 	CREATE INDEX backups_bot ON backups(bot_id);
 	CREATE INDEX backups_node ON backups(node_id);`,
+	`CREATE TABLE bot_tombstones (
+		bot_id TEXT NOT NULL,
+		node_id TEXT NOT NULL,
+		created_at INTEGER NOT NULL,
+		PRIMARY KEY (bot_id, node_id)
+	);
+	CREATE TABLE bot_code_restores (
+		bot_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,
+		backup_at INTEGER NOT NULL
+	);`,
 }

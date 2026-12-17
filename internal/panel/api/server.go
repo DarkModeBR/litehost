@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -72,7 +73,7 @@ func NewServer(cfg Config, st *store.Store, h *hub.Hub, up *uploads.Uploads, lim
 	if cfg.Backups == nil {
 		cfg.Backups = &backups.Service{St: st, Hub: h, Jobs: cfg.Jobs}
 	}
-	h.SetJobs(cfg.Jobs) // the orphan cleanup must see the same job lock as the API
+	h.SetJobs(cfg.Jobs) // the tombstone cleanup must see the same job lock as the API
 	s := &server{cfg: cfg, st: st, hub: h, up: up, lim: lim, job: cfg.Jobs, bk: cfg.Backups, verifySem: make(chan struct{}, 2)}
 	mux := http.NewServeMux()
 	open := func(pattern string, fn http.HandlerFunc) { mux.Handle(pattern, fn) }
@@ -163,8 +164,20 @@ func internalError(w http.ResponseWriter, r *http.Request, err error) {
 
 // decodeJSON reads a ≤1 MB JSON body into v; on failure it answers 400 and returns false.
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	return decodeBody(w, r, v, false)
+}
+
+// decodeOptionalJSON is decodeJSON for a body that may be empty (v is then left as it is).
+func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	return decodeBody(w, r, v, true)
+}
+
+func decodeBody(w http.ResponseWriter, r *http.Request, v any, optional bool) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
 	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+		if optional && errors.Is(err, io.EOF) {
+			return true
+		}
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
 			writeError(w, http.StatusRequestEntityTooLarge, "Requisição grande demais.")

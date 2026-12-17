@@ -57,7 +57,7 @@ func newEnv(t *testing.T) *env {
 	mux.HandleFunc("GET /api/agent/tunnel/{id}", h.ServeTunnel)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	return &env{t: t, st: st, h: h, srv: srv, svc: &Service{St: st, Hub: h, Jobs: jobs.New()}}
+	return &env{t: t, st: st, h: h, srv: srv, svc: &Service{St: st, Hub: h, Jobs: jobs.New(), startRetry: 10 * time.Millisecond}}
 }
 
 type machine struct {
@@ -125,6 +125,8 @@ type fakeAgent struct {
 	rconfirms   []protocol.RestoreConfirmReq
 	cmds        []string         // "bot.stop:<id>", "bot.start:<id>", "bot.delete:<id>" in arrival order
 	cmdErr      map[string]error // command type → error to answer with
+	onCmd       func(typ string) // called (under mu) after a command's answer is chosen
+	onConfirm   func()           // called (under mu) when restore.confirm arrives
 }
 
 func (e *env) agent(m machine, diskFreeGB float64, bots ...protocol.BotState) *fakeAgent {
@@ -182,6 +184,9 @@ func (f *fakeAgent) handle(env protocol.Envelope) (any, error) {
 		f.mu.Lock()
 		f.cmds = append(f.cmds, env.Type+":"+ref.BotID)
 		err := f.cmdErr[env.Type]
+		if f.onCmd != nil {
+			f.onCmd(env.Type)
+		}
 		f.mu.Unlock()
 		if err != nil {
 			return nil, err
@@ -192,6 +197,9 @@ func (f *fakeAgent) handle(env protocol.Envelope) (any, error) {
 		_ = env.Decode(&req)
 		f.mu.Lock()
 		f.rconfirms = append(f.rconfirms, req)
+		if f.onConfirm != nil {
+			f.onConfirm()
+		}
 		f.mu.Unlock()
 		select {
 		case <-f.rdone(req.TunnelID):

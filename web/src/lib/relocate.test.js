@@ -79,3 +79,9 @@ describe('restoreNotes', () => {
 test('moveNotes says the bot is down a few minutes', () => {
   expect(moveNotes().map((n) => n.text).join(' ')).toMatch(/fora do ar alguns minutos/)
 })
+
+test('moveNotes does not promise the bot always comes back', () => {
+  const text = moveNotes().map((n) => n.text).join(' ')
+  expect(text).not.toMatch(/volta a rodar/)
+  expect(text).toMatch(/avisa se não conseguir/)
+})

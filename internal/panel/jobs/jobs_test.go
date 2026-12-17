@@ -81,3 +81,56 @@ func TestHeavyLimits(t *testing.T) {
 		r()
 	}
 }
+
+func TestTryQuickExcludesOnlyRelocations(t *testing.T) {
+	j := New()
+	// Beside a backup, quick commands run; a restore or a move refuses them.
+	unlock, ok := j.TryLock("bot1", "backup")
+	if !ok {
+		t.Fatal("lock")
+	}
+	q1, ok := j.TryQuick("bot1")
+	if !ok {
+		t.Fatal("quick refused beside a backup")
+	}
+	q2, ok := j.TryQuick("bot1")
+	if !ok {
+		t.Fatal("quick commands exclude each other")
+	}
+	unlock()
+	// While quick commands are in flight a restore or move cannot start; other jobs can.
+	for _, job := range []string{"restore", "move"} {
+		if _, ok := j.TryLock("bot1", job); ok {
+			t.Fatalf("%s started during a quick command", job)
+		}
+	}
+	u, ok := j.TryLock("bot1", "deploy")
+	if !ok {
+		t.Fatal("deploy refused during a quick command")
+	}
+	u()
+	q1()
+	q1() // idempotent
+	if _, ok := j.TryLock("bot1", "move"); ok {
+		t.Fatal("move started while one quick command remains")
+	}
+	q2()
+	mv, ok := j.TryLock("bot1", "move")
+	if !ok {
+		t.Fatal("move refused after the quick commands ended")
+	}
+	if _, ok := j.TryQuick("bot1"); ok {
+		t.Fatal("quick command during a move")
+	}
+	if q, ok := j.TryQuick("bot2"); !ok {
+		t.Fatal("other bot")
+	} else {
+		q()
+	}
+	mv()
+	if q, ok := j.TryQuick("bot1"); !ok {
+		t.Fatal("after the move")
+	} else {
+		q()
+	}
+}

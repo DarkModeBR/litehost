@@ -41,7 +41,7 @@ const (
 	maxLogLine     = 8 << 10 // same cap as the agent's; not trusted to it
 	ownCacheTTL    = 30 * time.Second
 	ownCacheMax    = 1024
-	orphanTimeout  = 2 * time.Minute // bot.delete of an orphan (RemoveAll can be slow)
+	orphanTimeout  = 2 * time.Minute // bot.delete of a tombstoned copy (RemoveAll can be slow)
 )
 
 // ErrNodeOffline is returned by Call when the node has no live connection (or loses it).
@@ -68,8 +68,9 @@ type Event struct {
 }
 
 type ownEntry struct {
-	ok bool
-	at time.Time
+	ok  bool
+	at  time.Time
+	gen uint64 // Hub.ownGen when cached; RehomeBot bumps it to void every cached answer
 }
 
 type agentConn struct {
@@ -121,7 +122,8 @@ type Hub struct {
 	installLogs map[string]*ring   // botID → last install log lines
 	metrics     map[string]protocol.Metrics
 	tunnels     map[string]*pendingTunnel // tunnel ID → waiting OpenTunnel
-	jobs        *jobs.Jobs                // per-bot job lock (SetJobs); nil → no orphan cleanup
+	jobs        *jobs.Jobs                // per-bot job lock (SetJobs); nil → no tombstone cleanup
+	ownGen      atomic.Uint64             // bumped by RehomeBot: agents' ownership caches are void
 
 	tunnelTimeout time.Duration
 }
@@ -198,11 +200,11 @@ func (h *Hub) ServeAgent(w http.ResponseWriter, r *http.Request) {
 		h.Broadcast(ev)
 	}
 	go h.flushDeletingBackups(ac.ctx, node.ID)
-	go h.cleanOrphans(ac.ctx, node.ID, hello)
+	go h.cleanTombstones(ac.ctx, node.ID, hello)
 	h.agentReader(ac)
 }
 
-// SetJobs gives the hub the per-bot job lock shared with the API. The orphan cleanup only
+// SetJobs gives the hub the per-bot job lock shared with the API. The tombstone cleanup only
 // runs with it: it must never race a move or restore that is creating the bot on a machine.
 func (h *Hub) SetJobs(j *jobs.Jobs) {
 	h.mu.Lock()
@@ -210,54 +212,101 @@ func (h *Hub) SetJobs(j *jobs.Jobs) {
 	h.mu.Unlock()
 }
 
-// cleanOrphans removes from a machine that just connected the bots it reported in its hello
-// that the panel does not place there: bots unknown to the panel and bots that now live on
-// another machine (moved, or restored elsewhere while this machine was offline). A bot with
-// a job running (a move or restore may be creating it here before its node changes) is
-// left alone; the panel's records are never touched.
-func (h *Hub) cleanOrphans(ctx context.Context, nodeID string, hello protocol.Hello) {
+// cleanTombstones deletes from a machine that just connected the bot copies the panel marked
+// for deletion there (store tombstones: a bot deleted, moved or restored elsewhere while the
+// machine could not be told, or a half-made copy a failed move left). A tombstone is cleared
+// once the delete succeeds and kept otherwise, for the next connection. A bot with a job
+// running (a move or restore may be creating it here) is skipped for now, and one that lives
+// on this machine again only loses its tombstone. Bots the machine reports that the panel
+// does not place there and never tombstoned (e.g. after the panel's database was restored
+// from an older copy) are left alone and only logged.
+func (h *Hub) cleanTombstones(ctx context.Context, nodeID string, hello protocol.Hello) {
 	h.mu.Lock()
 	j := h.jobs
 	h.mu.Unlock()
 	if j == nil {
 		return
 	}
+	ids, err := h.st.ListTombstones(nodeID)
+	if err != nil {
+		slog.Warn("falha ao listar bots a remover da máquina", "node", nodeID, "error", err.Error())
+		return
+	}
+	tomb := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		tomb[id] = true
+	}
 	for _, b := range hello.Bots {
+		if !protocol.ValidBotID(b.ID) || tomb[b.ID] {
+			continue
+		}
+		bot, err := h.st.GetBot(b.ID)
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			slog.Warn("máquina tem um bot que o painel não conhece; deixado como está", "node", nodeID, "bot", b.ID)
+		case err == nil && bot.NodeID != nodeID:
+			slog.Warn("máquina tem uma cópia de um bot de outra máquina; deixada como está", "node", nodeID, "bot", b.ID, "owner", bot.NodeID)
+		}
+	}
+	for _, id := range ids {
 		if ctx.Err() != nil {
 			return
 		}
-		if protocol.ValidBotID(b.ID) {
-			h.cleanOrphan(ctx, j, nodeID, b.ID)
-		}
+		h.cleanTombstone(ctx, j, nodeID, id)
 	}
 }
 
-func (h *Hub) cleanOrphan(ctx context.Context, j *jobs.Jobs, nodeID, botID string) {
+func (h *Hub) cleanTombstone(ctx context.Context, j *jobs.Jobs, nodeID, botID string) {
 	unlock, ok := j.TryLock(botID, "cleanup") // held while deciding and deleting
 	if !ok {
-		if b, err := h.st.GetBot(botID); err != nil || b.NodeID != nodeID {
-			slog.Info("bot órfão com operação em andamento; limpeza adiada", "node", nodeID, "bot", botID)
-		}
+		slog.Info("bot a remover da máquina tem operação em andamento; limpeza adiada", "node", nodeID, "bot", botID)
 		return
 	}
 	defer unlock()
 	b, err := h.st.GetBot(botID)
-	owner := ""
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 	case err != nil:
 		slog.Warn("falha ao consultar bot para limpeza", "node", nodeID, "bot", botID, "error", err.Error())
 		return
-	case b.NodeID == nodeID:
+	case b.NodeID == nodeID: // it lives here again (moved or restored back)
+		if err := h.st.DeleteTombstone(botID, nodeID); err != nil {
+			slog.Warn("falha ao apagar marca de remoção", "node", nodeID, "bot", botID, "error", err.Error())
+		}
 		return
-	default:
-		owner = b.NodeID
 	}
-	slog.Warn("removendo bot órfão da máquina", "node", nodeID, "bot", botID, "owner", owner)
+	slog.Info("removendo da máquina a cópia antiga do bot", "node", nodeID, "bot", botID)
 	cctx, cancel := context.WithTimeout(ctx, orphanTimeout)
 	defer cancel()
 	if err := h.Call(cctx, nodeID, protocol.TypeDelete, protocol.BotRef{BotID: botID}, nil); err != nil {
-		slog.Warn("falha ao remover bot órfão", "node", nodeID, "bot", botID, "error", err.Error())
+		slog.Warn("falha ao remover a cópia antiga do bot; nova tentativa quando a máquina reconectar",
+			"node", nodeID, "bot", botID, "error", err.Error())
+		return
+	}
+	if err := h.st.DeleteTombstone(botID, nodeID); err != nil {
+		slog.Warn("falha ao apagar marca de remoção", "node", nodeID, "bot", botID, "error", err.Error())
+	}
+}
+
+// RehomeBot tells the hub that botID now lives on newNode (a move or a restore elsewhere,
+// right after the store switched it): the browsers following its log are moved to the new
+// machine's agent (logs.unsubscribe on the old one, logs.subscribe on the new one), and every
+// agent's cached ownership answer is voided, so the new machine's events are accepted and the
+// old one's refused from now on.
+func (h *Hub) RehomeBot(botID, newNode string) {
+	h.ownGen.Add(1)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	ls := h.logSubs[botID]
+	if ls == nil || ls.nodeID == newNode {
+		return
+	}
+	if ac := h.agents[ls.nodeID]; ac != nil {
+		h.enqueueLocked(ac, protocol.TypeLogsUnsub, protocol.BotRef{BotID: botID})
+	}
+	ls.nodeID = newNode
+	if ac := h.agents[newNode]; ac != nil {
+		h.enqueueLocked(ac, protocol.TypeLogsSub, protocol.BotRef{BotID: botID})
 	}
 }
 
@@ -561,7 +610,8 @@ func (h *Hub) owns(ac *agentConn, botID string) bool {
 		return false
 	}
 	now := time.Now()
-	if e, ok := ac.owned[botID]; ok && now.Sub(e.at) < ownCacheTTL {
+	gen := h.ownGen.Load() // read before the DB: a RehomeBot after it voids this answer too
+	if e, ok := ac.owned[botID]; ok && e.gen == gen && now.Sub(e.at) < ownCacheTTL {
 		return e.ok
 	}
 	b, err := h.st.GetBot(botID)
@@ -575,7 +625,7 @@ func (h *Hub) owns(ac *agentConn, botID string) bool {
 	if len(ac.owned) >= ownCacheMax {
 		clear(ac.owned)
 	}
-	ac.owned[botID] = ownEntry{ok: ok, at: now}
+	ac.owned[botID] = ownEntry{ok: ok, at: now, gen: gen}
 	return ok
 }
 

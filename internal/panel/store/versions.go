@@ -9,7 +9,8 @@ import (
 // MaxVersions is how many uploaded zips the panel keeps per bot.
 const MaxVersions = 3
 
-// Version is one stored zip of a bot; exactly one version per bot is current.
+// Version is one stored zip of a bot; one version per bot is current, or none while its code
+// is a restored backup that matches no kept version (MarkCodeRestored).
 type Version struct {
 	ID, BotID string
 	CreatedAt time.Time
@@ -46,6 +47,9 @@ func (s *Store) AddVersion(v Version) ([]string, error) {
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(`UPDATE bot_versions SET current=0 WHERE bot_id=?`, v.BotID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`DELETE FROM bot_code_restores WHERE bot_id=?`, v.BotID); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(`INSERT INTO bot_versions(`+versionCols+`) VALUES (?,?,?,?,?,1)`,
@@ -132,7 +136,42 @@ func (s *Store) SetCurrentVersion(botID, versionID string) error {
 	if _, err := tx.Exec(`UPDATE bot_versions SET current=(id=?) WHERE bot_id=?`, versionID, botID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM bot_code_restores WHERE bot_id=?`, botID); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+// MarkCodeRestored records that the bot's code is now a backup's (made at backupAt) that
+// matches none of the kept versions: no version is current until the next upload or rollback.
+func (s *Store) MarkCodeRestored(botID string, backupAt time.Time) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE bot_versions SET current=0 WHERE bot_id=?`, botID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO bot_code_restores(bot_id, backup_at) VALUES (?,?)
+		ON CONFLICT(bot_id) DO UPDATE SET backup_at=excluded.backup_at`, botID, ts(backupAt)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// CodeRestoredAt returns when the backup the bot's code was restored from was made, if its
+// code is such a backup's (MarkCodeRestored); ok is false otherwise.
+func (s *Store) CodeRestoredAt(botID string) (at time.Time, ok bool, err error) {
+	var v int64
+	err = s.db.QueryRow(`SELECT backup_at FROM bot_code_restores WHERE bot_id=?`, botID).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return fromTS(v), true, nil
 }
 
 // CurrentVersion returns the bot's current version (ErrNotFound if it has none).

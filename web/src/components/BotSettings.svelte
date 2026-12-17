@@ -6,7 +6,9 @@
   import { navigate } from '../lib/router.js'
   import { toast } from '../lib/toast.js'
 
-  let { bot, busy = false, offline = false, onchange } = $props()
+  // busy: offline or installing (no code restore); locked: a restore or move is running (every
+  // action here gets a 409 meanwhile).
+  let { bot, busy = false, locked = false, offline = false, onchange } = $props()
 
   const uid = $props.id()
   // The form is seeded once; the parent remounts it ({#key}) when the bot changes elsewhere.
@@ -114,10 +116,11 @@
       </div>
     </div>
     <p class="hint">Se o bot estiver ligado, ele reinicia ao salvar.</p>
+    {#if locked}<p class="hint">Disponível quando a restauração ou a mudança de máquina terminar.</p>{/if}
     {#if saveError}<p class="form-error" role="alert">{saveError}</p>{/if}
     {#if saveOk && !dirty}<p class="form-ok" role="status">{saveOk}</p>{/if}
     <div>
-      <button class="btn btn-primary" type="submit" disabled={saving || !dirty}>
+      <button class="btn btn-primary" type="submit" disabled={saving || !dirty || locked}>
         <i class="bi bi-check2" aria-hidden="true"></i>{saving ? 'Salvando…' : 'Salvar configurações'}
       </button>
     </div>
@@ -138,14 +141,14 @@
         {#if restoreError}<p class="form-error" role="alert">{restoreError}</p>{/if}
         <div class="row">
           <button class="btn" type="button" disabled={restoring} onclick={() => { restoreAsk = false; restoreError = '' }}>Cancelar</button>
-          <button class="btn" type="button" disabled={restoring || busy} onclick={restore}>
+          <button class="btn" type="button" disabled={restoring || busy || locked} onclick={restore}>
             <i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>{restoring ? 'Restaurando…' : 'Restaurar código anterior'}
           </button>
         </div>
       </div>
     {:else}
       <div>
-        <button class="btn" type="button" disabled={busy} onclick={() => (restoreAsk = true)}>Restaurar versão anterior</button>
+        <button class="btn" type="button" disabled={busy || locked} onclick={() => (restoreAsk = true)}>Restaurar versão anterior</button>
       </div>
     {/if}
   </section>
@@ -156,8 +159,7 @@
       <p class="muted">
         A máquina deste bot está offline, então ele só pode ser apagado do painel: somem daqui o registro, as
         variáveis, o zip e todos os backups (os guardados em máquinas offline são apagados quando elas voltarem).
-        Se a VPS voltar, os arquivos do bot (e o próprio bot, se estava ligado) podem continuar lá. Não dá para
-        desfazer.
+        Os arquivos do bot na VPS são apagados quando ela voltar a se conectar ao painel. Não dá para desfazer.
       </p>
     {:else}
       <p class="muted">
@@ -171,7 +173,7 @@
     </div>
     {#if deleteError}<p class="form-error" role="alert">{deleteError}</p>{/if}
     <div>
-      <button class="btn btn-danger" type="submit" disabled={typed !== bot.name || deleting}>
+      <button class="btn btn-danger" type="submit" disabled={typed !== bot.name || deleting || locked}>
         <i class="bi bi-trash3" aria-hidden="true"></i>{deleting ? 'Apagando…' : offline ? 'Apagar mesmo assim (máquina offline)' : 'Apagar bot'}
       </button>
     </div>

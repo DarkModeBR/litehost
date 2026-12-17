@@ -6,7 +6,8 @@
   import { envToRows, rowsToEnv } from '../lib/checks.js'
   import EnvEditor from './EnvEditor.svelte'
 
-  let { botId } = $props()
+  // locked: a restore or move is running (the panel answers 409 to a save meanwhile).
+  let { botId, locked = false } = $props()
 
   let rows = $state(null)
   let saved = $state('') // JSON of the last saved env, to know when there are changes
@@ -71,11 +72,12 @@
       {#each { length: 3 } as _, i (i)}<span class="skeleton" style="height: 40px" aria-hidden="true"></span>{/each}
     </div>
   {:else}
-    <EnvEditor bind:rows disabled={saving} />
+    <EnvEditor bind:rows disabled={saving || locked} />
+    {#if locked}<p class="hint">Disponível quando a restauração ou a mudança de máquina terminar.</p>{/if}
     {#if error}<p class="form-error" role="alert">{error}</p>{/if}
     {#if ok && !dirty}<p class="form-ok" role="status">{ok}</p>{/if}
     <div>
-      <button class="btn btn-primary" type="submit" disabled={saving || !dirty}>
+      <button class="btn btn-primary" type="submit" disabled={saving || !dirty || locked}>
         <i class="bi bi-check2" aria-hidden="true"></i>{saving ? 'Salvando…' : 'Salvar variáveis'}
       </button>
     </div>

@@ -3,6 +3,7 @@ package backups
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -36,6 +37,15 @@ func (e *env) okBackupOf(id, botID, nodeID, kind, vid string, size int64) {
 // failArchive makes an archive handler that fails with reason.
 func failArchive(reason string) func(c *websocket.Conn) {
 	return func(c *websocket.Conn) { _ = tunnel.CloseErr(c, reason) }
+}
+
+func (e *env) tombstones(nodeID string) []string {
+	e.t.Helper()
+	ids, err := e.st.ListTombstones(nodeID)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return ids
 }
 
 func (e *env) versions(botID string, ids ...string) {
@@ -197,12 +207,20 @@ func TestRestoreElsewhereWhenNodeOffline(t *testing.T) {
 		t.Fatalf("events %+v", ev.of("restore"))
 	}
 
+	// The old copy is tombstoned; the new machine's is not.
+	if ids := e.tombstones(dead.node.ID); len(ids) != 1 || ids[0] != b.ID {
+		t.Fatalf("tombstones of the dead machine: %v", ids)
+	}
+	if ids := e.tombstones(tgt.node.ID); len(ids) != 0 {
+		t.Fatalf("tombstones of the new machine: %v", ids)
+	}
 	// The dead machine comes back with the old copy: the panel removes it there.
 	fd := e.agent(dead, 50, protocol.BotState{ID: b.ID, Status: protocol.StatusRunning})
-	waitFor(t, "orphan removed", func() bool { return len(fd.commands()) == 1 })
+	waitFor(t, "old copy removed", func() bool { return len(fd.commands()) == 1 })
 	if cmds := fd.commands(); cmds[0] != protocol.TypeDelete+":"+b.ID {
 		t.Fatalf("commands on the old machine: %v", cmds)
 	}
+	waitFor(t, "tombstone cleared", func() bool { return len(e.tombstones(dead.node.ID)) == 0 })
 	if got, _ := e.st.GetBot(b.ID); got.NodeID != tgt.node.ID {
 		t.Fatalf("bot %+v", got)
 	}
@@ -238,6 +256,100 @@ func TestRestoreElsewhereRemovesOldCopyWhenOnline(t *testing.T) {
 	}
 	if _, _, confirms := ft.restores(); len(confirms) != 1 {
 		t.Fatal("no restore on the new machine")
+	}
+	for _, n := range []string{src.node.ID, tgt.node.ID} {
+		if ids := e.tombstones(n); len(ids) != 0 {
+			t.Fatalf("tombstones left on %s: %v", n, ids)
+		}
+	}
+	// The backup's code matches no kept version: none is current, the bot is marked.
+	if at, ok, _ := e.st.CodeRestoredAt(b.ID); !ok || at.IsZero() {
+		t.Fatal("code not marked as restored from the backup")
+	}
+}
+
+func TestRestoreElsewhereKeepsTombstoneWhenOldCopyStays(t *testing.T) {
+	e := newEnv(t)
+	src, hold, tgt := e.machine("origem", "c1"), e.machine("guarda", "c2"), e.machine("nova", "c3")
+	b := e.bot("abcd1234", src.node.ID)
+	e.okBackupOf(srcBackup, b.ID, hold.node.ID, store.BackupAuto, "", 4)
+	fs := e.agent(src, 50)
+	fs.archive = sendArchive([]byte("estado atual"))
+	fs.cmdErr[protocol.TypeDelete] = errors.New("disco ocupado")
+	fh := e.agent(hold, 50)
+	fh.setStored(srcBackup, []byte("zip!"))
+	e.agent(tgt, 50)
+
+	if err := e.svc.Restore(context.Background(), b.ID, srcBackup, tgt.node.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := e.st.GetBot(b.ID); got.NodeID != tgt.node.ID {
+		t.Fatalf("bot %+v", got)
+	}
+	if ids := e.tombstones(src.node.ID); len(ids) != 1 || ids[0] != b.ID {
+		t.Fatalf("the old copy that could not be deleted is not tombstoned: %v", ids)
+	}
+}
+
+func TestRestoreSameNodeMarksCodeWhenVersionGone(t *testing.T) {
+	e := newEnv(t)
+	src, hold := e.machine("origem", "c1"), e.machine("guarda", "c2")
+	b := e.bot("abcd1234", src.node.ID)
+	e.versions(b.ID, verNew)
+	e.okBackupOf(srcBackup, b.ID, hold.node.ID, store.BackupManual, verOld, 4) // verOld was dropped since
+	fs := e.agent(src, 50)
+	fs.archive = sendArchive([]byte("estado"))
+	fh := e.agent(hold, 50)
+	fh.setStored(srcBackup, []byte("zip!"))
+
+	if err := e.svc.Restore(context.Background(), b.ID, srcBackup, ""); err != nil {
+		t.Fatal(err)
+	}
+	bk, _ := e.st.GetBackup(srcBackup)
+	at, ok, err := e.st.CodeRestoredAt(b.ID)
+	if !ok || err != nil || at.Unix() != bk.CreatedAt.Unix() {
+		t.Fatalf("mark %v %v %v", at, ok, err)
+	}
+	if v, err := e.st.CurrentVersion(b.ID); err == nil {
+		t.Fatalf("version %s still current", v.ID)
+	}
+}
+
+func TestRestoreSameNodeFailureAfterSwapStillPointsVersion(t *testing.T) {
+	e := newEnv(t)
+	src, hold := e.machine("origem", "c1"), e.machine("guarda", "c2")
+	b := e.bot("abcd1234", src.node.ID)
+	e.versions(b.ID, verOld, verNew)
+	e.okBackupOf(srcBackup, b.ID, hold.node.ID, store.BackupManual, verOld, 4)
+	fs := e.agent(src, 50)
+	fs.archive = sendArchive([]byte("estado"))
+	fs.restoreErr = errors.New(protocol.RestoreSwappedPrefix + "não foi possível concluir a configuração do bot: x")
+	fh := e.agent(hold, 50)
+	fh.setStored(srcBackup, []byte("zip!"))
+	ev := e.captureEvents()
+
+	err := e.svc.Restore(context.Background(), b.ID, srcBackup, "")
+	if err == nil || !strings.HasPrefix(err.Error(), "Arquivos restaurados, mas ") {
+		t.Fatalf("%v", err)
+	}
+	if phase, msg := lastPhase(ev.of("restore")); phase != "failed" || msg != err.Error() {
+		t.Fatalf("%q %q", phase, msg)
+	}
+	if v, _ := e.st.CurrentVersion(b.ID); v.ID != verOld {
+		t.Fatalf("current version %+v: the files are the backup's", v)
+	}
+	// A failure before the swap leaves the pointer alone.
+	if err := e.st.SetCurrentVersion(b.ID, verNew); err != nil {
+		t.Fatal(err)
+	}
+	fs.mu.Lock()
+	fs.restoreErr = errors.New("Falha ao restaurar o backup; o bot foi mantido como estava: x")
+	fs.mu.Unlock()
+	if err := e.svc.Restore(context.Background(), b.ID, srcBackup, ""); err == nil {
+		t.Fatal("restore succeeded")
+	}
+	if v, _ := e.st.CurrentVersion(b.ID); v.ID != verNew {
+		t.Fatalf("current version %+v moved on a failure before the swap", v)
 	}
 }
 

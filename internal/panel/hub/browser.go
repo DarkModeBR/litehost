@@ -128,22 +128,36 @@ func (h *Hub) removeBrowser(b *browserConn) {
 
 // subscribeLogs adds b to botID's log followers; the first follower subscribes the agent.
 func (h *Hub) subscribeLogs(b *browserConn, botID string) {
-	bot, err := h.st.GetBot(botID) // outside the lock
-	if err != nil {
-		return
+	for range 3 {
+		gen := h.ownGen.Load()
+		bot, err := h.st.GetBot(botID) // outside the lock
+		if err != nil {
+			return
+		}
+		if h.subscribeLogsAt(b, botID, bot.NodeID, gen) {
+			return
+		}
 	}
+}
+
+// subscribeLogsAt is subscribeLogs with the bot's machine read at ownGen gen; it reports false
+// (doing nothing) when a RehomeBot ran since, so the machine must be read again.
+func (h *Hub) subscribeLogsAt(b *browserConn, botID, nodeID string, gen uint64) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.logSubs[botID] == nil && h.ownGen.Load() != gen {
+		return false
+	}
 	if _, live := h.browsers[b]; !live {
-		return
+		return true
 	}
 	if _, dup := b.subs[botID]; dup {
-		return
+		return true
 	}
 	b.subs[botID] = struct{}{}
 	ls := h.logSubs[botID]
 	if ls == nil {
-		ls = &logSub{nodeID: bot.NodeID, browsers: map[*browserConn]struct{}{}}
+		ls = &logSub{nodeID: nodeID, browsers: map[*browserConn]struct{}{}}
 		h.logSubs[botID] = ls
 	}
 	ls.browsers[b] = struct{}{}
@@ -152,6 +166,7 @@ func (h *Hub) subscribeLogs(b *browserConn, botID string) {
 			h.enqueueLocked(ac, protocol.TypeLogsSub, protocol.BotRef{BotID: botID})
 		}
 	}
+	return true
 }
 
 // dropSubLocked removes b from botID's followers; the last one unsubscribes the agent.

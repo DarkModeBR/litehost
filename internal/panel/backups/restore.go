@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -26,6 +27,9 @@ const (
 	// for now (the restore there still holds the bot) is retried in the background.
 	ghostRetryEvery = 15 * time.Second
 	ghostRetries    = 40
+	// startRetryPause: before the second try to start the bot again on its machine after a
+	// failed move or restore elsewhere.
+	startRetryPause = 3 * time.Second
 )
 
 var (
@@ -124,8 +128,8 @@ func (s *Service) checkRAM(bot store.Bot, nodeID string) error {
 // On another machine (also the way to recover a bot whose machine is gone): a safety backup
 // and a stop when the bot's machine is online, then the backup is restored there creating the
 // bot (spec + env), the bot's machine becomes the target, and the old copy is deleted (or,
-// when its machine is offline, removed by the orphan cleanup when it comes back). A failure
-// before the switch removes what was begun on the target and starts the bot again where it was.
+// when its machine is offline, tombstoned and deleted when it reconnects). A failure before
+// the switch removes what was begun on the target and starts the bot again where it was.
 func (s *Service) Restore(ctx context.Context, botID, backupID, targetNodeID string) error {
 	j, err := s.planRestore(botID, backupID, targetNodeID)
 	if err != nil {
@@ -227,6 +231,9 @@ func (s *Service) restore(ctx context.Context, j *job) (string, error) {
 			return "", err
 		}
 		if err := s.pipeRestore(ctx, j, j.backup.NodeID, src, holderErr, ra, nil, nil); err != nil {
+			if strings.HasPrefix(message(err), protocol.RestoreSwappedPrefix) {
+				s.pointVersion(j) // the files are the backup's even though the bot did not come up
+			}
 			return "", err
 		}
 	} else {
@@ -239,17 +246,21 @@ func (s *Service) restore(ctx context.Context, j *job) (string, error) {
 	return msg, nil
 }
 
-// pointVersion makes the backup's version the bot's current one again, if it is still kept.
+// pointVersion makes the backup's version the bot's current one again when it is still kept;
+// otherwise no version is current and the bot is marked as running the code of the backup
+// (the Versões tab says "Código restaurado do backup de <data>").
 func (s *Service) pointVersion(j *job) {
 	vid := j.backup.VersionID
-	if vid == "" {
-		return
+	if vid != "" {
+		if _, err := s.St.GetVersion(j.bot.ID, vid); err == nil {
+			if err := s.St.SetCurrentVersion(j.bot.ID, vid); err != nil {
+				slog.Warn("falha ao marcar a versão do backup como atual", "bot", j.bot.ID, "version", vid, "error", err.Error())
+			}
+			return
+		}
 	}
-	if _, err := s.St.GetVersion(j.bot.ID, vid); err != nil {
-		return
-	}
-	if err := s.St.SetCurrentVersion(j.bot.ID, vid); err != nil {
-		slog.Warn("falha ao marcar a versão do backup como atual", "bot", j.bot.ID, "version", vid, "error", err.Error())
+	if err := s.St.MarkCodeRestored(j.bot.ID, j.backup.CreatedAt); err != nil {
+		slog.Warn("falha ao marcar o código como restaurado do backup", "bot", j.bot.ID, "backup", j.backup.ID, "error", err.Error())
 	}
 }
 
@@ -272,10 +283,23 @@ func (s *Service) restoreArgs(bot store.Bot, create bool) (protocol.RestoreArgs,
 // bot's archive for a move, a stored backup for a restore elsewhere), then makes j.target
 // the bot's machine and deletes the copy on the old one. With stopOld the bot is first
 // stopped on its old machine (never two copies running). Until the switch, a failure (or a
-// panic) deletes what was begun on the target and starts the bot again on its old machine.
+// panic) deletes what was begun on the target and starts the bot again on its old machine;
+// a start that fails twice is added to the error.
+//
+// Every copy the panel cannot delete at once is tombstoned (store), so the hub deletes it when
+// its machine reconnects: the target's before the restore begins (until the switch it is a
+// copy to discard, even if the panel stops half-way), the old machine's at the switch.
 func (s *Service) relocate(ctx context.Context, j *job, srcNode string, srcReq protocol.TunnelOpenReq,
 	srcErr func(error) error, stopOld bool) (err error) {
 	oldNode := j.bot.NodeID
+	ra, err := s.restoreArgs(j.bot, true)
+	if err != nil {
+		return err
+	}
+	added, err := s.St.AddTombstone(j.bot.ID, j.target.ID)
+	if err != nil {
+		return err
+	}
 	var stopTried, opened, switched bool
 	defer func() {
 		if r := recover(); r != nil {
@@ -285,17 +309,19 @@ func (s *Service) relocate(ctx context.Context, j *job, srcNode string, srcReq p
 		if err == nil || switched {
 			return
 		}
-		if opened { // RestoreFrom create may have left a half-made bot there
+		switch {
+		case opened: // RestoreFrom create may have left a half-made bot there
 			s.dropGhost(j.bot.ID, j.target.ID)
+		case added: // nothing was begun there (an older tombstone is kept)
+			s.forgetTombstone(j.bot.ID, j.target.ID)
 		}
 		if stopTried && j.bot.Enabled {
-			s.botCall(context.Background(), oldNode, protocol.TypeStart, j.bot.ID)
+			if serr := s.startAgain(oldNode, j.bot.ID); serr != nil {
+				why := strings.TrimSuffix(message(nodeErr(serr, "do bot")), ".")
+				err = fmt.Errorf("%s Não foi possível religar o bot na máquina atual (%s); use Ligar.", sentence(message(err)), why)
+			}
 		}
 	}()
-	ra, err := s.restoreArgs(j.bot, true)
-	if err != nil {
-		return err
-	}
 	ready := func() error {
 		if !stopOld {
 			return nil
@@ -310,16 +336,18 @@ func (s *Service) relocate(ctx context.Context, j *job, srcNode string, srcReq p
 	if err := s.pipeRestore(ctx, j, srcNode, srcReq, srcErr, ra, ready, &opened); err != nil {
 		return err
 	}
-	if err := s.St.SetBotNode(j.bot.ID, j.target.ID); err != nil {
+	// One write: the new machine, its status (the new machine's first statuses arrived while
+	// the bot still belonged to the old one; later ones win) and the old copy's tombstone.
+	if err := s.St.SetBotNode(j.bot.ID, j.target.ID, protocol.StatusInstalling); err != nil {
 		slog.Error("falha ao trocar a máquina do bot", "bot", j.bot.ID, "error", err.Error())
 		return errors.New("Não foi possível registrar a nova máquina do bot.")
 	}
 	switched = true
 	j.bot.NodeID = j.target.ID
-	// The new machine's first statuses arrived while the bot still belonged to the old one.
-	if err := s.St.SetBotStatus(j.bot.ID, protocol.StatusInstalling); err == nil {
-		s.broadcast(hub.Event{Type: "bot.status", NodeID: j.target.ID, BotID: j.bot.ID, Status: protocol.StatusInstalling})
-	}
+	// Browsers see installing first; from RehomeBot on, the new machine's statuses, log lines
+	// and metrics are accepted (and its log followed), the old machine's refused.
+	s.broadcast(hub.Event{Type: "bot.status", NodeID: j.target.ID, BotID: j.bot.ID, Status: protocol.StatusInstalling})
+	s.Hub.RehomeBot(j.bot.ID, j.target.ID)
 	if !s.isOnline(oldNode) {
 		slog.Info("cópia antiga do bot será removida quando a máquina voltar", "bot", j.bot.ID, "node", oldNode)
 		return nil
@@ -328,18 +356,59 @@ func (s *Service) relocate(ctx context.Context, j *job, srcNode string, srcReq p
 	if err := s.botCall(ctx, oldNode, protocol.TypeDelete, j.bot.ID); err != nil {
 		slog.Warn("falha ao remover o bot da máquina anterior; será removido quando ela reconectar",
 			"bot", j.bot.ID, "node", oldNode, "error", err.Error())
+		return nil
 	}
+	s.forgetTombstone(j.bot.ID, oldNode)
 	return nil
 }
 
+// sentence ends msg with a period, so another sentence can follow it.
+func sentence(msg string) string {
+	msg = strings.TrimSpace(msg)
+	if msg == "" || strings.HasSuffix(msg, ".") || strings.HasSuffix(msg, "!") || strings.HasSuffix(msg, "?") {
+		return msg
+	}
+	return msg + "."
+}
+
+// startAgain starts the bot on nodeID after a failed move or restore elsewhere stopped it
+// there, trying twice.
+func (s *Service) startAgain(nodeID, botID string) error {
+	err := s.botCall(context.Background(), nodeID, protocol.TypeStart, botID)
+	if err == nil {
+		return nil
+	}
+	pause := s.startRetry
+	if pause <= 0 {
+		pause = startRetryPause
+	}
+	time.Sleep(pause)
+	return s.botCall(context.Background(), nodeID, protocol.TypeStart, botID)
+}
+
+func (s *Service) forgetTombstone(botID, nodeID string) {
+	if err := s.St.DeleteTombstone(botID, nodeID); err != nil {
+		slog.Warn("falha ao apagar marca de remoção do bot", "bot", botID, "node", nodeID, "error", err.Error())
+	}
+}
+
 // dropGhost deletes the copy of the bot that a failed move or restore elsewhere began on
-// nodeID. If the machine refuses for now (its restore may still hold the bot, e.g. after a
-// confirm timeout), it retries in the background, each time under the bot's job lock and only
-// while the bot does not live on that machine. An offline machine is left to the hub's orphan
-// cleanup when it reconnects.
+// nodeID, and its tombstone once that worked. If the machine refuses for now (its restore may
+// still hold the bot, e.g. after a confirm timeout), it retries in the background, each time
+// under the bot's job lock and only while the bot does not live on that machine. While the
+// machine is offline, or after the retries, the tombstone stays and the hub deletes the copy
+// when the machine reconnects.
 func (s *Service) dropGhost(botID, nodeID string) {
+	if _, err := s.St.AddTombstone(botID, nodeID); err != nil { // normally already there (relocate)
+		slog.Warn("falha ao marcar a cópia incompleta do bot para remoção", "bot", botID, "node", nodeID, "error", err.Error())
+	}
 	err := s.botCall(context.Background(), nodeID, protocol.TypeDelete, botID)
-	if err == nil || errors.Is(err, hub.ErrNodeOffline) {
+	if err == nil {
+		s.forgetTombstone(botID, nodeID)
+		return
+	}
+	if errors.Is(err, hub.ErrNodeOffline) {
+		slog.Info("cópia incompleta do bot será removida quando a máquina voltar", "bot", botID, "node", nodeID)
 		return
 	}
 	every := s.ghostRetry
@@ -363,12 +432,16 @@ func (s *Service) dropGhost(botID, nodeID string) {
 				continue
 			}
 			err := s.botCall(context.Background(), nodeID, protocol.TypeDelete, botID)
+			if err == nil {
+				s.forgetTombstone(botID, nodeID)
+			}
 			unlock()
 			if err == nil || errors.Is(err, hub.ErrNodeOffline) {
 				return
 			}
 		}
-		slog.Error("não foi possível remover a cópia incompleta do bot", "bot", botID, "node", nodeID)
+		slog.Error("não foi possível remover a cópia incompleta do bot; nova tentativa quando a máquina reconectar",
+			"bot", botID, "node", nodeID)
 	}()
 }
 

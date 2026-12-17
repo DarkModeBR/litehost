@@ -82,6 +82,6 @@ export function moveNotes() {
       text: 'O bot fica fora do ar alguns minutos: ele é desligado aqui, copiado com os dados e as dependências são reinstaladas na nova máquina.',
     },
     { icon: 'bi-database-check', text: 'Código, dados e variáveis vão junto. Os backups continuam valendo.' },
-    { icon: 'bi-arrow-repeat', text: 'Se algo falhar no caminho, o bot volta a rodar nesta máquina.' },
+    { icon: 'bi-arrow-repeat', text: 'Se algo falhar no caminho, o painel religa o bot nesta máquina (e avisa se não conseguir).' },
   ]
 }

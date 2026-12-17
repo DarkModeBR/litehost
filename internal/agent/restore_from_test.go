@@ -449,3 +449,23 @@ func TestRestoreSpoolBounded(t *testing.T) {
 		t.Fatalf("spool leftovers: %v", ents)
 	}
 }
+
+// A failure after the swap (here the unit reload) is a failed install of the backup's files,
+// and its message says the files were restored.
+func TestRestoreFromFailureAfterSwapSaysFilesRestored(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	create(t, e, true)
+	z := mkZip(t, map[string]string{"index.js": "v9", "data.json": "new-data"})
+	e.fr.Set("systemctl daemon-reload", "", errors.New("falhou"))
+	sp := spec(true)
+	err := e.d.RestoreFrom(context.Background(), tid, z, RestoreArgs{Spec: &sp})
+	if err == nil || !strings.HasPrefix(err.Error(), protocol.RestoreSwappedPrefix) {
+		t.Fatalf("%v", err)
+	}
+	if rd(t, filepath.Join(e.lay.AppDir(tid), "index.js")) != "v9" {
+		t.Fatal("files not swapped")
+	}
+	if !e.d.State.InstallFailed(tid) {
+		t.Fatal("not marked install_failed")
+	}
+}

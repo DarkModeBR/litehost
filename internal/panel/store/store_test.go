@@ -408,21 +408,31 @@ func TestSetCurrentVersion(t *testing.T) {
 	}
 }
 
-func TestSetBotNodeTouchesOnlyNode(t *testing.T) {
+func TestSetBotNodeTouchesOnlyNodeAndStatus(t *testing.T) {
 	s, _, _ := newStore(t)
 	_, b := mkBot(t, s)
 	other, err := s.CreateNode("outra", "hash-outra", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetBotNode(b.ID, other.ID); err != nil {
+	if _, err := s.AddTombstone(b.ID, other.ID); err != nil { // an old copy waited to be deleted there
+		t.Fatal(err)
+	}
+	if err := s.SetBotNode(b.ID, other.ID, protocol.StatusInstalling); err != nil {
 		t.Fatal(err)
 	}
 	g, _ := s.GetBot(b.ID)
-	if g.NodeID != other.ID || g.Name != b.Name || g.MemoryMB != b.MemoryMB || g.Enabled != b.Enabled {
+	if g.NodeID != other.ID || g.Status != protocol.StatusInstalling || g.Name != b.Name || g.MemoryMB != b.MemoryMB || g.Enabled != b.Enabled {
 		t.Fatalf("%+v", g)
 	}
-	if err := s.SetBotNode("zzzzzzzz", other.ID); !errors.Is(err, ErrNotFound) {
+	if ids, _ := s.ListTombstones(other.ID); len(ids) != 0 {
+		t.Fatalf("tombstone of a bot that lives there: %v", ids)
+	}
+	// The copy left on the old node is tombstoned in the same write.
+	if ids, _ := s.ListTombstones(b.NodeID); len(ids) != 1 || ids[0] != b.ID {
+		t.Fatalf("old node tombstones: %v", ids)
+	}
+	if err := s.SetBotNode("zzzzzzzz", other.ID, protocol.StatusInstalling); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("got %v", err)
 	}
 }

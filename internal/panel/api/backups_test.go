@@ -67,8 +67,7 @@ type storeAgent struct {
 func (f *fixture) storeAgent(nodeID, token string) *storeAgent {
 	f.t.Helper()
 	sa := &storeAgent{f: f, token: token, stored: map[string][]byte{}, puts: map[string]chan struct{}{}}
-	a := f.agent(nodeID, token, protocol.Hello{TotalMB: 1004})
-	a.Handle(sa.handle)
+	f.agentWith(nodeID, token, protocol.Hello{TotalMB: 1004}, sa.handle)
 	return sa
 }
 
@@ -482,6 +481,10 @@ func TestRestoreAndMoveEndpoints(t *testing.T) {
 	expect(restore(map[string]string{"backupId": bid, "nodeId": "zzzz0000"}), http.StatusBadRequest, "Máquina não encontrada.")
 	expect(restore(map[string]string{"backupId": bid, "nodeId": dest.ID}), http.StatusServiceUnavailable, "A máquina escolhida está offline.")
 	expect(move(map[string]string{}), http.StatusBadRequest, "Escolha a máquina de destino.")
+	expect(restore(map[string]string{"nodeId": dest.ID}), http.StatusBadRequest, "Escolha o backup a restaurar.")
+	if r := f.do("POST", "/api/bots/abcd1234/restore", strings.NewReader(`{"backupId":`), nil); r.code != http.StatusBadRequest {
+		t.Fatalf("bad json: %d %s", r.code, r.body)
+	}
 	if r := f.do("POST", "/api/bots/nonexist/move", strings.NewReader(`{"nodeId":"`+dest.ID+`"}`), nil); r.code != http.StatusNotFound {
 		t.Fatalf("missing bot: %d", r.code)
 	}
@@ -504,10 +507,23 @@ func TestRestoreAndMoveEndpoints(t *testing.T) {
 	if got := sd.restored(); len(got) != 1 || string(got[0]) != "zip!" {
 		t.Fatalf("restored %q", got)
 	}
+	// The backup has no kept version: the bot says its code came from the backup.
+	var view struct {
+		CodeRestoredAt int64 `json:"codeRestoredAt"`
+	}
+	f.do("GET", "/api/bots/abcd1234", nil, nil).json(t, &view)
+	if bk, _ := f.st.GetBackup(bid); view.CodeRestoredAt != bk.CreatedAt.Unix() {
+		t.Fatalf("codeRestoredAt %d", view.CodeRestoredAt)
+	}
 
 	// Move it back once its old machine is online again.
 	expect(move(map[string]string{"nodeId": f.node.ID}), http.StatusServiceUnavailable, "A máquina escolhida está offline.")
 	f.storeAgent(f.node.ID, f.token)
+	// It reconnects with its old copy, which the hub deletes (its tombstone goes with it).
+	waitFor(t, func() bool {
+		ids, _ := f.st.ListTombstones(f.node.ID)
+		return len(ids) == 0 && !f.jobs().Busy("abcd1234")
+	})
 	sd.archive = []byte("arquivos do bot")
 	expect(move(map[string]string{"nodeId": dest.ID}), http.StatusBadRequest, "O bot já está nesta máquina.")
 	if r := move(map[string]string{"nodeId": f.node.ID}); r.code != http.StatusAccepted {
@@ -546,4 +562,14 @@ func TestRestoreAndMoveEndpoints(t *testing.T) {
 	if r := f.do("POST", "/api/bots/abcd1234/start", nil, nil); r.code != 200 {
 		t.Fatalf("start after the job: %d %s", r.code, r.body)
 	}
+	// Beside other jobs (a backup) the quick commands still run.
+	unlock, _ = f.jobs().TryLock("abcd1234", "backup")
+	if r := f.do("POST", "/api/bots/abcd1234/stop", nil, nil); r.code != 200 {
+		t.Fatalf("stop during a backup: %d %s", r.code, r.body)
+	}
+	unlock()
+	// While a quick command is in flight, a restore or move cannot start.
+	done, _ := f.jobs().TryQuick("abcd1234")
+	expect(move(map[string]string{"nodeId": dest.ID}), http.StatusConflict, "Já existe uma operação em andamento neste bot.")
+	done()
 }

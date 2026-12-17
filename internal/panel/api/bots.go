@@ -65,6 +65,9 @@ type botView struct {
 	DisplayStatus protocol.BotStatus `json:"displayStatus"`
 	CreatedAt     time.Time          `json:"createdAt"`
 	UpdatedAt     time.Time          `json:"updatedAt"`
+	// CodeRestoredAt (single-bot responses only): when the backup whose code the bot runs was
+	// made, if that code matches none of the kept versions (unix s; absent otherwise).
+	CodeRestoredAt int64 `json:"codeRestoredAt,omitempty"`
 }
 
 func (s *server) viewBot(b store.Bot, nodeNames map[string]string) botView {
@@ -96,7 +99,14 @@ func (s *server) writeBot(w http.ResponseWriter, r *http.Request, code int, b st
 		internalError(w, r, err)
 		return
 	}
-	writeJSON(w, code, s.viewBot(b, names))
+	v := s.viewBot(b, names)
+	if at, ok, err := s.st.CodeRestoredAt(b.ID); err != nil {
+		internalError(w, r, err)
+		return
+	} else if ok {
+		v.CodeRestoredAt = at.Unix()
+	}
+	writeJSON(w, code, v)
 }
 
 func specOf(b store.Bot) protocol.BotSpec {
@@ -430,7 +440,12 @@ func (s *server) createBot(w http.ResponseWriter, r *http.Request) {
 	err := s.hub.Call(callCtx(r), b.NodeID, protocol.TypeDeploy,
 		protocol.DeployReq{Spec: specOf(b), Env: req.Env, Mode: "create"}, nil)
 	if err != nil {
+		// The machine may have begun the bot (e.g. the call timed out): its copy is
+		// tombstoned before the record goes, and deleted now or when the machine reconnects.
+		s.tombstone(b.ID, b.NodeID)
 		s.dropBot(b.ID)
+		unlock() // dropCopy takes the bot's lock itself
+		go s.dropCopy(b.ID, b.NodeID)
 		callError(w, r, err)
 		return
 	}
@@ -443,9 +458,14 @@ func (s *server) createBot(w http.ResponseWriter, r *http.Request) {
 func (s *server) botAction(typ string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		b, ok := s.loadBot(w, r)
-		if !ok || s.relocating(w, b) {
+		if !ok {
 			return
 		}
+		b, unlock, ok := s.quickLock(w, r, b)
+		if !ok {
+			return
+		}
+		defer unlock()
 		ctx := callCtx(r)
 		switch typ {
 		case protocol.TypeRestore: // the restore reinstalls: start its install log afresh (M8)
@@ -480,6 +500,36 @@ func (s *server) botAction(typ string) http.HandlerFunc {
 			}
 		}
 		writeOK(w)
+	}
+}
+
+// tombstone marks the copy of a bot on nodeID for deletion when that machine reconnects (the
+// hub deletes it then); failures are only logged.
+func (s *server) tombstone(botID, nodeID string) {
+	if _, err := s.st.AddTombstone(botID, nodeID); err != nil {
+		slog.Error("falha ao marcar a cópia do bot para remoção", "bot", botID, "node", nodeID, "error", err.Error())
+	}
+}
+
+// dropCopy deletes a tombstoned copy of a bot right away when its machine is online, clearing
+// the tombstone if that worked (otherwise the hub retries when the machine reconnects).
+func (s *server) dropCopy(botID, nodeID string) {
+	if !s.hub.Online(nodeID) {
+		return
+	}
+	unlock, ok := s.job.TryLock(botID, "cleanup")
+	if !ok {
+		return
+	}
+	defer unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), slowCallTimeout)
+	defer cancel()
+	if err := s.hub.Call(ctx, nodeID, protocol.TypeDelete, protocol.BotRef{BotID: botID}, nil); err != nil {
+		slog.Warn("falha ao remover a cópia do bot; nova tentativa quando a máquina reconectar", "bot", botID, "node", nodeID, "error", err.Error())
+		return
+	}
+	if err := s.st.DeleteTombstone(botID, nodeID); err != nil {
+		slog.Warn("falha ao apagar marca de remoção do bot", "bot", botID, "node", nodeID, "error", err.Error())
 	}
 }
 
@@ -519,12 +569,17 @@ func (s *server) deleteBot(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "A máquina está online; apague o bot normalmente.")
 			return
 		}
+		// Its files stay on the machine until it reconnects: the hub deletes them then.
+		if _, err := s.st.AddTombstone(b.ID, b.NodeID); err != nil {
+			internalError(w, r, err)
+			return
+		}
 		if err := s.forgetBot(b.ID); err != nil {
 			internalError(w, r, err)
 			return
 		}
 		s.dropBackups(r, b.ID)
-		slog.Warn("bot removido do painel com a máquina offline; os arquivos podem continuar na VPS",
+		slog.Warn("bot removido do painel com a máquina offline; os arquivos serão apagados quando ela reconectar",
 			"bot", b.ID, "node", b.NodeID)
 		writeOK(w)
 		return
@@ -553,9 +608,14 @@ func (s *server) patchBot(w http.ResponseWriter, r *http.Request) {
 		MemoryMB *int    `json:"memoryMb"`
 		Entry    *string `json:"entry"`
 	}
-	if !decodeJSON(w, r, &body) || s.relocating(w, b) {
+	if !decodeJSON(w, r, &body) {
 		return
 	}
+	b, unlock, ok := s.quickLock(w, r, b)
+	if !ok {
+		return
+	}
+	defer unlock()
 	var msg string
 	if body.Name != nil {
 		if b.Name, msg = validName(*body.Name); msg != "" {
@@ -616,9 +676,11 @@ func (s *server) putEnv(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, msg)
 		return
 	}
-	if s.relocating(w, b) {
+	b, unlock, ok := s.quickLock(w, r, b)
+	if !ok {
 		return
 	}
+	defer unlock()
 	if err := s.hub.Call(callCtx(r), b.NodeID, protocol.TypeSetEnv, protocol.SetEnvReq{BotID: b.ID, Env: env}, nil); err != nil {
 		callError(w, r, err)
 		return

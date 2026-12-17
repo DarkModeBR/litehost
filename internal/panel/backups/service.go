@@ -74,6 +74,7 @@ type Service struct {
 	stage       func(stage string) // called at points of transfer ("pipe", "confirmed")
 	restoreWait time.Duration      // restore.confirm deadline (restore.go)
 	ghostRetry  time.Duration      // retry interval of dropGhost (restore.go)
+	startRetry  time.Duration      // pause before startAgain's second try (restore.go)
 }
 
 // Protect keeps the given backups from being removed (by retention or Delete) until release

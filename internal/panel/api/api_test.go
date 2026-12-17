@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -199,11 +200,21 @@ func (f *fixture) uploadID(files map[string]string) string {
 // agent connects a fake agent for node with the given hello and waits until it is online.
 func (f *fixture) agent(nodeID, token string, hello protocol.Hello) *hubtest.Agent {
 	f.t.Helper()
+	return f.agentWith(nodeID, token, hello, nil)
+}
+
+// agentWith is agent with handler (when non-nil) installed before the hello, so requests the
+// panel sends as soon as the machine connects (e.g. tombstone deletes) are answered.
+func (f *fixture) agentWith(nodeID, token string, hello protocol.Hello, handler func(protocol.Envelope) (any, error)) *hubtest.Agent {
+	f.t.Helper()
 	a, _, err := hubtest.Dial(f.srv.URL+"/api/agent/ws", token)
 	if err != nil {
 		f.t.Fatal(err)
 	}
 	f.t.Cleanup(a.Close)
+	if handler != nil {
+		a.Handle(handler)
+	}
 	if err := a.Hello(hello); err != nil {
 		f.t.Fatal(err)
 	}
@@ -794,6 +805,54 @@ func TestForceDeleteBotOnlyWhenNodeOffline(t *testing.T) {
 	if _, err := os.Stat(zip); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("zip kept")
 	}
+	// Its files on the machine are tombstoned: deleted when the machine reconnects.
+	if ids, _ := f.st.ListTombstones(f.node.ID); len(ids) != 1 || ids[0] != "abcd1234" {
+		t.Fatalf("tombstones %v", ids)
+	}
+}
+
+func TestCreateBotDeployFailureTombstonesTheCopy(t *testing.T) {
+	f := setup(t, 1<<20)
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004})
+	var mu sync.Mutex
+	var deletes []string
+	a.Handle(func(env protocol.Envelope) (any, error) {
+		switch env.Type {
+		case protocol.TypeDeploy:
+			return nil, errors.New("Falha ao instalar.")
+		case protocol.TypeDelete:
+			var ref protocol.BotRef
+			_ = env.Decode(&ref)
+			mu.Lock()
+			deletes = append(deletes, ref.BotID)
+			n := len(deletes)
+			mu.Unlock()
+			if n == 1 {
+				return nil, errors.New("ocupado") // the first try fails: the tombstone stays
+			}
+		}
+		return struct{}{}, nil
+	})
+	f.login()
+	up := f.uploadID(nodeZip)
+	r := f.doJSON("POST", "/api/bots", map[string]any{"uploadId": up, "name": "Meu bot", "language": "node",
+		"entry": "index.js", "memoryMb": 128, "nodeId": f.node.ID})
+	if r.code == http.StatusCreated {
+		t.Fatalf("create %d %s", r.code, r.body)
+	}
+	if bots, _ := f.st.ListBots(); len(bots) != 0 {
+		t.Fatal("bot kept")
+	}
+	waitFor(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(deletes) == 1 })
+	ids, _ := f.st.ListTombstones(f.node.ID)
+	if len(ids) != 1 || ids[0] != deletes[0] {
+		t.Fatalf("tombstones %v, deletes %v", ids, deletes)
+	}
+	// The next connection of the machine deletes it and clears the tombstone.
+	a.Close()
+	waitFor(t, func() bool { return !f.h.Online(f.node.ID) })
+	f.agentWith(f.node.ID, f.token, protocol.Hello{TotalMB: 1004}, func(protocol.Envelope) (any, error) { return struct{}{}, nil })
+	waitFor(t, func() bool { ids, _ := f.st.ListTombstones(f.node.ID); return len(ids) == 0 })
 }
 
 func TestDeleteNodeWithBotsOnlyWhenOffline(t *testing.T) {

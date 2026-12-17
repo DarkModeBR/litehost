@@ -182,6 +182,11 @@ type BackupConfirmReq struct {
 	Size     int64  `json:"size"`
 }
 
+// RestoreSwappedPrefix starts a restore's error once the backup's files were already swapped
+// in: the bot now holds the backup's files but could not be set up (a failed install), so
+// nothing was "kept as it was".
+const RestoreSwappedPrefix = "Arquivos restaurados, mas "
+
 // RestoreConfirmReq asks for the outcome of the restore tunnel TunnelID of BotID (a piped
 // tunnel cannot carry it back). The agent waits (up to 10 min) until that restore has
 // swapped the bot's files in and handed off to install/start, replying {}; or replies with

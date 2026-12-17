@@ -217,6 +217,9 @@ func (s *Store) DeleteNode(id string) error {
 	if _, err := tx.Exec(`DELETE FROM backups WHERE node_id=?`, id); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM bot_tombstones WHERE node_id=?`, id); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -289,10 +292,39 @@ func (s *Store) SetBotEnabled(id string, enabled bool) error {
 	return checkAffected(s.db.Exec(`UPDATE bots SET enabled=?, updated_at=? WHERE id=?`, b2i(enabled), ts(time.Now()), id))
 }
 
-// SetBotNode moves the bot to another node (after a move or a restore on another machine);
-// nothing else of the bot changes.
-func (s *Store) SetBotNode(id, nodeID string) error {
-	return checkAffected(s.db.Exec(`UPDATE bots SET node_id=?, updated_at=? WHERE id=?`, nodeID, ts(time.Now()), id))
+// SetBotNode moves the bot to another node (after a move or a restore on another machine)
+// with status st in one write, so a status the new machine reports afterwards is never
+// overwritten. In the same transaction the copy on the old node is tombstoned (deleted when
+// that machine connects, unless the caller deletes it first and drops the tombstone) and a
+// tombstone of the bot on the new node is dropped (it lives there now). Nothing else of the
+// bot changes.
+func (s *Store) SetBotNode(id, nodeID string, st protocol.BotStatus) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var old string
+	err = tx.QueryRow(`SELECT node_id FROM bots WHERE id=?`, id).Scan(&old)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	now := ts(time.Now())
+	if _, err := tx.Exec(`UPDATE bots SET node_id=?, status=?, updated_at=? WHERE id=?`, nodeID, string(st), now, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM bot_tombstones WHERE bot_id=? AND node_id=?`, id, nodeID); err != nil {
+		return err
+	}
+	if old != nodeID {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO bot_tombstones(bot_id, node_id, created_at) VALUES (?,?,?)`, id, old, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) SetBotStatus(id string, st protocol.BotStatus) error {

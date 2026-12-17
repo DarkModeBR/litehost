@@ -1,11 +1,8 @@
 package api
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -244,28 +241,18 @@ func (s *server) deleteBackup(w http.ResponseWriter, r *http.Request) {
 // bot.job events (job "restore"). Without a body it is the older "restaurar versão anterior"
 // (the code the agent kept before the last update).
 func (s *server) restoreBot(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
-	raw, err := io.ReadAll(r.Body)
-	if err != nil {
-		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
-			writeError(w, http.StatusRequestEntityTooLarge, "Requisição grande demais.")
-		} else {
-			writeError(w, http.StatusBadRequest, msgBadRequest)
-		}
-		return
-	}
 	var body struct {
 		BackupID string `json:"backupId"`
 		NodeID   string `json:"nodeId"`
 	}
-	if len(bytes.TrimSpace(raw)) > 0 {
-		if err := json.Unmarshal(raw, &body); err != nil {
-			writeError(w, http.StatusBadRequest, msgBadRequest)
-			return
-		}
+	if !decodeOptionalJSON(w, r, &body) {
+		return
 	}
 	if body.BackupID == "" {
+		if body.NodeID != "" { // only a backup can be restored on another machine
+			writeError(w, http.StatusBadRequest, "Escolha o backup a restaurar.")
+			return
+		}
 		s.botAction(protocol.TypeRestore)(w, r)
 		return
 	}
@@ -317,14 +304,26 @@ func jobError(w http.ResponseWriter, r *http.Request, err error) {
 	backupError(w, r, err)
 }
 
-// relocating answers 409 when a restore or move is running on the bot: commands for its
-// machine (start, stop, settings, variables) would land on a copy that is about to be
-// replaced or deleted.
-func (s *server) relocating(w http.ResponseWriter, b store.Bot) bool {
-	switch s.job.Running(b.ID) {
-	case "restore", "move":
+// quickLock holds the bot for a quick command to its machine (start, stop, settings, env;
+// jobs.TryQuick): it answers 409 while a restore or move runs and keeps one from starting
+// until unlock. The bot is read again under it, since a move that just ended changed its
+// machine.
+func (s *server) quickLock(w http.ResponseWriter, r *http.Request, b store.Bot) (store.Bot, func(), bool) {
+	unlock, ok := s.job.TryQuick(b.ID)
+	if !ok {
 		writeError(w, http.StatusConflict, msgJobBusy)
-		return true
+		return b, nil, false
 	}
-	return false
+	nb, err := s.st.GetBot(b.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		unlock()
+		writeError(w, http.StatusNotFound, msgBotNotFound)
+		return b, nil, false
+	}
+	if err != nil {
+		unlock()
+		internalError(w, r, err)
+		return b, nil, false
+	}
+	return nb, unlock, true
 }

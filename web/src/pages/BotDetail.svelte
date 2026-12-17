@@ -272,7 +272,7 @@
     </div>
     {#if tab === 'env'}
       <div id="panel-env" class="tabpanel" role="tabpanel" aria-labelledby="tab-env">
-        <BotEnv botId={id} />
+        <BotEnv botId={id} locked={relocating} />
       </div>
     {:else if tab === 'backups'}
       <div id="panel-backups" class="tabpanel" role="tabpanel" aria-labelledby="tab-backups">
@@ -280,12 +280,12 @@
       </div>
     {:else if tab === 'versions'}
       <div id="panel-versions" class="tabpanel" role="tabpanel" aria-labelledby="tab-versions">
-        <BotVersions {bot} disabled={offline || installing} onrolledback={onRolledBack} />
+        <BotVersions {bot} disabled={offline || installing || relocating} onrolledback={onRolledBack} />
       </div>
     {:else if tab === 'settings'}
       <div id="panel-settings" class="tabpanel" role="tabpanel" aria-labelledby="tab-settings">
         {#key settingsKey}
-          <BotSettings {bot} {offline} busy={offline || installing} onchange={onSettingsChange} />
+          <BotSettings {bot} {offline} busy={offline || installing} locked={relocating} onchange={onSettingsChange} />
         {/key}
       </div>
     {/if}

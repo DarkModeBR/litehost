@@ -34,9 +34,10 @@
 
   onMount(() => {
     load()
-    // A new upload (update) or a finished rollback changes which version is current.
+    // A new upload (update), a finished rollback or a restore from a backup changes which
+    // version is current.
     return onBotJob(bot.id, (j) => {
-      if (j.job === 'rollback' && j.phase !== 'running') load()
+      if ((j.job === 'rollback' || j.job === 'restore') && j.phase !== 'running') load()
     })
   })
 
@@ -98,6 +99,13 @@
       dependências; os dados do bot ficam como estão.
     </p>
   </div>
+
+  {#if bot.codeRestoredAt}
+    <p class="restored" role="note">
+      <i class="bi bi-archive" aria-hidden="true"></i>
+      <span>Código restaurado do backup de <strong>{formatDate(bot.codeRestoredAt * 1000)}</strong>. Ele não é nenhuma das versões abaixo, então nenhuma está marcada como atual.</span>
+    </p>
+  {/if}
 
   {#if loadError}
     <p class="form-error" role="alert">{loadError}</p>
@@ -194,6 +202,21 @@
   }
   .head p {
     font-size: 0.875rem;
+  }
+  .restored {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    margin: 0;
+    padding: 12px 14px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-sm);
+    background: var(--busy-bg);
+    font-size: 0.875rem;
+  }
+  .restored .bi {
+    color: var(--busy-ink);
+    line-height: 1.4;
   }
   .loading {
     display: grid;

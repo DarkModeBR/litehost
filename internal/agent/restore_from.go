@@ -218,7 +218,7 @@ func (d *Deployer) restoreFrom(ctx context.Context, botID, zipPath string, a Res
 		return nil
 	}()
 	if err != nil {
-		return d.failInstall(botID, err)
+		return d.failInstall(botID, fmt.Errorf("%snão foi possível concluir a configuração do bot: %w", protocol.RestoreSwappedPrefix, err))
 	}
 	if handoff != nil {
 		handoff()

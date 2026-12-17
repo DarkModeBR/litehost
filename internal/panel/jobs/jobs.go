@@ -16,21 +16,30 @@ const (
 type Jobs struct {
 	mu    sync.Mutex
 	busy  map[string]string // botID → job name
+	quick map[string]int    // botID → quick commands in flight (TryQuick)
 	nodes map[string]chan struct{}
 	total chan struct{}
 }
 
 // New returns an empty Jobs.
 func New() *Jobs {
-	return &Jobs{busy: map[string]string{}, nodes: map[string]chan struct{}{}, total: make(chan struct{}, maxHeavyTotal)}
+	return &Jobs{busy: map[string]string{}, quick: map[string]int{}, nodes: map[string]chan struct{}{}, total: make(chan struct{}, maxHeavyTotal)}
 }
 
-// TryLock reserves the bot for job. ok is false when another job already holds it; otherwise
-// unlock (idempotent) must be called when the job ends.
+// relocating reports whether job changes the bot's machine or files from under the quick
+// commands (TryQuick): a restore or a move.
+func relocating(job string) bool { return job == "restore" || job == "move" }
+
+// TryLock reserves the bot for job. ok is false when another job already holds it (or, for a
+// restore or move, while a quick command is in flight); otherwise unlock (idempotent) must be
+// called when the job ends.
 func (j *Jobs) TryLock(botID, job string) (unlock func(), ok bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if _, held := j.busy[botID]; held {
+		return nil, false
+	}
+	if relocating(job) && j.quick[botID] > 0 {
 		return nil, false
 	}
 	j.busy[botID] = job
@@ -39,6 +48,29 @@ func (j *Jobs) TryLock(botID, job string) (unlock func(), ok bool) {
 		once.Do(func() {
 			j.mu.Lock()
 			delete(j.busy, botID)
+			j.mu.Unlock()
+		})
+	}, true
+}
+
+// TryQuick reserves the bot for a quick command sent to its machine (start, stop, settings,
+// env). It runs beside any job but a restore or a move: while one of those holds the bot, ok
+// is false; until unlock (idempotent) is called, neither can start. Quick commands do not
+// exclude each other.
+func (j *Jobs) TryQuick(botID string) (unlock func(), ok bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if relocating(j.busy[botID]) {
+		return nil, false
+	}
+	j.quick[botID]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			j.mu.Lock()
+			if j.quick[botID]--; j.quick[botID] <= 0 {
+				delete(j.quick, botID)
+			}
 			j.mu.Unlock()
 		})
 	}, true
