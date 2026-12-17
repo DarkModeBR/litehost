@@ -42,12 +42,17 @@ func (s *System) EnsureUser(id string) error {
 		"--shell", "/usr/sbin/nologin", u)
 }
 
-// DeleteUser removes the bot's system user.
+// DeleteUser removes the bot's system user; a user that does not exist counts as removed
+// (userdel exit status 6).
 func (s *System) DeleteUser(id string) error {
 	if err := checkID(id); err != nil {
 		return err
 	}
-	return s.run("userdel", UserName(id))
+	err := s.run("userdel", UserName(id))
+	if err != nil && (strings.Contains(err.Error(), "exit status 6") || strings.Contains(strings.ToLower(err.Error()), "does not exist")) {
+		return nil
+	}
+	return err
 }
 
 // Chown recursively gives dir to the bot's user without following symlinks.
@@ -76,8 +81,9 @@ func (s *System) StartUnit(id string) error {
 }
 
 // StopUnit disables and stops the unit. It always attempts the stop, even if
-// disable fails; a disable failure caused by a unit that is not loaded/does
-// not exist is ignored. The first real error is returned.
+// disable fails; a disable or stop failure caused by a unit that is not
+// loaded/does not exist is ignored (a missing unit is stopped). The first real
+// error is returned.
 func (s *System) StopUnit(id string) error {
 	if err := checkID(id); err != nil {
 		return err
@@ -87,10 +93,14 @@ func (s *System) StopUnit(id string) error {
 	if disableErr != nil && isUnitMissing(disableErr) {
 		disableErr = nil
 	}
-	if err := s.run("systemctl", "stop", unit); err != nil && disableErr == nil {
-		return err
+	stopErr := s.run("systemctl", "stop", unit)
+	if stopErr != nil && isUnitMissing(stopErr) {
+		stopErr = nil
 	}
-	return disableErr
+	if disableErr != nil {
+		return disableErr
+	}
+	return stopErr
 }
 
 func isUnitMissing(err error) bool {

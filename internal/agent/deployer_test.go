@@ -583,3 +583,45 @@ func TestPrepareDeployBusyHasNoSideEffects(t *testing.T) {
 	}
 	_ = run // the lock is held until run is called
 }
+
+// goneRunner answers like systemd and shadow-utils do when the unit and user don't exist.
+func goneRunner() *FakeRunner {
+	fr := &FakeRunner{}
+	fr.On("systemctl disable", "", errors.New("exit status 1: Failed to disable unit: Unit file litehost-bot-abcd1234.service does not exist."))
+	fr.On("systemctl stop", "", errors.New("exit status 5: Failed to stop litehost-bot-abcd1234.service: Unit litehost-bot-abcd1234.service not loaded."))
+	fr.On("userdel", "", errors.New("exit status 6: userdel: user 'lh-abcd1234' does not exist"))
+	return fr
+}
+
+func TestDeleteIdempotentWhenNothingExists(t *testing.T) {
+	e := newDep(t, goneRunner(), nil)
+	// No state, no unit, no user, no env, no dirs (e.g. a create whose download failed).
+	if err := e.d.Delete(context.Background(), tid); err != nil {
+		t.Fatalf("delete of a bot that never got installed: %v", err)
+	}
+}
+
+func TestDeleteTwice(t *testing.T) {
+	fr := newRunning()
+	e := newDep(t, fr, nil)
+	create(t, e, true)
+	if err := e.d.Delete(context.Background(), tid); err != nil {
+		t.Fatal(err)
+	}
+	// The first delete removed everything; systemd and userdel now report "missing".
+	fr.Set("systemctl disable", "", errors.New("exit status 1: Unit file litehost-bot-abcd1234.service does not exist."))
+	fr.Set("systemctl stop", "", errors.New("exit status 5: Unit litehost-bot-abcd1234.service not loaded."))
+	fr.Set("userdel", "", errors.New("exit status 6: userdel: user 'lh-abcd1234' does not exist"))
+	if err := e.d.Delete(context.Background(), tid); err != nil {
+		t.Fatalf("second delete: %v", err)
+	}
+}
+
+func TestDeleteKeepsRealErrors(t *testing.T) {
+	fr := goneRunner()
+	fr.Set("userdel", "", errors.New("exit status 8: userdel: user lh-abcd1234 is currently used by process 4242"))
+	e := newDep(t, fr, nil)
+	if err := e.d.Delete(context.Background(), tid); err == nil || !strings.Contains(err.Error(), "currently used") {
+		t.Fatalf("want userdel error, got %v", err)
+	}
+}

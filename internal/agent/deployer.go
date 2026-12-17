@@ -728,7 +728,10 @@ func (d *Deployer) restartIfRunning(id string) error {
 	return d.Sys.RestartUnit(id)
 }
 
-// Delete removes a bot completely; best-effort, returns the first error.
+// Delete removes a bot completely; best-effort, returns the first error. It is idempotent
+// (R17): a missing unit, user, env file or bot dir counts as already removed, so a retry
+// after a partial or timed-out delete, or a delete of a bot whose install never got far,
+// succeeds.
 func (d *Deployer) Delete(ctx context.Context, id string) error {
 	unlock, err := d.begin(id)
 	if err != nil {
