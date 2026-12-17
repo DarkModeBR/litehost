@@ -4,9 +4,11 @@ import (
 	"archive/zip"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -237,8 +239,120 @@ func TestDeployUpdateKeepsData(t *testing.T) {
 		t.Fatalf("prev manifest %v", pm)
 	}
 	m, _ := LoadManifest(e.lay.ManifestPath(tid))
-	if _, ok := m["data.db"]; ok {
-		t.Fatal("data.db must not be in manifest")
+	// Review Focus #3: all three SQLite files are data, never code.
+	for _, n := range []string{"data.db", "data.db-wal", "data.db-shm"} {
+		if _, ok := m[n]; ok {
+			t.Fatalf("%s must not be in manifest", n)
+		}
+		if _, ok := pm[n]; ok {
+			t.Fatalf("%s must not be in prev manifest", n)
+		}
+	}
+}
+
+func TestUpdateKeepsSQLiteSidecarsEvenWhenZipHasThem(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	create(t, e, true)
+	app := e.lay.AppDir(tid)
+	for _, n := range []string{"data.db", "data.db-wal", "data.db-shm"} {
+		os.WriteFile(filepath.Join(app, n), []byte("bot-"+n), 0o644)
+	}
+	zipFiles := []string{"index.js", "package.json", "data.db", "data.db-wal", "data.db-shm"}
+	r, err := e.d.PreviewUpdate(context.Background(), tid, zipFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(r.DataFiles, []string{"data.db", "data.db-shm", "data.db-wal"}) ||
+		!reflect.DeepEqual(r.Conflicts, []string{"data.db", "data.db-shm", "data.db-wal"}) {
+		t.Fatalf("preview %+v", r)
+	}
+	e.zip = mkZip(t, map[string]string{"index.js": "v2", "package.json": "{}",
+		"data.db": "zip", "data.db-wal": "zip", "data.db-shm": "zip"})
+	if err := e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(true), Mode: "update"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"data.db", "data.db-wal", "data.db-shm"} {
+		if rd(t, filepath.Join(app, n)) != "bot-"+n {
+			t.Fatalf("%s overwritten without being chosen", n)
+		}
+	}
+	if err := e.d.Restore(context.Background(), tid); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"data.db", "data.db-wal", "data.db-shm"} {
+		if rd(t, filepath.Join(app, n)) != "bot-"+n {
+			t.Fatalf("%s lost by restore", n)
+		}
+	}
+}
+
+func TestInstallingFlagPersistedDuringInstall(t *testing.T) {
+	fr := newRunning()
+	br := &blockRunner{FakeRunner: fr, started: make(chan struct{}), release: make(chan struct{})}
+	e := newDep(t, fr, br)
+	e.zip = mkZip(t, map[string]string{"index.js": "v1"})
+	done := make(chan error)
+	go func() { done <- e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(true), Mode: "create"}) }()
+	<-br.started
+	// The agent dies mid-install: a restarted agent must not see a stopped, startable bot.
+	st, err := LoadState(e.lay.StatePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.InstallFailed(tid) {
+		t.Fatal("installing flag not persisted")
+	}
+	d2 := &Deployer{Lay: e.lay, Sys: e.d.Sys, State: st}
+	if s := d2.Status(tid); s != protocol.StatusInstallFailed {
+		t.Fatalf("after a crash: %v", s)
+	}
+	if err := d2.Start(context.Background(), tid); err == nil {
+		t.Fatal("a half-installed bot must not start")
+	}
+	close(br.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	st, _ = LoadState(e.lay.StatePath())
+	if st.InstallFailed(tid) {
+		t.Fatal("flag not cleared after a successful install")
+	}
+}
+
+func TestBotDirModes(t *testing.T) {
+	e := newDep(t, newRunning(), nil)
+	var modes []string
+	e.d.chmod = func(p string, m os.FileMode) error {
+		rel, _ := filepath.Rel(e.lay.DataRoot, p)
+		modes = append(modes, fmt.Sprintf("%s %o", filepath.ToSlash(rel), m))
+		return os.Chmod(p, m)
+	}
+	create(t, e, true)
+	for _, w := range []string{"bots/abcd1234 711", "bots/abcd1234/app 700", "bots/abcd1234/home 700", "bots/abcd1234/install.log 600"} {
+		found := false
+		for _, m := range modes {
+			found = found || m == w
+		}
+		if !found {
+			t.Errorf("missing chmod %q in %v", w, modes)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	for p, want := range map[string]os.FileMode{
+		e.lay.BotDir(tid): 0o711, e.lay.AppDir(tid): 0o700, e.lay.HomeDir(tid): 0o700, e.lay.InstallLogPath(tid): 0o600,
+	} {
+		if fi, err := os.Lstat(p); err != nil || fi.Mode().Perm() != want {
+			t.Errorf("%s: %v %v", p, fi.Mode(), err)
+		}
+	}
+	e.zip = mkZip(t, map[string]string{"index.js": "v2", "package.json": "{}"})
+	if err := e.d.Deploy(context.Background(), protocol.DeployReq{Spec: spec(true), Mode: "update"}); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Lstat(e.lay.PrevDir(tid)); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("prev: %v %v", fi.Mode(), err)
 	}
 }
 

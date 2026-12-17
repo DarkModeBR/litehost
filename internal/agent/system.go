@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"litehost/internal/protocol"
 )
@@ -23,8 +24,18 @@ func checkID(id string) error {
 	return nil
 }
 
+// cmdTimeout bounds every command System runs, so a hung systemctl cannot hold a bot's lock
+// (or the hello snapshot) forever (M6).
+const cmdTimeout = 2 * time.Minute
+
+func (s *System) output(name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	defer cancel()
+	return s.R.Run(ctx, name, args...)
+}
+
 func (s *System) run(name string, args ...string) error {
-	_, err := s.R.Run(context.Background(), name, args...)
+	_, err := s.output(name, args...)
 	return err
 }
 
@@ -126,7 +137,7 @@ func (s *System) UnitStatus(id string) (protocol.BotStatus, error) {
 	if err := checkID(id); err != nil {
 		return "", err
 	}
-	out, err := s.R.Run(context.Background(), "systemctl", "show",
+	out, err := s.output("systemctl", "show",
 		"-p", "ActiveState", "-p", "SubState", "--value", s.Lay.UnitName(id))
 	if err != nil {
 		return "", err
@@ -156,7 +167,7 @@ func (s *System) UnitStatuses(ids []string) (map[string]protocol.BotStatus, erro
 		byUnit[u] = id
 		args = append(args, u)
 	}
-	raw, err := s.R.Run(context.Background(), "systemctl", args...)
+	raw, err := s.output("systemctl", args...)
 	if err != nil {
 		return nil, err
 	}

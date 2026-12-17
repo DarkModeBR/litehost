@@ -45,7 +45,8 @@ type Deployer struct {
 	// status. Lock order: emitMu, then mu (never the reverse); mu is never held while emitting.
 	emitMu sync.Mutex
 
-	backup func(appDir, prevDir string) error // test hook; defaults to Backup
+	backup func(appDir, prevDir string) error        // test hook; defaults to Backup
+	chmod  func(path string, mode os.FileMode) error // test hook; defaults to os.Chmod
 }
 
 // initLocked creates the maps; called with d.mu held.
@@ -363,11 +364,11 @@ func (d *Deployer) create(ctx context.Context, req protocol.DeployReq) error {
 		if err := d.Sys.EnsureUser(id); err != nil {
 			return err
 		}
-		if err := os.MkdirAll(d.Lay.BotDir(id), 0o755); err != nil {
+		if err := os.MkdirAll(d.Lay.BotDir(id), 0o711); err != nil {
 			return err
 		}
 		for _, p := range []string{d.Lay.AppDir(id), d.Lay.HomeDir(id)} {
-			if err := os.MkdirAll(p, 0o755); err != nil {
+			if err := os.MkdirAll(p, 0o700); err != nil {
 				return err
 			}
 		}
@@ -530,10 +531,40 @@ func (d *Deployer) hashWritten(id string, written []string) (Manifest, error) {
 	return m, nil
 }
 
+// setMode chmods path (through the test hook when set).
+func (d *Deployer) setMode(path string, mode os.FileMode) error {
+	if d.chmod != nil {
+		return d.chmod(path, mode)
+	}
+	return os.Chmod(path, mode)
+}
+
+// lockDown gives a bot's tree its modes (M3): the bot dir only traversable (0711), app/ and
+// home/ private to the bot's user (0700, after the chown), so no other bot or local user can
+// read its code, data or tokens. Root and the bot's user can still traverse to app/ and home/,
+// which is all the bot unit and the install unit need. Every path is a direct child of the
+// root-owned bot dir, which the bot cannot write, so none of them can be a planted link (R6).
+func (d *Deployer) lockDown(id string) error {
+	if err := d.setMode(d.Lay.BotDir(id), 0o711); err != nil {
+		return err
+	}
+	for _, p := range []string{d.Lay.AppDir(id), d.Lay.HomeDir(id)} {
+		if err := d.setMode(p, 0o700); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // installAndStart is the shared tail: chown, install deps, start if enabled.
 func (d *Deployer) installAndStart(ctx context.Context, spec protocol.BotSpec) error {
 	id := spec.ID
 	d.setInstalling(id, true)
+	// Persisted until the install succeeds (M2): if the agent dies mid-install, the restarted
+	// agent reports install_failed instead of a stopped bot that "Ligar" would start half-installed.
+	if err := d.State.SetInstallFailed(id, true); err != nil {
+		return d.failInstall(id, err)
+	}
 	d.emitStatus(id, protocol.StatusInstalling)
 	err := func() error {
 		if err := d.Sys.Chown(id, d.Lay.AppDir(id)); err != nil {
@@ -542,15 +573,21 @@ func (d *Deployer) installAndStart(ctx context.Context, spec protocol.BotSpec) e
 		if err := d.Sys.Chown(id, d.Lay.HomeDir(id)); err != nil {
 			return err
 		}
+		if err := d.lockDown(id); err != nil {
+			return err
+		}
 		argv, err := InstallArgv(spec, d.Lay)
 		if err != nil {
 			return err
 		}
-		logf, err := os.OpenFile(d.Lay.InstallLogPath(id), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+		logf, err := os.OpenFile(d.Lay.InstallLogPath(id), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 		if err != nil {
 			return err
 		}
 		defer logf.Close()
+		if err := d.setMode(d.Lay.InstallLogPath(id), 0o600); err != nil { // an older log may be 0644
+			return err
+		}
 		err = d.Sys.R.Stream(ctx, func(line string) {
 			fmt.Fprintln(logf, line)
 			d.emit(protocol.TypeLog, protocol.LogLine{BotID: id, Source: "install", Line: line, Time: time.Now().UnixMilli()})

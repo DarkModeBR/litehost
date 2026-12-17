@@ -217,3 +217,42 @@ func contains(s []string, v string) bool {
 	}
 	return false
 }
+
+func TestInstallArgvHardened(t *testing.T) {
+	argv, err := InstallArgv(protocol.BotSpec{ID: testID, Language: protocol.LangNode}, DefaultLayout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(argv, "\x00")
+	for _, w := range []string{
+		"NoNewPrivileges=yes", "PrivateTmp=yes", "ProtectSystem=strict", "ProtectHome=yes",
+		"ReadWritePaths=/var/lib/litehost/bots/abcd1234/app /var/lib/litehost/bots/abcd1234/home",
+	} {
+		if !strings.Contains(joined, "-p\x00"+w+"\x00") {
+			t.Errorf("missing -p %q in %q", w, argv)
+		}
+	}
+	if argv[len(argv)-4] != "--" {
+		t.Fatalf("properties must come before --: %v", argv)
+	}
+}
+
+func TestSystemCommandsHaveDeadline(t *testing.T) {
+	f := (&FakeRunner{}).On("systemctl show -p Id", "", nil).On("systemctl show", "active\nrunning\n", nil)
+	s := newSys(f)
+	_ = s.EnsureUser(testID)
+	_ = s.DeleteUser(testID)
+	_ = s.Chown(testID, "/x")
+	_ = s.DaemonReload()
+	_ = s.StartUnit(testID)
+	_ = s.StopUnit(testID)
+	_ = s.RestartUnit(testID)
+	_, _ = s.UnitStatus(testID)
+	_, _ = s.UnitStatuses([]string{testID})
+	if len(f.Calls) < 10 {
+		t.Fatalf("calls %v", f.Calls)
+	}
+	if len(f.Unbounded) != 0 {
+		t.Fatalf("commands without a timeout (a hung systemctl would hold the bot's lock forever): %v", f.Unbounded)
+	}
+}

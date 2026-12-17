@@ -21,6 +21,16 @@ type FakeRunner struct {
 	mu    sync.Mutex
 	Calls []string
 	Rules []fakeRule
+	// Unbounded records the calls made with a context that has no deadline.
+	Unbounded []string
+}
+
+func (f *FakeRunner) noteDeadline(ctx context.Context, name string, args []string) {
+	if _, ok := ctx.Deadline(); !ok {
+		f.mu.Lock()
+		f.Unbounded = append(f.Unbounded, strings.Join(append([]string{name}, args...), " "))
+		f.mu.Unlock()
+	}
 }
 
 // On scripts output and error for commands starting with prefix.
@@ -49,6 +59,7 @@ func (f *FakeRunner) record(name string, args []string) (string, fakeRule) {
 }
 
 func (f *FakeRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	f.noteDeadline(ctx, name, args)
 	_, r := f.record(name, args)
 	return []byte(r.Out), r.Err
 }

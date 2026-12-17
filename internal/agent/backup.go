@@ -25,7 +25,7 @@ func Backup(appDir, prevDir string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, 0o755); err != nil {
+	if err := os.Chmod(tmp, 0o700); err != nil { // root-only: the bots never read prev/ (M3)
 		os.RemoveAll(tmp)
 		return err
 	}
