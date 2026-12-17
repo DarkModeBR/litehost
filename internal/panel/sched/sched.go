@@ -1,10 +1,17 @@
 // Package sched picks the machine a new bot runs on.
 package sched
 
-import "errors"
+import (
+	"errors"
+
+	"litehost/internal/panel/store"
+)
 
 // SystemReserveMB is the RAM kept free on every node for the OS and the agent.
 const SystemReserveMB = 150
+
+// LocalExtraReserveMB is also kept free on the node that runs the panel.
+const LocalExtraReserveMB = 100
 
 // NodeLoad is a node as seen by the scheduler.
 // ExtraReserveMB is additional RAM kept free (100 for the node that also runs the panel).
@@ -39,4 +46,27 @@ func PickNode(nodes []NodeLoad, wantMB int) (id string, fits bool, err error) {
 		return "", false, ErrNoNodesOnline
 	}
 	return nodes[best].ID, nodes[best].Free() >= wantMB, nil
+}
+
+// Loads is every node's load: the RAM its bots reserve and, for the panel's own node, the
+// extra reserve. online reports whether a node is connected.
+func Loads(nodes []store.Node, bots []store.Bot, online func(nodeID string) bool) []NodeLoad {
+	reserved := map[string]int{}
+	for _, b := range bots {
+		reserved[b.NodeID] += b.MemoryMB
+	}
+	out := make([]NodeLoad, 0, len(nodes))
+	for _, n := range nodes {
+		out = append(out, LoadOf(n, reserved[n.ID], online(n.ID)))
+	}
+	return out
+}
+
+// LoadOf is node n's load given the RAM its bots reserve.
+func LoadOf(n store.Node, reservedMB int, online bool) NodeLoad {
+	l := NodeLoad{ID: n.ID, Online: online, TotalMB: n.TotalMB, ReservedMB: reservedMB}
+	if n.IsLocal {
+		l.ExtraReserveMB = LocalExtraReserveMB
+	}
+	return l
 }

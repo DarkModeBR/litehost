@@ -38,22 +38,23 @@ func (e Envelope) Decode(v any) error {
 
 // panel → agent requests
 const (
-	TypeDeploy        = "bot.deploy"
-	TypePreviewUpdate = "bot.previewUpdate"
-	TypeStart         = "bot.start"
-	TypeStop          = "bot.stop"
-	TypeRestart       = "bot.restart"
-	TypeDelete        = "bot.delete"
-	TypeRestore       = "bot.restore"
-	TypeSetEnv        = "bot.setEnv"
-	TypeSetConfig     = "bot.setConfig"
-	TypeLogsSub       = "logs.subscribe"
-	TypeLogsUnsub     = "logs.unsubscribe"
-	TypeMetricsSub    = "metrics.subscribe"
-	TypeMetricsUnsub  = "metrics.unsubscribe"
-	TypeTunnelOpen    = "tunnel.open"
-	TypeBackupDelete  = "backup.delete"
-	TypeBackupConfirm = "backup.confirm"
+	TypeDeploy         = "bot.deploy"
+	TypePreviewUpdate  = "bot.previewUpdate"
+	TypeStart          = "bot.start"
+	TypeStop           = "bot.stop"
+	TypeRestart        = "bot.restart"
+	TypeDelete         = "bot.delete"
+	TypeRestore        = "bot.restore"
+	TypeSetEnv         = "bot.setEnv"
+	TypeSetConfig      = "bot.setConfig"
+	TypeLogsSub        = "logs.subscribe"
+	TypeLogsUnsub      = "logs.unsubscribe"
+	TypeMetricsSub     = "metrics.subscribe"
+	TypeMetricsUnsub   = "metrics.unsubscribe"
+	TypeTunnelOpen     = "tunnel.open"
+	TypeBackupDelete   = "backup.delete"
+	TypeBackupConfirm  = "backup.confirm"
+	TypeRestoreConfirm = "restore.confirm"
 )
 
 // agent → panel
@@ -70,7 +71,7 @@ func IsAgentCommand(typ string) bool {
 	switch typ {
 	case TypeDeploy, TypePreviewUpdate, TypeStart, TypeStop, TypeRestart, TypeDelete,
 		TypeRestore, TypeSetEnv, TypeSetConfig, TypeLogsSub, TypeLogsUnsub,
-		TypeMetricsSub, TypeMetricsUnsub, TypeTunnelOpen, TypeBackupDelete, TypeBackupConfirm:
+		TypeMetricsSub, TypeMetricsUnsub, TypeTunnelOpen, TypeBackupDelete, TypeBackupConfirm, TypeRestoreConfirm:
 		return true
 	}
 	return false
@@ -179,6 +180,15 @@ type BackupConfirmReq struct {
 	BotID    string `json:"botId"`
 	BackupID string `json:"backupId"`
 	Size     int64  `json:"size"`
+}
+
+// RestoreConfirmReq asks for the outcome of the restore tunnel TunnelID of BotID (a piped
+// tunnel cannot carry it back). The agent waits (up to 10 min) until that restore has
+// swapped the bot's files in and handed off to install/start, replying {}; or replies with
+// the restore's failure reason.
+type RestoreConfirmReq struct {
+	BotID    string `json:"botId"`
+	TunnelID string `json:"tunnelId"`
 }
 
 type BotRef struct {

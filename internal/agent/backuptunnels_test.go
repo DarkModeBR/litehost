@@ -185,3 +185,94 @@ func TestServeBackupsRemovesLeftovers(t *testing.T) {
 		t.Fatalf("files = %v", files)
 	}
 }
+
+// openKindID is openKind that also returns the tunnel's id.
+func openKindID(t *testing.T, pc *websocket.Conn, tuns chan dialedTunnel, cmdID, kind string, args any) (*websocket.Conn, string) {
+	t.Helper()
+	req := protocol.TunnelOpenReq{TunnelID: protocol.NewTunnelID(), Kind: kind, BotID: tid}
+	if args != nil {
+		req.Args, _ = json.Marshal(args)
+	}
+	b, _ := json.Marshal(req)
+	sendCmd(t, pc, cmdID, protocol.TypeTunnelOpen, string(b))
+	for {
+		e := readEnv(t, pc)
+		if e.Type != protocol.TypeReply {
+			continue
+		}
+		if e.ID != cmdID || e.Error != "" {
+			t.Fatalf("tunnel.open reply: %+v", e)
+		}
+		break
+	}
+	return nextTunnel(t, tuns).conn, req.TunnelID
+}
+
+func TestRestoreConfirmReportsFailure(t *testing.T) {
+	srv, conns, tuns := tunnelPanel(t)
+	e := newDep(t, newRunning(), nil)
+	create(t, e, true)
+	writeApp(t, e, map[string]string{"data.json": "before"})
+	startTunnelClient(t, srv.URL, func(c *Client) {
+		c.ServeBackups(e.d, newStore(t))
+		c.restores.arrive = 300 * time.Millisecond
+	})
+	pc := nextConn(t, conns)
+	readEnv(t, pc) // hello
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	p := filepath.Join(e.lay.AppDir(tid), "data.json")
+
+	ar := openKind(t, pc, tuns, "1", protocol.TunnelArchive, nil)
+	zipBytes, err := io.ReadAll(tunnel.NewReader(ctx, ar))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A restore that fails (the zip is not a zip): the piped tunnel closed normally on the
+	// panel's side, so only restore.confirm can tell; it carries the reason.
+	writeApp(t, e, map[string]string{"data.json": "after"})
+	rs, id := openKindID(t, pc, tuns, "2", protocol.TunnelRestore, protocol.RestoreArgs{})
+	if _, err := tunnel.NewWriter(ctx, rs).Write([]byte("isto não é um zip")); err != nil {
+		t.Fatal(err)
+	}
+	tunnel.CloseOK(rs)
+	r := call(t, pc, "3", protocol.TypeRestoreConfirm, protocol.RestoreConfirmReq{BotID: tid, TunnelID: id})
+	if r.Error == "" {
+		t.Fatal("failed restore confirmed")
+	}
+	if b, _ := os.ReadFile(p); string(b) != "after" {
+		t.Fatalf("failed restore changed the bot: %q", b)
+	}
+	// Asking again gives the same answer (the result is kept).
+	if r2 := call(t, pc, "4", protocol.TypeRestoreConfirm, protocol.RestoreConfirmReq{BotID: tid, TunnelID: id}); r2.Error != r.Error {
+		t.Fatalf("second confirm: %q vs %q", r2.Error, r.Error)
+	}
+
+	// A good restore: confirm answers {} once the files are in place.
+	rs, id = openKindID(t, pc, tuns, "5", protocol.TunnelRestore, protocol.RestoreArgs{})
+	if _, err := tunnel.NewWriter(ctx, rs).Write(zipBytes); err != nil {
+		t.Fatal(err)
+	}
+	tunnel.CloseOK(rs)
+	if r := call(t, pc, "6", protocol.TypeRestoreConfirm, protocol.RestoreConfirmReq{BotID: tid, TunnelID: id}); r.Error != "" {
+		t.Fatalf("confirm: %q", r.Error)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "before" {
+		t.Fatalf("confirmed before the swap: %q", b)
+	}
+
+	// A confirm for a restore that never arrived, or for another bot, fails.
+	r = call(t, pc, "7", protocol.TypeRestoreConfirm, protocol.RestoreConfirmReq{BotID: tid, TunnelID: protocol.NewTunnelID()})
+	if r.Error != "A restauração não chegou a esta máquina." {
+		t.Fatalf("never arrived: %q", r.Error)
+	}
+	r = call(t, pc, "8", protocol.TypeRestoreConfirm, protocol.RestoreConfirmReq{BotID: "zzzz9999", TunnelID: id})
+	if r.Error != "A restauração não chegou a esta máquina." {
+		t.Fatalf("other bot: %q", r.Error)
+	}
+	r = call(t, pc, "9", protocol.TypeRestoreConfirm, protocol.RestoreConfirmReq{BotID: "../x", TunnelID: id})
+	if r.Error != "requisição inválida" {
+		t.Fatalf("invalid bot id: %q", r.Error)
+	}
+}

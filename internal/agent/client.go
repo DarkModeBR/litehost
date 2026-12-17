@@ -96,6 +96,8 @@ type Client struct {
 	tunMu   sync.Mutex
 	tunnels map[string]TunnelHandler // kind → handler (HandleTunnel)
 	tunSem  chan struct{}            // bounds concurrent tunnels
+
+	restores restoreTracker // outcomes of restore tunnels, for restore.confirm
 }
 
 // baseURL validates PanelURL (https only; plain http only for loopback) and returns it without a trailing slash.
@@ -453,6 +455,8 @@ func (c *Client) handle(s *session, env protocol.Envelope) (any, error) {
 		return c.openTunnel(env)
 	case protocol.TypeBackupDelete, protocol.TypeBackupConfirm:
 		return c.handleBackupCmd(s.ctx, env)
+	case protocol.TypeRestoreConfirm:
+		return c.handleRestoreConfirm(s.ctx, env)
 	}
 	ctx := s.ctx
 	ops := c.Ops

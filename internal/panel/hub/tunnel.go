@@ -32,6 +32,12 @@ type pendingTunnel struct {
 // does not dial within 15 s it returns ErrTimeout (ErrNodeOffline if the node is offline,
 // or the agent's error if it refused the request).
 func (h *Hub) OpenTunnel(ctx context.Context, nodeID string, req protocol.TunnelOpenReq) (*websocket.Conn, error) {
+	c, _, err := h.OpenTunnelID(ctx, nodeID, req)
+	return c, err
+}
+
+// OpenTunnelID is OpenTunnel that also returns the tunnel's id (a restore is confirmed by it).
+func (h *Hub) OpenTunnelID(ctx context.Context, nodeID string, req protocol.TunnelOpenReq) (*websocket.Conn, string, error) {
 	req.TunnelID = protocol.NewTunnelID()
 	p := &pendingTunnel{nodeID: nodeID, ch: make(chan *websocket.Conn, 1)}
 	h.mu.Lock()
@@ -43,17 +49,17 @@ func (h *Hub) OpenTunnel(ctx context.Context, nodeID string, req protocol.Tunnel
 	// Pending before the request: the agent may dial before its reply arrives.
 	if err := h.Call(tctx, nodeID, protocol.TypeTunnelOpen, req, nil); err != nil {
 		h.abandonTunnel(req.TunnelID, p)
-		return nil, err
+		return nil, "", err
 	}
 	select {
 	case c := <-p.ch:
 		if c == nil {
-			return nil, errTunnelAccept
+			return nil, "", errTunnelAccept
 		}
-		return c, nil
+		return c, req.TunnelID, nil
 	case <-tctx.Done():
 		h.abandonTunnel(req.TunnelID, p)
-		return nil, ctxErr(tctx)
+		return nil, "", ctxErr(tctx)
 	}
 }
 

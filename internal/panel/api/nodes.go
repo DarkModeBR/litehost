@@ -18,9 +18,6 @@ import (
 	"litehost/internal/protocol"
 )
 
-// localExtraReserveMB is kept free on the node that also runs the panel.
-const localExtraReserveMB = 100
-
 type nodeView struct {
 	ID           string            `json:"id"`
 	Name         string            `json:"name"`
@@ -39,6 +36,7 @@ type nodeView struct {
 	LastSeen     *time.Time        `json:"lastSeen,omitempty"`
 	Online       bool              `json:"online"`
 	ReservedMB   int               `json:"reservedMb"`
+	FreeMB       int               `json:"freeMb"` // RAM still free for bots (same rule as placing a bot)
 	BotCount     int               `json:"botCount"`
 	Metrics      *protocol.Metrics `json:"metrics,omitempty"`
 }
@@ -57,6 +55,7 @@ func (s *server) viewNode(n store.Node, reserved, count map[string]int) nodeView
 	v := nodeView{ID: n.ID, Name: n.Name, Hostname: n.Hostname, AgentVersion: n.AgentVersion, IsLocal: n.IsLocal,
 		TotalMB: n.TotalMB, SwapMB: n.SwapMB, CPUs: n.CPUs, IP: n.IP, Description: n.Description, Icon: n.Icon, Color: n.Color, Account: n.Account, CreatedAt: n.CreatedAt,
 		Online: s.hub.Online(n.ID), ReservedMB: reserved[n.ID], BotCount: count[n.ID]}
+	v.FreeMB = sched.LoadOf(n, reserved[n.ID], v.Online).Free()
 	if !n.LastSeen.IsZero() {
 		ls := n.LastSeen
 		v.LastSeen = &ls
@@ -235,16 +234,9 @@ func (s *server) nodeLoads() ([]sched.NodeLoad, map[string]store.Node, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	reserved, _ := usage(bots)
 	byID := make(map[string]store.Node, len(nodes))
-	loads := make([]sched.NodeLoad, 0, len(nodes))
 	for _, n := range nodes {
 		byID[n.ID] = n
-		l := sched.NodeLoad{ID: n.ID, Online: s.hub.Online(n.ID), TotalMB: n.TotalMB, ReservedMB: reserved[n.ID]}
-		if n.IsLocal {
-			l.ExtraReserveMB = localExtraReserveMB
-		}
-		loads = append(loads, l)
 	}
-	return loads, byID, nil
+	return sched.Loads(nodes, bots, s.hub.Online), byID, nil
 }

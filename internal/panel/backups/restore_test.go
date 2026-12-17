@@ -1,0 +1,268 @@
+package backups
+
+import (
+	"bytes"
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"litehost/internal/panel/hub"
+	"litehost/internal/panel/store"
+	"litehost/internal/protocol"
+	"litehost/internal/tunnel"
+)
+
+const (
+	srcBackup = "00000000000000b1"
+	verOld    = "00000000000000a1"
+	verNew    = "00000000000000a2"
+)
+
+// okBackupOf records a successful backup of the bot made at version vid and held by nodeID.
+func (e *env) okBackupOf(id, botID, nodeID, kind, vid string, size int64) {
+	e.t.Helper()
+	if err := e.st.CreateBackup(store.Backup{ID: id, BotID: botID, NodeID: nodeID, Kind: kind, VersionID: vid,
+		CreatedAt: time.Now().Add(-time.Hour)}); err != nil {
+		e.t.Fatal(err)
+	}
+	if err := e.st.FinishBackup(id, size, ""); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// failArchive makes an archive handler that fails with reason.
+func failArchive(reason string) func(c *websocket.Conn) {
+	return func(c *websocket.Conn) { _ = tunnel.CloseErr(c, reason) }
+}
+
+func (e *env) versions(botID string, ids ...string) {
+	e.t.Helper()
+	for _, id := range ids {
+		if _, err := e.st.AddVersion(store.Version{ID: id, BotID: botID, Size: 1, FileCount: 1}); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+}
+
+// jobEvents returns the bot.job events of job, in order.
+func (ev *events) of(job string) []hub.Event {
+	ev.mu.Lock()
+	defer ev.mu.Unlock()
+	var out []hub.Event
+	for _, x := range ev.evs {
+		if x.Type == "bot.job" && x.Job == job {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+func lastPhase(evs []hub.Event) (string, string) {
+	if len(evs) == 0 {
+		return "", ""
+	}
+	return evs[len(evs)-1].Phase, evs[len(evs)-1].Message
+}
+
+func TestRestoreSameNodeTakesSafetyBackupFirst(t *testing.T) {
+	e := newEnv(t)
+	src, hold := e.machine("origem", "c1"), e.machine("guarda", "c2")
+	b := e.bot("abcd1234", src.node.ID)
+	if err := e.st.SetEnv(b.ID, map[string]string{"TOKEN": "x"}); err != nil {
+		t.Fatal(err)
+	}
+	e.versions(b.ID, verOld, verNew)
+	zip := randBytes(t, 256<<10)
+	e.okBackupOf(srcBackup, b.ID, hold.node.ID, store.BackupManual, verOld, int64(len(zip)))
+	fs := e.agent(src, 50)
+	fs.archive = sendArchive([]byte("estado atual"))
+	fh := e.agent(hold, 50)
+	fh.setStored(srcBackup, zip)
+	ev := e.captureEvents()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := e.svc.Restore(ctx, b.ID, srcBackup, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// The safety backup (archive of the current state) came before the restore tunnel.
+	if got := fs.tunnels(); len(got) != 2 || got[0] != protocol.TunnelArchive || got[1] != protocol.TunnelRestore {
+		t.Fatalf("tunnels on the bot's machine: %v", got)
+	}
+	list, _ := e.st.ListBackups(b.ID)
+	var safety []store.Backup
+	for _, x := range list {
+		if x.Kind == store.BackupSafety {
+			safety = append(safety, x)
+		}
+	}
+	if len(safety) != 1 || safety[0].Status != store.BackupOK || safety[0].NodeID != hold.node.ID {
+		t.Fatalf("safety backup: %+v", safety)
+	}
+	if _, _, stored := fh.snapshot(); string(stored[safety[0].ID]) != "estado atual" || !bytes.Equal(stored[srcBackup], zip) {
+		t.Fatal("holder copies wrong")
+	}
+	// The backup's bytes reached the bot's machine, restoring in place with the panel's env.
+	data, args, confirms := fs.restores()
+	if len(data) != 1 || len(confirms) != 1 {
+		t.Fatalf("restores %d confirms %d", len(data), len(confirms))
+	}
+	tid := confirms[0].TunnelID
+	if confirms[0].BotID != b.ID || !bytes.Equal(data[tid], zip) {
+		t.Fatalf("confirm %+v, %d bytes", confirms[0], len(data[tid]))
+	}
+	a := args[tid]
+	if a.Create || a.Spec == nil || a.Spec.ID != b.ID || a.Spec.MemoryMB != b.MemoryMB || a.Env["TOKEN"] != "x" {
+		t.Fatalf("args %+v", a)
+	}
+	// Nothing stopped, started or deleted from the panel: the agent's restore does that itself.
+	if cmds := fs.commands(); len(cmds) != 0 {
+		t.Fatalf("commands %v", cmds)
+	}
+	if got, _ := e.st.GetBot(b.ID); got.NodeID != src.node.ID {
+		t.Fatalf("node changed: %+v", got)
+	}
+	if v, err := e.st.CurrentVersion(b.ID); err != nil || v.ID != verOld {
+		t.Fatalf("current version %v %+v", err, v)
+	}
+	if e.svc.Jobs.Busy(b.ID) || e.svc.isProtected(srcBackup) {
+		t.Fatal("lock or protection leaked")
+	}
+	if phase, _ := lastPhase(ev.of("restore")); phase != "done" {
+		t.Fatalf("restore events: %+v", ev.of("restore"))
+	}
+	if len(ev.of("backup")) != 0 {
+		t.Fatalf("the safety backup reported as its own job: %+v", ev.of("backup"))
+	}
+	var sawSafety bool
+	for _, x := range ev.of("restore") {
+		sawSafety = sawSafety || strings.HasPrefix(x.Message, "Backup de segurança: ")
+	}
+	if !sawSafety {
+		t.Fatal("no safety backup progress under the restore job")
+	}
+}
+
+func TestRestoreElsewhereWhenNodeOffline(t *testing.T) {
+	e := newEnv(t)
+	e.h.SetJobs(e.svc.Jobs)
+	dead, hold, tgt := e.machine("morta", "c1"), e.machine("guarda", "c2"), e.machine("nova", "c3")
+	b := e.bot("abcd1234", dead.node.ID)
+	if err := e.st.SetEnv(b.ID, map[string]string{"TOKEN": "x"}); err != nil {
+		t.Fatal(err)
+	}
+	e.versions(b.ID, verOld, verNew)
+	zip := randBytes(t, 128<<10)
+	e.okBackupOf(srcBackup, b.ID, hold.node.ID, store.BackupAuto, verOld, int64(len(zip)))
+	fh := e.agent(hold, 50)
+	fh.setStored(srcBackup, zip)
+	ft := e.agent(tgt, 50)
+	ev := e.captureEvents()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := e.svc.Restore(ctx, b.ID, srcBackup, tgt.node.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := e.st.GetBot(b.ID)
+	if got.NodeID != tgt.node.ID || got.Status != protocol.StatusInstalling {
+		t.Fatalf("bot %+v", got)
+	}
+	data, args, confirms := ft.restores()
+	if len(confirms) != 1 || !bytes.Equal(data[confirms[0].TunnelID], zip) {
+		t.Fatalf("restore on the new machine: %d confirms", len(confirms))
+	}
+	a := args[confirms[0].TunnelID]
+	if !a.Create || a.Spec == nil || *a.Spec != (protocol.BotSpec{ID: b.ID, Name: b.Name, Language: b.Language, Entry: b.Entry, MemoryMB: b.MemoryMB, Enabled: true}) || a.Env["TOKEN"] != "x" {
+		t.Fatalf("args %+v", a)
+	}
+	if cmds := ft.commands(); len(cmds) != 0 {
+		t.Fatalf("commands on the new machine: %v", cmds)
+	}
+	list, _ := e.st.ListBackups(b.ID)
+	if len(list) != 1 { // no safety backup: the bot's machine is offline
+		t.Fatalf("backups %+v", list)
+	}
+	if v, _ := e.st.CurrentVersion(b.ID); v.ID != verOld {
+		t.Fatalf("current version %+v", v)
+	}
+	if e.svc.Jobs.Busy(b.ID) || e.svc.isProtected(srcBackup) {
+		t.Fatal("lock or protection leaked")
+	}
+	if phase, _ := lastPhase(ev.of("restore")); phase != "done" {
+		t.Fatalf("events %+v", ev.of("restore"))
+	}
+
+	// The dead machine comes back with the old copy: the panel removes it there.
+	fd := e.agent(dead, 50, protocol.BotState{ID: b.ID, Status: protocol.StatusRunning})
+	waitFor(t, "orphan removed", func() bool { return len(fd.commands()) == 1 })
+	if cmds := fd.commands(); cmds[0] != protocol.TypeDelete+":"+b.ID {
+		t.Fatalf("commands on the old machine: %v", cmds)
+	}
+	if got, _ := e.st.GetBot(b.ID); got.NodeID != tgt.node.ID {
+		t.Fatalf("bot %+v", got)
+	}
+}
+
+func TestRestoreElsewhereRemovesOldCopyWhenOnline(t *testing.T) {
+	e := newEnv(t)
+	src, hold, tgt := e.machine("origem", "c1"), e.machine("guarda", "c2"), e.machine("nova", "c3")
+	b := e.bot("abcd1234", src.node.ID)
+	zip := randBytes(t, 64<<10)
+	e.okBackupOf(srcBackup, b.ID, hold.node.ID, store.BackupAuto, "", int64(len(zip)))
+	fs := e.agent(src, 50)
+	fs.archive = sendArchive([]byte("estado atual"))
+	fh := e.agent(hold, 50)
+	fh.setStored(srcBackup, zip)
+	ft := e.agent(tgt, 50)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := e.svc.Restore(ctx, b.ID, srcBackup, tgt.node.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := e.st.GetBot(b.ID); got.NodeID != tgt.node.ID {
+		t.Fatalf("bot %+v", got)
+	}
+	// Safety backup of the current state first, then stopped (two copies never run at once),
+	// then removed once the new machine took over.
+	if got := fs.tunnels(); len(got) != 1 || got[0] != protocol.TunnelArchive {
+		t.Fatalf("tunnels on the old machine: %v", got)
+	}
+	if cmds := fs.commands(); strings.Join(cmds, ",") != "bot.stop:abcd1234,bot.delete:abcd1234" {
+		t.Fatalf("commands on the old machine: %v", cmds)
+	}
+	if _, _, confirms := ft.restores(); len(confirms) != 1 {
+		t.Fatal("no restore on the new machine")
+	}
+}
+
+func TestRestoreSafetyBackupFailureAborts(t *testing.T) {
+	e := newEnv(t)
+	src, hold := e.machine("origem", "c1"), e.machine("guarda", "c2")
+	b := e.bot("abcd1234", src.node.ID)
+	e.okBackupOf(srcBackup, b.ID, hold.node.ID, store.BackupManual, "", 10)
+	fs := e.agent(src, 50)
+	fs.archive = failArchive("Espaço em disco insuficiente para copiar o banco data.db.")
+	fh := e.agent(hold, 50)
+	fh.setStored(srcBackup, []byte("0123456789"))
+	ev := e.captureEvents()
+
+	err := e.svc.Restore(context.Background(), b.ID, srcBackup, "")
+	if err == nil || !strings.Contains(err.Error(), "backup de segurança") || !strings.Contains(err.Error(), "Espaço em disco insuficiente") {
+		t.Fatalf("%v", err)
+	}
+	if got := fs.tunnels(); len(got) != 1 || got[0] != protocol.TunnelArchive {
+		t.Fatalf("restore went on: %v", got)
+	}
+	if phase, msg := lastPhase(ev.of("restore")); phase != "failed" || msg != err.Error() {
+		t.Fatalf("%q %q", phase, msg)
+	}
+	if e.svc.Jobs.Busy(b.ID) || e.svc.isProtected(srcBackup) {
+		t.Fatal("lock or protection leaked")
+	}
+}

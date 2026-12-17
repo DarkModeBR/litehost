@@ -64,6 +64,13 @@ func (d *Deployer) renameFn() func(oldpath, newpath string) error {
 // file as code. The previous-version point (prev/) belonged to the replaced app and is
 // removed.
 func (d *Deployer) RestoreFrom(ctx context.Context, botID, zipPath string, a RestoreArgs) error {
+	return d.restoreFrom(ctx, botID, zipPath, a, nil)
+}
+
+// restoreFrom is RestoreFrom calling handoff (when non-nil) once the new files are in place
+// and the bot's config is written, right before the install and start: the point from which
+// the restore can no longer be undone and a failure is a failed install.
+func (d *Deployer) restoreFrom(ctx context.Context, botID, zipPath string, a RestoreArgs, handoff func()) error {
 	unlock, err := d.begin(botID)
 	if err != nil {
 		return err
@@ -212,6 +219,9 @@ func (d *Deployer) RestoreFrom(ctx context.Context, botID, zipPath string, a Res
 	}()
 	if err != nil {
 		return d.failInstall(botID, err)
+	}
+	if handoff != nil {
+		handoff()
 	}
 	return d.installAndStart(ctx, spec)
 }

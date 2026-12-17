@@ -1,8 +1,11 @@
 package api
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -10,6 +13,7 @@ import (
 
 	"litehost/internal/panel/backups"
 	"litehost/internal/panel/store"
+	"litehost/internal/protocol"
 )
 
 const (
@@ -117,8 +121,13 @@ func backupError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, backups.ErrNotFound), errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, backups.ErrNotFound.Error())
-	case errors.Is(err, backups.ErrRunning), errors.Is(err, backups.ErrNotReady), errors.Is(err, backups.ErrInUse):
+	case errors.Is(err, backups.ErrRunning), errors.Is(err, backups.ErrNotReady), errors.Is(err, backups.ErrInUse),
+		errors.Is(err, backups.ErrNoRAM):
 		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, backups.ErrNodeNotFound), errors.Is(err, backups.ErrSameNode):
+		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, backups.ErrTargetOffline), errors.Is(err, backups.ErrBotNodeDown), errors.Is(err, backups.ErrSourceOffline):
+		writeError(w, http.StatusServiceUnavailable, err.Error())
 	default:
 		callError(w, r, err)
 	}
@@ -228,4 +237,94 @@ func (s *server) deleteBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "pending": pending})
+}
+
+// restoreBot is POST /api/bots/{id}/restore. With {"backupId","nodeId"} it restores one of
+// the bot's backups on nodeId ("" = the bot's machine) in the background: 202, progress as
+// bot.job events (job "restore"). Without a body it is the older "restaurar versão anterior"
+// (the code the agent kept before the last update).
+func (s *server) restoreBot(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeError(w, http.StatusRequestEntityTooLarge, "Requisição grande demais.")
+		} else {
+			writeError(w, http.StatusBadRequest, msgBadRequest)
+		}
+		return
+	}
+	var body struct {
+		BackupID string `json:"backupId"`
+		NodeID   string `json:"nodeId"`
+	}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &body); err != nil {
+			writeError(w, http.StatusBadRequest, msgBadRequest)
+			return
+		}
+	}
+	if body.BackupID == "" {
+		s.botAction(protocol.TypeRestore)(w, r)
+		return
+	}
+	b, ok := s.loadBot(w, r)
+	if !ok {
+		return
+	}
+	if body.NodeID != "" && !protocol.ValidBotID(body.NodeID) {
+		writeError(w, http.StatusBadRequest, backups.ErrNodeNotFound.Error())
+		return
+	}
+	if err := s.bk.StartRestore(b.ID, body.BackupID, body.NodeID); err != nil {
+		jobError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "job": "restore"})
+}
+
+// moveBot is POST /api/bots/{id}/move {"nodeId"}: takes the bot and its data to another
+// machine in the background: 202, progress as bot.job events (job "move").
+func (s *server) moveBot(w http.ResponseWriter, r *http.Request) {
+	b, ok := s.loadBot(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		NodeID string `json:"nodeId"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if !protocol.ValidBotID(body.NodeID) {
+		writeError(w, http.StatusBadRequest, "Escolha a máquina de destino.")
+		return
+	}
+	if err := s.bk.StartMove(b.ID, body.NodeID); err != nil {
+		jobError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "job": "move"})
+}
+
+// jobError answers a restore/move that could not start.
+func jobError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, store.ErrNotFound) { // the bot went away under us
+		writeError(w, http.StatusNotFound, msgBotNotFound)
+		return
+	}
+	backupError(w, r, err)
+}
+
+// relocating answers 409 when a restore or move is running on the bot: commands for its
+// machine (start, stop, settings, variables) would land on a copy that is about to be
+// replaced or deleted.
+func (s *server) relocating(w http.ResponseWriter, b store.Bot) bool {
+	switch s.job.Running(b.ID) {
+	case "restore", "move":
+		writeError(w, http.StatusConflict, msgJobBusy)
+		return true
+	}
+	return false
 }

@@ -443,7 +443,7 @@ func (s *server) createBot(w http.ResponseWriter, r *http.Request) {
 func (s *server) botAction(typ string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		b, ok := s.loadBot(w, r)
-		if !ok {
+		if !ok || s.relocating(w, b) {
 			return
 		}
 		ctx := callCtx(r)
@@ -553,7 +553,7 @@ func (s *server) patchBot(w http.ResponseWriter, r *http.Request) {
 		MemoryMB *int    `json:"memoryMb"`
 		Entry    *string `json:"entry"`
 	}
-	if !decodeJSON(w, r, &body) {
+	if !decodeJSON(w, r, &body) || s.relocating(w, b) {
 		return
 	}
 	var msg string
@@ -614,6 +614,9 @@ func (s *server) putEnv(w http.ResponseWriter, r *http.Request) {
 	}
 	if msg := validEnv(env); msg != "" {
 		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
+	if s.relocating(w, b) {
 		return
 	}
 	if err := s.hub.Call(callCtx(r), b.NodeID, protocol.TypeSetEnv, protocol.SetEnvReq{BotID: b.ID, Env: env}, nil); err != nil {

@@ -289,6 +289,12 @@ func (s *Store) SetBotEnabled(id string, enabled bool) error {
 	return checkAffected(s.db.Exec(`UPDATE bots SET enabled=?, updated_at=? WHERE id=?`, b2i(enabled), ts(time.Now()), id))
 }
 
+// SetBotNode moves the bot to another node (after a move or a restore on another machine);
+// nothing else of the bot changes.
+func (s *Store) SetBotNode(id, nodeID string) error {
+	return checkAffected(s.db.Exec(`UPDATE bots SET node_id=?, updated_at=? WHERE id=?`, nodeID, ts(time.Now()), id))
+}
+
 func (s *Store) SetBotStatus(id string, st protocol.BotStatus) error {
 	return checkAffected(s.db.Exec(`UPDATE bots SET status=?, updated_at=? WHERE id=?`, string(st), ts(time.Now()), id))
 }

@@ -116,12 +116,22 @@ type fakeAgent struct {
 	confirms []protocol.BackupConfirmReq
 	deletes  []protocol.BackupDeleteReq
 	opens    []string
+
+	// restore side (restore.go / move.go)
+	restoreErr  error             // outcome restore.confirm reports
+	restored    map[string][]byte // tunnel id → zip bytes received
+	restoreArgs map[string]protocol.RestoreArgs
+	restoreDone map[string]chan struct{}
+	rconfirms   []protocol.RestoreConfirmReq
+	cmds        []string         // "bot.stop:<id>", "bot.start:<id>", "bot.delete:<id>" in arrival order
+	cmdErr      map[string]error // command type → error to answer with
 }
 
-func (e *env) agent(m machine, diskFreeGB float64) *fakeAgent {
+func (e *env) agent(m machine, diskFreeGB float64, bots ...protocol.BotState) *fakeAgent {
 	e.t.Helper()
 	f := &fakeAgent{t: e.t, m: m, panel: e.srv.URL, stored: map[string][]byte{}, putErr: map[string]error{},
-		putDone: map[string]chan struct{}{}}
+		putDone: map[string]chan struct{}{}, restored: map[string][]byte{}, restoreArgs: map[string]protocol.RestoreArgs{},
+		restoreDone: map[string]chan struct{}{}, cmdErr: map[string]error{}}
 	a, _, err := hubtest.Dial(e.srv.URL+"/api/agent/ws", m.token)
 	if err != nil {
 		e.t.Fatal(err)
@@ -129,7 +139,7 @@ func (e *env) agent(m machine, diskFreeGB float64) *fakeAgent {
 	e.t.Cleanup(a.Close)
 	f.a = a
 	a.Handle(f.handle)
-	if err := a.Hello(protocol.Hello{TotalMB: 1004}); err != nil {
+	if err := a.Hello(protocol.Hello{TotalMB: 1004, Bots: bots}); err != nil {
 		e.t.Fatal(err)
 	}
 	waitFor(e.t, "agent online", func() bool { return e.h.Online(m.node.ID) })
@@ -153,8 +163,47 @@ func (f *fakeAgent) done(id string) chan struct{} {
 	return ch
 }
 
+func (f *fakeAgent) rdone(tunnelID string) chan struct{} {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ch, ok := f.restoreDone[tunnelID]
+	if !ok {
+		ch = make(chan struct{})
+		f.restoreDone[tunnelID] = ch
+	}
+	return ch
+}
+
 func (f *fakeAgent) handle(env protocol.Envelope) (any, error) {
 	switch env.Type {
+	case protocol.TypeStop, protocol.TypeStart, protocol.TypeDelete, protocol.TypeRestart:
+		var ref protocol.BotRef
+		_ = env.Decode(&ref)
+		f.mu.Lock()
+		f.cmds = append(f.cmds, env.Type+":"+ref.BotID)
+		err := f.cmdErr[env.Type]
+		f.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return struct{}{}, nil
+	case protocol.TypeRestoreConfirm:
+		var req protocol.RestoreConfirmReq
+		_ = env.Decode(&req)
+		f.mu.Lock()
+		f.rconfirms = append(f.rconfirms, req)
+		f.mu.Unlock()
+		select {
+		case <-f.rdone(req.TunnelID):
+		case <-time.After(10 * time.Second):
+			return nil, errors.New("A restauração não chegou a esta máquina.")
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.restoreErr != nil {
+			return nil, f.restoreErr
+		}
+		return struct{}{}, nil
 	case protocol.TypeTunnelOpen:
 		var req protocol.TunnelOpenReq
 		if err := env.Decode(&req); err != nil {
@@ -229,6 +278,19 @@ func (f *fakeAgent) serveTunnel(req protocol.TunnelOpenReq, args protocol.StoreA
 		}
 		f.mu.Unlock()
 		close(f.done(args.BackupID))
+	case protocol.TunnelRestore:
+		var ra protocol.RestoreArgs
+		if len(req.Args) > 0 {
+			_ = json.Unmarshal(req.Args, &ra)
+		}
+		data, err := io.ReadAll(tunnel.NewReader(ctx, c))
+		f.mu.Lock()
+		if err == nil {
+			f.restored[req.TunnelID] = data
+			f.restoreArgs[req.TunnelID] = ra
+		}
+		f.mu.Unlock()
+		close(f.rdone(req.TunnelID))
 	case protocol.TunnelStoreGet:
 		f.mu.Lock()
 		data, ok := f.stored[args.BackupID]
@@ -1007,4 +1069,40 @@ func TestFinishFailureEmitsFailed(t *testing.T) {
 	if l := ev.last(); l.Phase != "failed" || l.Message != "Não foi possível registrar o backup no painel." {
 		t.Fatalf("%+v", l)
 	}
+}
+
+// commands returns the bot commands the agent received ("bot.stop:<id>", …).
+func (f *fakeAgent) commands() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.cmds...)
+}
+
+// tunnels returns the tunnel kinds opened on the agent, in order.
+func (f *fakeAgent) tunnels() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.opens...)
+}
+
+// restores returns what restore tunnels received (zip bytes and args, by tunnel id) and the
+// restore.confirm requests.
+func (f *fakeAgent) restores() (map[string][]byte, map[string]protocol.RestoreArgs, []protocol.RestoreConfirmReq) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	data := map[string][]byte{}
+	for k, v := range f.restored {
+		data[k] = v
+	}
+	args := map[string]protocol.RestoreArgs{}
+	for k, v := range f.restoreArgs {
+		args[k] = v
+	}
+	return data, args, append([]protocol.RestoreConfirmReq(nil), f.rconfirms...)
+}
+
+func (f *fakeAgent) setStored(id string, data []byte) {
+	f.mu.Lock()
+	f.stored[id] = data
+	f.mu.Unlock()
 }

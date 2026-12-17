@@ -72,6 +72,8 @@ type Service struct {
 	confirmWait time.Duration
 	emit        func(hub.Event)    // nil → Hub.Broadcast
 	stage       func(stage string) // called at points of transfer ("pipe", "confirmed")
+	restoreWait time.Duration      // restore.confirm deadline (restore.go)
+	ghostRetry  time.Duration      // retry interval of dropGhost (restore.go)
 }
 
 // Protect keeps the given backups from being removed (by retention or Delete) until release
@@ -172,7 +174,15 @@ func (s *Service) event(bot store.Bot, kind, phase, msg string, n int64) {
 		}
 		job, msg = "restore", "Backup de segurança: "+msg
 	}
-	ev := hub.Event{Type: "bot.job", NodeID: bot.NodeID, BotID: bot.ID, Job: job, Phase: phase, Message: msg, Bytes: n}
+	s.jobEvent(bot, job, phase, msg, n)
+}
+
+// jobEvent sends a bot.job event: progress of a long operation on the bot.
+func (s *Service) jobEvent(bot store.Bot, job, phase, msg string, n int64) {
+	s.broadcast(hub.Event{Type: "bot.job", NodeID: bot.NodeID, BotID: bot.ID, Job: job, Phase: phase, Message: msg, Bytes: n})
+}
+
+func (s *Service) broadcast(ev hub.Event) {
 	if s.emit != nil {
 		s.emit(ev)
 		return

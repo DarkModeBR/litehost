@@ -3,6 +3,8 @@ package sched
 import (
 	"errors"
 	"testing"
+
+	"litehost/internal/panel/store"
 )
 
 func TestPickNode(t *testing.T) {
@@ -40,5 +42,28 @@ func TestPickNodeTieLowestID(t *testing.T) {
 	}
 	if id, _, _ := PickNode(nodes, 128); id != "a1" {
 		t.Fatalf("tie → lowest id, got %q", id)
+	}
+}
+
+func TestLoads(t *testing.T) {
+	nodes := []store.Node{{ID: "A", TotalMB: 1004, IsLocal: true}, {ID: "B", TotalMB: 1004}, {ID: "C", TotalMB: 2000}}
+	bots := []store.Bot{{ID: "b1", NodeID: "A", MemoryMB: 256}, {ID: "b2", NodeID: "B", MemoryMB: 128}, {ID: "b3", NodeID: "B", MemoryMB: 64}}
+	online := map[string]bool{"A": true, "B": true}
+	got := Loads(nodes, bots, func(id string) bool { return online[id] })
+	want := []NodeLoad{
+		{ID: "A", Online: true, TotalMB: 1004, ReservedMB: 256, ExtraReserveMB: LocalExtraReserveMB},
+		{ID: "B", Online: true, TotalMB: 1004, ReservedMB: 192},
+		{ID: "C", Online: false, TotalMB: 2000},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%+v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("%d: %+v want %+v", i, got[i], want[i])
+		}
+	}
+	if got[0].Free() != 1004-256-SystemReserveMB-LocalExtraReserveMB {
+		t.Fatalf("free %d", got[0].Free())
 	}
 }

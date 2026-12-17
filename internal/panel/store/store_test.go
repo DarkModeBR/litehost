@@ -407,3 +407,22 @@ func TestSetCurrentVersion(t *testing.T) {
 		t.Fatalf("%+v", c)
 	}
 }
+
+func TestSetBotNodeTouchesOnlyNode(t *testing.T) {
+	s, _, _ := newStore(t)
+	_, b := mkBot(t, s)
+	other, err := s.CreateNode("outra", "hash-outra", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetBotNode(b.ID, other.ID); err != nil {
+		t.Fatal(err)
+	}
+	g, _ := s.GetBot(b.ID)
+	if g.NodeID != other.ID || g.Name != b.Name || g.MemoryMB != b.MemoryMB || g.Enabled != b.Enabled {
+		t.Fatalf("%+v", g)
+	}
+	if err := s.SetBotNode("zzzzzzzz", other.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("got %v", err)
+	}
+}

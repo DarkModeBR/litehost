@@ -61,13 +61,22 @@ func (c *Client) ServeBackups(d *Deployer, s *BackupStore) {
 }
 
 // restoreTunnel spools the zip the panel sends into the agent's tmp dir, then restores it.
-// The tunnel's close carries the result; a failed restore is also reported like a failed
-// deploy (install log line + bot status), since the panel may have closed the tunnel as
-// soon as the zip was sent.
-func (c *Client) restoreTunnel(ctx context.Context, d *Deployer, req protocol.TunnelOpenReq, conn *websocket.Conn) error {
+// The panel pipes the zip in and closes the tunnel as soon as it is sent, so the outcome
+// travels through restore.confirm instead: it is recorded under the tunnel id when the
+// restore hands off to install/start (success) or fails before that. A failed restore is
+// also reported like a failed deploy (install log line + bot status).
+func (c *Client) restoreTunnel(ctx context.Context, d *Deployer, req protocol.TunnelOpenReq, conn *websocket.Conn) (err error) {
 	if !protocol.ValidBotID(req.BotID) {
 		return fmt.Errorf("id de bot inválido: %q", req.BotID)
 	}
+	finish := c.restores.start(req.TunnelID, req.BotID)
+	defer func() {
+		if r := recover(); r != nil {
+			finish(errors.New("erro interno no agente"))
+			panic(r) // safeHandle turns it into the tunnel's error
+		}
+		finish(err) // no-op when the restore already handed off
+	}()
 	var a protocol.RestoreArgs
 	if len(req.Args) > 0 && json.Unmarshal(req.Args, &a) != nil {
 		return errBadRequest
@@ -77,7 +86,7 @@ func (c *Client) restoreTunnel(ctx context.Context, d *Deployer, req protocol.Tu
 		return err
 	}
 	defer os.Remove(name)
-	if err := d.RestoreFrom(ctx, req.BotID, name, a); err != nil {
+	if err := d.restoreFrom(ctx, req.BotID, name, a, func() { finish(nil) }); err != nil {
 		c.reportFailure(d, req.BotID, err)
 		return err
 	}

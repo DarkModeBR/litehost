@@ -72,6 +72,7 @@ func NewServer(cfg Config, st *store.Store, h *hub.Hub, up *uploads.Uploads, lim
 	if cfg.Backups == nil {
 		cfg.Backups = &backups.Service{St: st, Hub: h, Jobs: cfg.Jobs}
 	}
+	h.SetJobs(cfg.Jobs) // the orphan cleanup must see the same job lock as the API
 	s := &server{cfg: cfg, st: st, hub: h, up: up, lim: lim, job: cfg.Jobs, bk: cfg.Backups, verifySem: make(chan struct{}, 2)}
 	mux := http.NewServeMux()
 	open := func(pattern string, fn http.HandlerFunc) { mux.Handle(pattern, fn) }
@@ -95,11 +96,12 @@ func NewServer(cfg Config, st *store.Store, h *hub.Hub, up *uploads.Uploads, lim
 	priv("PATCH /api/bots/{id}", s.patchBot)
 	priv("DELETE /api/bots/{id}", s.deleteBot)
 	for _, a := range []struct{ name, typ string }{
-		{"start", protocol.TypeStart}, {"stop", protocol.TypeStop},
-		{"restart", protocol.TypeRestart}, {"restore", protocol.TypeRestore},
+		{"start", protocol.TypeStart}, {"stop", protocol.TypeStop}, {"restart", protocol.TypeRestart},
 	} {
 		priv("POST /api/bots/{id}/"+a.name, s.botAction(a.typ))
 	}
+	priv("POST /api/bots/{id}/restore", s.restoreBot) // a backup ({backupId,nodeId}) or, empty, the previous code
+	priv("POST /api/bots/{id}/move", s.moveBot)
 	priv("GET /api/bots/{id}/env", s.getEnv)
 	priv("PUT /api/bots/{id}/env", s.putEnv)
 	priv("POST /api/bots/{id}/update/preview", s.previewUpdate)

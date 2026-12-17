@@ -34,7 +34,7 @@ func TestEnvelopeRoundTrip(t *testing.T) {
 func TestIsAgentCommand(t *testing.T) {
 	for _, s := range []string{TypeDeploy, TypePreviewUpdate, TypeStart, TypeStop, TypeRestart, TypeDelete,
 		TypeRestore, TypeSetEnv, TypeSetConfig, TypeLogsSub, TypeLogsUnsub, TypeMetricsSub, TypeMetricsUnsub,
-		TypeTunnelOpen, TypeBackupDelete, TypeBackupConfirm} {
+		TypeTunnelOpen, TypeBackupDelete, TypeBackupConfirm, TypeRestoreConfirm} {
 		if !IsAgentCommand(s) {
 			t.Errorf("%q should be a command", s)
 		}

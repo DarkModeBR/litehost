@@ -24,6 +24,7 @@ import (
 	"github.com/coder/websocket"
 
 	"litehost/internal/panel/auth"
+	"litehost/internal/panel/jobs"
 	"litehost/internal/panel/store"
 	"litehost/internal/protocol"
 )
@@ -40,6 +41,7 @@ const (
 	maxLogLine     = 8 << 10 // same cap as the agent's; not trusted to it
 	ownCacheTTL    = 30 * time.Second
 	ownCacheMax    = 1024
+	orphanTimeout  = 2 * time.Minute // bot.delete of an orphan (RemoveAll can be slow)
 )
 
 // ErrNodeOffline is returned by Call when the node has no live connection (or loses it).
@@ -119,6 +121,7 @@ type Hub struct {
 	installLogs map[string]*ring   // botID → last install log lines
 	metrics     map[string]protocol.Metrics
 	tunnels     map[string]*pendingTunnel // tunnel ID → waiting OpenTunnel
+	jobs        *jobs.Jobs                // per-bot job lock (SetJobs); nil → no orphan cleanup
 
 	tunnelTimeout time.Duration
 }
@@ -195,7 +198,67 @@ func (h *Hub) ServeAgent(w http.ResponseWriter, r *http.Request) {
 		h.Broadcast(ev)
 	}
 	go h.flushDeletingBackups(ac.ctx, node.ID)
+	go h.cleanOrphans(ac.ctx, node.ID, hello)
 	h.agentReader(ac)
+}
+
+// SetJobs gives the hub the per-bot job lock shared with the API. The orphan cleanup only
+// runs with it: it must never race a move or restore that is creating the bot on a machine.
+func (h *Hub) SetJobs(j *jobs.Jobs) {
+	h.mu.Lock()
+	h.jobs = j
+	h.mu.Unlock()
+}
+
+// cleanOrphans removes from a machine that just connected the bots it reported in its hello
+// that the panel does not place there: bots unknown to the panel and bots that now live on
+// another machine (moved, or restored elsewhere while this machine was offline). A bot with
+// a job running (a move or restore may be creating it here before its node changes) is
+// left alone; the panel's records are never touched.
+func (h *Hub) cleanOrphans(ctx context.Context, nodeID string, hello protocol.Hello) {
+	h.mu.Lock()
+	j := h.jobs
+	h.mu.Unlock()
+	if j == nil {
+		return
+	}
+	for _, b := range hello.Bots {
+		if ctx.Err() != nil {
+			return
+		}
+		if protocol.ValidBotID(b.ID) {
+			h.cleanOrphan(ctx, j, nodeID, b.ID)
+		}
+	}
+}
+
+func (h *Hub) cleanOrphan(ctx context.Context, j *jobs.Jobs, nodeID, botID string) {
+	unlock, ok := j.TryLock(botID, "cleanup") // held while deciding and deleting
+	if !ok {
+		if b, err := h.st.GetBot(botID); err != nil || b.NodeID != nodeID {
+			slog.Info("bot órfão com operação em andamento; limpeza adiada", "node", nodeID, "bot", botID)
+		}
+		return
+	}
+	defer unlock()
+	b, err := h.st.GetBot(botID)
+	owner := ""
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+	case err != nil:
+		slog.Warn("falha ao consultar bot para limpeza", "node", nodeID, "bot", botID, "error", err.Error())
+		return
+	case b.NodeID == nodeID:
+		return
+	default:
+		owner = b.NodeID
+	}
+	slog.Warn("removendo bot órfão da máquina", "node", nodeID, "bot", botID, "owner", owner)
+	cctx, cancel := context.WithTimeout(ctx, orphanTimeout)
+	defer cancel()
+	if err := h.Call(cctx, nodeID, protocol.TypeDelete, protocol.BotRef{BotID: botID}, nil); err != nil {
+		slog.Warn("falha ao remover bot órfão", "node", nodeID, "bot", botID, "error", err.Error())
+	}
 }
 
 // flushDeletingBackups removes from a machine that just connected the backups whose removal

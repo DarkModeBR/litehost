@@ -106,6 +106,14 @@ func (sa *storeAgent) handle(env protocol.Envelope) (any, error) {
 		if int64(len(sa.stored[req.BackupID])) != req.Size {
 			return nil, errors.New("tamanho diferente")
 		}
+	case protocol.TypeRestoreConfirm:
+		var req protocol.RestoreConfirmReq
+		_ = env.Decode(&req)
+		select {
+		case <-sa.put("restore:" + req.TunnelID):
+		case <-time.After(5 * time.Second):
+			return nil, errors.New("A restauração não chegou a esta máquina.")
+		}
 	case protocol.TypeBackupDelete:
 		var req protocol.BackupDeleteReq
 		_ = env.Decode(&req)
@@ -136,6 +144,14 @@ func (sa *storeAgent) serve(req protocol.TunnelOpenReq, backupID string) {
 			sa.mu.Unlock()
 		}
 		close(sa.put(backupID))
+	case protocol.TunnelRestore:
+		data, err := io.ReadAll(tunnel.NewReader(ctx, c))
+		if err == nil {
+			sa.mu.Lock()
+			sa.stored["restore:"+req.TunnelID] = data
+			sa.mu.Unlock()
+		}
+		close(sa.put("restore:" + req.TunnelID))
 	case protocol.TunnelStoreGet:
 		sa.mu.Lock()
 		data, ok := sa.stored[backupID]
@@ -418,5 +434,116 @@ func TestBackupWarnings(t *testing.T) {
 	okAgent(f.agent(other.ID, otok, protocol.Hello{TotalMB: 1004}))
 	if l := f.listBackups("abcd1234"); *l.Warning != "" {
 		t.Fatalf("%+v", l)
+	}
+}
+
+// restored returns what the agent's restore tunnels received.
+func (sa *storeAgent) restored() [][]byte {
+	sa.mu.Lock()
+	defer sa.mu.Unlock()
+	var out [][]byte
+	for k, v := range sa.stored {
+		if strings.HasPrefix(k, "restore:") {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func TestRestoreAndMoveEndpoints(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.setAccount(f.node, "c1")
+	f.addBot("abcd1234", f.node.ID)
+	holder, htok := f.extraNode("guarda", "c2")
+	dest, dtok := f.extraNode("destino", "c3")
+	const bid = "00000000000000c1"
+	f.okBackup(bid, "abcd1234", holder.ID, store.BackupAuto, 4, time.Now())
+	f.login()
+	restore := func(body any) resp { return f.doJSON("POST", "/api/bots/abcd1234/restore", body) }
+	move := func(body any) resp { return f.doJSON("POST", "/api/bots/abcd1234/move", body) }
+	expect := func(r resp, code int, msg string) {
+		t.Helper()
+		if r.code != code || r.errMsg(t) != msg {
+			t.Fatalf("want %d %q, got %d %s", code, msg, r.code, r.body)
+		}
+	}
+
+	expect(restore(map[string]string{"backupId": bid}), http.StatusServiceUnavailable, "A máquina que guarda este backup está offline.")
+	sh := f.storeAgent(holder.ID, htok)
+	sh.mu.Lock()
+	sh.stored[bid] = []byte("zip!")
+	sh.mu.Unlock()
+	expect(restore(map[string]string{"backupId": bid}), http.StatusServiceUnavailable,
+		"A máquina do bot está offline. Escolha outra máquina para restaurar o backup nela.")
+	expect(move(map[string]string{"nodeId": dest.ID}), http.StatusServiceUnavailable,
+		"A máquina atual do bot está offline. Use Restaurar em outra máquina a partir de um backup.")
+	expect(restore(map[string]string{"backupId": "00000000000000ff"}), http.StatusNotFound, "Backup não encontrado.")
+	expect(restore(map[string]string{"backupId": bid, "nodeId": "../x"}), http.StatusBadRequest, "Máquina não encontrada.")
+	expect(restore(map[string]string{"backupId": bid, "nodeId": "zzzz0000"}), http.StatusBadRequest, "Máquina não encontrada.")
+	expect(restore(map[string]string{"backupId": bid, "nodeId": dest.ID}), http.StatusServiceUnavailable, "A máquina escolhida está offline.")
+	expect(move(map[string]string{}), http.StatusBadRequest, "Escolha a máquina de destino.")
+	if r := f.do("POST", "/api/bots/nonexist/move", strings.NewReader(`{"nodeId":"`+dest.ID+`"}`), nil); r.code != http.StatusNotFound {
+		t.Fatalf("missing bot: %d", r.code)
+	}
+
+	// Recover on another machine while the bot's machine is down.
+	sd := f.storeAgent(dest.ID, dtok)
+	r := restore(map[string]string{"backupId": bid, "nodeId": dest.ID})
+	if r.code != http.StatusAccepted {
+		t.Fatalf("%d %s", r.code, r.body)
+	}
+	var started struct {
+		OK  bool   `json:"ok"`
+		Job string `json:"job"`
+	}
+	r.json(t, &started)
+	if !started.OK || started.Job != "restore" {
+		t.Fatalf("%s", r.body)
+	}
+	waitFor(t, func() bool { b, _ := f.st.GetBot("abcd1234"); return b.NodeID == dest.ID && !f.jobs().Busy("abcd1234") })
+	if got := sd.restored(); len(got) != 1 || string(got[0]) != "zip!" {
+		t.Fatalf("restored %q", got)
+	}
+
+	// Move it back once its old machine is online again.
+	expect(move(map[string]string{"nodeId": f.node.ID}), http.StatusServiceUnavailable, "A máquina escolhida está offline.")
+	f.storeAgent(f.node.ID, f.token)
+	sd.archive = []byte("arquivos do bot")
+	expect(move(map[string]string{"nodeId": dest.ID}), http.StatusBadRequest, "O bot já está nesta máquina.")
+	if r := move(map[string]string{"nodeId": f.node.ID}); r.code != http.StatusAccepted {
+		t.Fatalf("%d %s", r.code, r.body)
+	}
+	waitFor(t, func() bool {
+		b, _ := f.st.GetBot("abcd1234")
+		return b.NodeID == f.node.ID && !f.jobs().Busy("abcd1234")
+	})
+
+	// Not enough RAM on the chosen machine (same rule as creating a bot).
+	if err := f.st.CreateBot(store.Bot{ID: "big00001", Name: "grande", NodeID: holder.ID, Language: protocol.LangNode,
+		Entry: "index.js", MemoryMB: 800}); err != nil {
+		t.Fatal(err)
+	}
+	expect(move(map[string]string{"nodeId": holder.ID}), http.StatusConflict, "A máquina escolhida não tem RAM livre suficiente para este bot.")
+	var nodes []struct {
+		ID     string `json:"id"`
+		FreeMB int    `json:"freeMb"`
+	}
+	f.do("GET", "/api/nodes", nil, nil).json(t, &nodes)
+	for _, n := range nodes {
+		if n.ID == holder.ID && n.FreeMB != 1004-800-150 {
+			t.Fatalf("free RAM %+v", n)
+		}
+	}
+
+	// One job at a time; while a restore or move runs, commands for the bot wait.
+	unlock, _ := f.jobs().TryLock("abcd1234", "move")
+	expect(restore(map[string]string{"backupId": bid}), http.StatusConflict, "Já existe uma operação em andamento neste bot.")
+	expect(move(map[string]string{"nodeId": dest.ID}), http.StatusConflict, "Já existe uma operação em andamento neste bot.")
+	expect(f.do("POST", "/api/bots/abcd1234/start", nil, nil), http.StatusConflict, "Já existe uma operação em andamento neste bot.")
+	expect(f.doJSON("PUT", "/api/bots/abcd1234/env", map[string]string{"A": "b"}), http.StatusConflict, "Já existe uma operação em andamento neste bot.")
+	expect(f.doJSON("PATCH", "/api/bots/abcd1234", map[string]any{"name": "x"}), http.StatusConflict, "Já existe uma operação em andamento neste bot.")
+	unlock()
+	if r := f.do("POST", "/api/bots/abcd1234/start", nil, nil); r.code != 200 {
+		t.Fatalf("start after the job: %d %s", r.code, r.body)
 	}
 }
