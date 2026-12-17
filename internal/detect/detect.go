@@ -3,12 +3,14 @@
 package detect
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"path"
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf16"
 
 	"litehost/internal/protocol"
 	"litehost/internal/zipx"
@@ -48,9 +50,36 @@ type pkgJSON struct {
 
 func parsePkg(b []byte) (pkgJSON, error) {
 	var p pkgJSON
-	err := json.Unmarshal(b, &p)
+	err := json.Unmarshal(decodeText(b), &p)
 	return p, err
 }
+
+// decodeText returns b as UTF-8 without a byte-order mark. Windows tools write a UTF-8 BOM
+// (Notepad) or UTF-16 with a BOM (PowerShell's "pip freeze > requirements.txt") (M15).
+func decodeText(b []byte) []byte {
+	switch {
+	case bytes.HasPrefix(b, []byte{0xEF, 0xBB, 0xBF}):
+		return b[3:]
+	case bytes.HasPrefix(b, []byte{0xFF, 0xFE}), bytes.HasPrefix(b, []byte{0xFE, 0xFF}):
+		be := b[0] == 0xFE
+		b = b[2:]
+		u := make([]uint16, 0, len(b)/2)
+		for i := 0; i+1 < len(b); i += 2 {
+			if be {
+				u = append(u, uint16(b[i])<<8|uint16(b[i+1]))
+			} else {
+				u = append(u, uint16(b[i+1])<<8|uint16(b[i]))
+			}
+		}
+		return []byte(string(utf16.Decode(u)))
+	}
+	return b
+}
+
+var pep503Re = regexp.MustCompile(`[-_.]+`)
+
+// normalizePyName applies PEP 503 name normalisation (lowercase, runs of -_. become -).
+func normalizePyName(n string) string { return pep503Re.ReplaceAllString(strings.ToLower(n), "-") }
 
 // Detect inspects the listing and reports what kind of project it holds.
 func Detect(l *zipx.Listing) (Result, error) {
@@ -96,7 +125,7 @@ func Detect(l *zipx.Listing) (Result, error) {
 		set := map[string]bool{}
 		if l.Has("requirements.txt") {
 			if b, err := l.ReadFile("requirements.txt", maxManifest); err == nil {
-				for _, n := range pythonNames(string(b)) {
+				for _, n := range pythonNames(string(decodeText(b))) {
 					if heavyPython[n] {
 						set[n] = true
 					}
@@ -125,6 +154,7 @@ func sortedKeys(m map[string]bool) []string {
 
 func pythonNames(s string) []string {
 	var out []string
+	s = strings.TrimPrefix(s, "\ufeff")
 	for _, line := range strings.Split(s, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "-") {
@@ -134,7 +164,7 @@ func pythonNames(s string) []string {
 			line = line[:i]
 		}
 		if line != "" {
-			out = append(out, strings.ToLower(line))
+			out = append(out, normalizePyName(line))
 		}
 	}
 	return out
