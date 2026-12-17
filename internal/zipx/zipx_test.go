@@ -220,3 +220,37 @@ func TestIsIgnored(t *testing.T) {
 		t.Fatal("IsIgnored wrong")
 	}
 }
+
+func TestExtractDoesNotFollowSymlinks(t *testing.T) {
+	base := t.TempDir()
+	dest := filepath.Join(base, "dest")
+	outside := filepath.Join(base, "outside")
+	outsideDir := filepath.Join(base, "outdir")
+	for _, d := range []string{dest, outside, outsideDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	secret := filepath.Join(outside, "secret")
+	if err := os.WriteFile(secret, []byte("ORIGINAL"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(dest, "index.js")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(dest, "src")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	r := makeZip(t, map[string]string{"index.js": "PWNED", "src/a.js": "PWNED", "ok.js": "fine"})
+	l, err := inspect(t, r, DefaultLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ExtractTo(l, dest, nil) // may error on the symlinked dir; must not escape
+	if b, _ := os.ReadFile(secret); string(b) != "ORIGINAL" {
+		t.Fatalf("outside file modified: %q", b)
+	}
+	if ents, _ := os.ReadDir(outsideDir); len(ents) != 0 {
+		t.Fatalf("files created outside dest: %v", ents)
+	}
+}

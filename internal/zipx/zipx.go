@@ -200,21 +200,23 @@ func (l *Listing) ReadFile(path string, max int64) ([]byte, error) {
 
 // ExtractTo writes the selected files under dest (all if only is nil) and
 // returns the relative paths written.
+//
+// All filesystem access goes through an os.Root, so neither pre-existing
+// symlinks in dest (e.g. planted by the bot's user) nor entry names can make
+// it touch anything outside dest. A symlink found at a file's own path is
+// removed and replaced by a regular file (never written through); a symlinked
+// directory that leads outside dest makes ExtractTo return an error.
 func ExtractTo(l *Listing, dest string, only func(path string) bool) (written []string, err error) {
-	absDest, err := filepath.Abs(dest)
+	root, err := os.OpenRoot(dest)
 	if err != nil {
 		return nil, err
 	}
+	defer root.Close()
 	for _, e := range l.Files {
 		if only != nil && !only(e.Path) {
 			continue
 		}
-		target := filepath.Join(absDest, filepath.FromSlash(e.Path))
-		rel, rerr := filepath.Rel(absDest, target)
-		if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-			return written, fmt.Errorf("%w: %q", ErrUnsafePath, e.Path)
-		}
-		if err := extractOne(e, target); err != nil {
+		if err := extractOne(root, e); err != nil {
 			return written, err
 		}
 		written = append(written, e.Path)
@@ -222,25 +224,33 @@ func ExtractTo(l *Listing, dest string, only func(path string) bool) (written []
 	return written, nil
 }
 
-func extractOne(e Entry, target string) (err error) {
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return err
+func extractOne(root *os.Root, e Entry) (err error) {
+	rel := filepath.FromSlash(e.Path)
+	if dir := filepath.Dir(rel); dir != "." {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("%w: %q: %v", ErrUnsafePath, e.Path, err)
+		}
+	}
+	if fi, lerr := root.Lstat(rel); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if err := root.Remove(rel); err != nil {
+			return err
+		}
 	}
 	rc, err := e.file.Open()
 	if err != nil {
 		return err
 	}
 	defer rc.Close()
-	out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	out, err := root.OpenFile(rel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %q: %v", ErrUnsafePath, e.Path, err)
 	}
 	defer func() {
 		if cerr := out.Close(); err == nil {
 			err = cerr
 		}
 		if err != nil {
-			os.Remove(target)
+			root.Remove(rel)
 		}
 	}()
 	n, err := io.Copy(out, io.LimitReader(rc, int64(e.Size)+1))
