@@ -72,17 +72,31 @@ func (s *server) newSession(w http.ResponseWriter) error {
 	if err := s.st.CreateSession(hash, time.Now().Add(auth.SessionTTL)); err != nil {
 		return err
 	}
+	// Over HTTPS: __Host-lh_session, Secure, Path=/, no Domain (what the __Host- prefix requires).
 	http.SetCookie(w, &http.Cookie{
-		Name: auth.SessionCookie, Value: tok, Path: "/", MaxAge: int(auth.SessionTTL / time.Second),
+		Name: auth.CookieName(s.cfg.Dev), Value: tok, Path: "/", MaxAge: int(auth.SessionTTL / time.Second),
 		HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: !s.cfg.Dev,
 	})
+	s.dropLegacyCookie(w)
 	return nil
 }
 
 func (s *server) clearCookie(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{
-		Name: auth.SessionCookie, Value: "", Path: "/", MaxAge: -1,
+		Name: auth.CookieName(s.cfg.Dev), Value: "", Path: "/", MaxAge: -1,
 		HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: !s.cfg.Dev,
+	})
+	s.dropLegacyCookie(w)
+}
+
+// dropLegacyCookie expires, over HTTPS, the cookie the panel used before the __Host- name.
+func (s *server) dropLegacyCookie(w http.ResponseWriter) {
+	if s.cfg.Dev {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: auth.DevSessionCookie, Value: "", Path: "/", MaxAge: -1,
+		HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: true,
 	})
 }
 
@@ -120,7 +134,7 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) logout(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie(auth.SessionCookie); err == nil && c.Value != "" {
+	if c, err := r.Cookie(auth.CookieName(s.cfg.Dev)); err == nil && c.Value != "" {
 		if err := s.st.DeleteSession(auth.HashToken(c.Value)); err != nil {
 			internalError(w, r, err)
 			return

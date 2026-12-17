@@ -59,3 +59,44 @@ const pageBadGateway = `<!doctype html>
 </body>
 </html>
 `
+
+const pageGatewayTimeout = `<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Site sem resposta</title>
+` + pageStyle + `
+</head>
+<body>
+<main>
+<span class="code">504</span>
+<h1>Este site demorou demais para responder</h1>
+<p>O bot recebeu o pedido, mas não respondeu a tempo. Tente de novo em alguns instantes.</p>
+<p>Se o site é seu, confira no painel os logs do bot: ele pode estar travado ou ocupado demais.</p>
+<p class="foot">Hospedado com LiteHost</p>
+</main>
+</body>
+</html>
+`
+
+const pageBusy = `<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Site sobrecarregado</title>
+` + pageStyle + `
+</head>
+<body>
+<main>
+<span class="code">503</span>
+<h1>Site sobrecarregado, tente de novo.</h1>
+<p>Este site está com o máximo de conexões abertas ao mesmo tempo. Aguarde alguns segundos e recarregue a página.</p>
+<p class="foot">Hospedado com LiteHost</p>
+</main>
+</body>
+</html>
+`

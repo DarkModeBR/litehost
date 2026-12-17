@@ -40,6 +40,11 @@ type fixture struct {
 // handler behind sites.Handler on one server.
 func setup(t *testing.T) *fixture {
 	t.Helper()
+	return setupWith(t, sites.Options{})
+}
+
+func setupWith(t *testing.T, opts sites.Options) *fixture {
+	t.Helper()
 	f := &fixture{st: newStore(t), seen: make(chan *http.Request, 16)}
 	f.h = hub.New(f.st, "http://"+domain)
 	var err error
@@ -55,7 +60,7 @@ func setup(t *testing.T) *fixture {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'")
 		io.WriteString(w, "painel")
 	})
-	f.srv = httptest.NewServer(sites.Handler(domain, f.reg, f.h, mux))
+	f.srv = httptest.NewServer(sites.HandlerWith(domain, f.reg, f.h, mux, opts))
 	t.Cleanup(f.srv.Close)
 	return f
 }
@@ -197,7 +202,7 @@ func TestProxyRoutesBySubdomain(t *testing.T) {
 	addBot(t, f.st, "bot00001", n1.ID, store.Site{Enabled: true, Slug: "meubot", Port: port})
 
 	res, body := f.get(t, "http://meubot."+domain+"/painel/x?y=1", map[string]string{
-		"Cookie":          "a=1; " + auth.SessionCookie + "=segredo; b=2",
+		"Cookie":          "a=1; " + auth.SessionCookie + "=segredo; b=2; " + auth.DevSessionCookie + "=outro",
 		"X-Forwarded-For": "6.6.6.6", // a client can't forge its address
 	})
 	if res.StatusCode != 200 || body != "ola /painel/x?y=1 0" {
@@ -214,7 +219,7 @@ func TestProxyRoutesBySubdomain(t *testing.T) {
 		r.Header.Get("X-Forwarded-Proto") != "http" || r.Header.Get("X-Forwarded-For") != "127.0.0.1" {
 		t.Fatalf("forwarded headers: host %q %v", r.Host, r.Header)
 	}
-	if c := r.Header.Get("Cookie"); strings.Contains(c, auth.SessionCookie) || !strings.Contains(c, "a=1") || !strings.Contains(c, "b=2") {
+	if c := r.Header.Get("Cookie"); strings.Contains(c, "lh_session") || c != "a=1; b=2" {
 		t.Fatalf("cookies the bot got: %q", c)
 	}
 	if f.panel.Load() != 0 {
@@ -308,6 +313,7 @@ func TestProxyBotOfflineReturns502Page(t *testing.T) {
 	check("desligado."+domain, http.StatusNotFound, "Site não encontrado")
 	check("nenhum."+domain, http.StatusNotFound, "Site não encontrado")
 	check("a.b."+domain, http.StatusNotFound, "Site não encontrado")
+	check("PARADO."+domain+".", http.StatusBadGateway, "não está respondendo") // a trailing dot is the same name
 	if f.panel.Load() != 0 {
 		t.Fatal("a site request reached the panel")
 	}
@@ -321,7 +327,7 @@ func TestPanelHostUnaffected(t *testing.T) {
 	_, port := botServer(t, got)
 	addBot(t, f.st, "bot00001", n1.ID, store.Site{Enabled: true, Slug: "meubot", Port: port})
 
-	for _, host := range []string{domain, strings.ToUpper(domain), domain + ":443", "127.0.0.1:8080", "outro.test", "meubot.outro.test"} {
+	for _, host := range []string{domain, strings.ToUpper(domain), domain + ".", domain + ":443", "127.0.0.1:8080", "outro.test", "meubot.outro.test"} {
 		res, body := f.get(t, "http://"+host+"/api/me", map[string]string{"Cookie": auth.SessionCookie + "=segredo"})
 		if res.StatusCode != 200 || body != "painel" {
 			t.Fatalf("%s: %d %q", host, res.StatusCode, body)
@@ -338,5 +344,182 @@ func TestPanelHostUnaffected(t *testing.T) {
 	case <-got:
 		t.Fatal("a panel request reached the bot")
 	default:
+	}
+}
+
+// holdServer is a bot server whose /hold requests wait for release; it reports each arrival.
+func holdServer(t *testing.T, name string, arrived chan<- string, release <-chan struct{}) int {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hold" {
+			arrived <- name
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}
+		io.WriteString(w, name)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.Listener.Addr().(*net.TCPAddr).Port
+}
+
+func TestProxyTimesOutSilentBot(t *testing.T) {
+	f := setupWith(t, sites.Options{ResponseHeaderTimeout: 300 * time.Millisecond})
+	n, tok := f.node(t, "vps1")
+	f.tcpAgent(t, n, tok, nil)
+	// A bot that accepts connections and never answers.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { c.Close() })
+		}
+	}()
+	addBot(t, f.st, "bot00001", n.ID, store.Site{Enabled: true, Slug: "mudo", Port: l.Addr().(*net.TCPAddr).Port})
+	start := time.Now()
+	res, body := f.get(t, "http://mudo."+domain+"/", nil)
+	if res.StatusCode != http.StatusGatewayTimeout || !strings.Contains(body, "demorou demais") {
+		t.Fatalf("%d %q", res.StatusCode, body)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("took %v", d)
+	}
+}
+
+func TestProxySiteBusy(t *testing.T) {
+	f := setupWith(t, sites.Options{MaxConns: 2, SlotWait: 300 * time.Millisecond})
+	n, tok := f.node(t, "vps1")
+	f.tcpAgent(t, n, tok, nil)
+	arrived, release := make(chan string, 8), make(chan struct{})
+	port := holdServer(t, "bot", arrived, release)
+	addBot(t, f.st, "bot00001", n.ID, store.Site{Enabled: true, Slug: "cheio", Port: port})
+
+	done := make(chan int, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			res, _ := f.get(t, "http://cheio."+domain+"/hold", nil)
+			done <- res.StatusCode
+		}()
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the bot did not get both requests")
+		}
+	}
+	// Both connections of the site are taken: the next request waits SlotWait, then fails.
+	start := time.Now()
+	res, body := f.get(t, "http://cheio."+domain+"/", nil)
+	if res.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body, "Site sobrecarregado, tente de novo.") ||
+		res.Header.Get("Retry-After") == "" {
+		t.Fatalf("busy: %d %q", res.StatusCode, body)
+	}
+	if d := time.Since(start); d < 250*time.Millisecond || d > 5*time.Second {
+		t.Fatalf("waited %v", d)
+	}
+	close(release)
+	for i := 0; i < 2; i++ {
+		if code := <-done; code != 200 {
+			t.Fatalf("held request %d", code)
+		}
+	}
+	if res, body := f.get(t, "http://cheio."+domain+"/", nil); res.StatusCode != 200 || body != "bot" {
+		t.Fatalf("after: %d %q", res.StatusCode, body)
+	}
+}
+
+func TestProxyCapsUpgradedWebSockets(t *testing.T) {
+	f := setupWith(t, sites.Options{MaxConns: 2, SlotWait: 300 * time.Millisecond})
+	n, tok := f.node(t, "vps1")
+	f.tcpAgent(t, n, tok, nil)
+	got := make(chan *http.Request, 16)
+	_, port := botServer(t, got)
+	addBot(t, f.st, "bot00001", n.ID, store.Site{Enabled: true, Slug: "ws", Port: port})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	dial := func() (*websocket.Conn, *http.Response, error) {
+		return websocket.Dial(ctx, "ws://ws."+domain+"/ws", &websocket.DialOptions{HTTPClient: f.client()})
+	}
+	var open []*websocket.Conn
+	for i := 0; i < 2; i++ {
+		c, _, err := dial()
+		if err != nil {
+			t.Fatalf("ws %d: %v", i, err)
+		}
+		open = append(open, c)
+	}
+	// Upgraded connections still count: the third waits, then gets the busy page.
+	if c, res, err := dial(); err == nil || res == nil || res.StatusCode != http.StatusServiceUnavailable {
+		if c != nil {
+			c.CloseNow()
+		}
+		t.Fatalf("third websocket: %v %v", res, err)
+	}
+	// Closing one gives its slot back.
+	open[0].Close(websocket.StatusNormalClosure, "")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c, _, err := dial()
+		if err == nil {
+			c.Close(websocket.StatusNormalClosure, "")
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slot never came back: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	open[1].Close(websocket.StatusNormalClosure, "")
+}
+
+// TestStaleRouteNeverReused: a connection to a site's old place, still busy when the slug
+// moved to another bot, must not serve a request once it goes back to the pool.
+func TestStaleRouteNeverReused(t *testing.T) {
+	f := setup(t)
+	n1, tok1 := f.node(t, "vps1")
+	f.tcpAgent(t, n1, tok1, nil)
+	n2, tok2 := f.node(t, "vps2")
+	f.tcpAgent(t, n2, tok2, nil)
+	arrived, release := make(chan string, 8), make(chan struct{})
+	portA := holdServer(t, "A", arrived, release)
+	portB := holdServer(t, "B", arrived, nil)
+	addBot(t, f.st, "bot0000a", n1.ID, store.Site{Enabled: true, Slug: "foo", Port: portA})
+	addBot(t, f.st, "bot0000b", n2.ID, store.Site{})
+
+	first := make(chan string, 1)
+	go func() {
+		_, body := f.get(t, "http://foo."+domain+"/hold", nil)
+		first <- body
+	}()
+	if who := <-arrived; who != "A" {
+		t.Fatalf("arrived %s", who)
+	}
+	// The slug goes to bot B while A's connection is still busy.
+	if err := f.st.SetBotSite("bot0000a", store.Site{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.SetBotSite("bot0000b", store.Site{Enabled: true, Slug: "foo", Port: portB}); err != nil {
+		t.Fatal(err)
+	}
+	if _, body := f.get(t, "http://foo."+domain+"/", nil); body != "B" {
+		t.Fatalf("after the switch: %q", body)
+	}
+	close(release)
+	if body := <-first; body != "A" {
+		t.Fatalf("held request %q", body)
+	}
+	for i := 0; i < 3; i++ {
+		if _, body := f.get(t, "http://foo."+domain+"/", nil); body != "B" {
+			t.Fatalf("request %d after A's connection went back to the pool reached %q", i, body)
+		}
 	}
 }

@@ -4,10 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"hash/fnv"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,17 +24,46 @@ import (
 )
 
 const (
-	// MaxConnsPerSite caps the connections (HTTP and upgraded WebSockets) open to one site.
+	// MaxConnsPerSite caps the requests (WebSockets included, for as long as they stay open)
+	// one site serves at a time.
 	MaxConnsPerSite = 64
+	// SlotWait is how long a request waits for one of its site's slots before the visitor
+	// gets the "site sobrecarregado" page.
+	SlotWait = 10 * time.Second
+	// ResponseHeaderTimeout is how long the bot has to start answering a request.
+	ResponseHeaderTimeout = 60 * time.Second
+
 	dialTimeout     = 10 * time.Second
 	idleConnTimeout = 60 * time.Second
+	maxIdlePerSite  = 8
 )
 
 var (
-	errNoSite  = errors.New("site não encontrado")
-	errOffline = errors.New("a máquina do bot está offline")
-	errBusy    = errors.New("o site atingiu o limite de conexões")
+	errNoSite       = errors.New("site não encontrado")
+	errOffline      = errors.New("a máquina do bot está offline")
+	errBusy         = errors.New("o site atingiu o limite de conexões")
+	errRouteChanged = errors.New("o site mudou de lugar")
 )
+
+// Options tunes the proxy; zero fields take the defaults above (tests use small values).
+type Options struct {
+	MaxConns              int
+	SlotWait              time.Duration
+	ResponseHeaderTimeout time.Duration
+}
+
+func (o Options) withDefaults() Options {
+	if o.MaxConns <= 0 {
+		o.MaxConns = MaxConnsPerSite
+	}
+	if o.SlotWait <= 0 {
+		o.SlotWait = SlotWait
+	}
+	if o.ResponseHeaderTimeout <= 0 {
+		o.ResponseHeaderTimeout = ResponseHeaderTimeout
+	}
+	return o
+}
 
 type siteKey struct{}
 
@@ -42,15 +75,29 @@ type siteKey struct{}
 // tunnel (hub.OpenTunnel) to the bot's machine, used as a net.Conn (websocket.NetConn); the
 // agent connects it to 127.0.0.1:<port>. WebSocket upgrades pass through. An unknown or
 // disabled slug gets a 404 page; a machine offline, a bot that does not answer or any other
-// proxy failure gets a 502 page.
+// proxy failure gets a 502 page, a bot too slow to answer a 504 page and a site with all
+// its slots taken, after SlotWait, a 503 page.
+//
+// Every wait is bounded: a slot (SlotWait), the tunnel (dialTimeout), the bot's response
+// headers (ResponseHeaderTimeout). The visitor's side is bounded by the panel's http.Server
+// (ReadHeaderTimeout, IdleTimeout); there is no overall deadline, so long downloads and
+// WebSockets keep working.
 func Handler(domain string, reg *Registry, h *hub.Hub, next http.Handler) http.Handler {
-	p := &proxy{reg: reg, hub: h, slots: map[string]chan struct{}{}}
+	return HandlerWith(domain, reg, h, next, Options{})
+}
+
+// HandlerWith is Handler with opts.
+func HandlerWith(domain string, reg *Registry, h *hub.Hub, next http.Handler, opts Options) http.Handler {
+	opts = opts.withDefaults()
+	p := &proxy{reg: reg, hub: h, opts: opts, slots: map[string]chan struct{}{}, conns: map[string]chan struct{}{}}
 	p.tr = &http.Transport{
-		Proxy:                 nil, // never an environment proxy: the "host" is a slug
-		DialContext:           p.dial,
-		MaxConnsPerHost:       MaxConnsPerSite,
-		MaxIdleConnsPerHost:   8,
+		Proxy:       nil, // never an environment proxy: the "host" is a route key
+		DialContext: p.dial,
+		// No MaxConnsPerHost: its queue has no deadline. The site's slots (in the handler) cap
+		// the requests, and dial caps the tunnels.
+		MaxIdleConnsPerHost:   maxIdlePerSite,
 		IdleConnTimeout:       idleConnTimeout,
+		ResponseHeaderTimeout: opts.ResponseHeaderTimeout,
 		DisableCompression:    true, // pass the bot's encoding through as it is
 		ForceAttemptHTTP2:     false,
 		ExpectContinueTimeout: time.Second,
@@ -67,7 +114,7 @@ func Handler(domain string, reg *Registry, h *hub.Hub, next http.Handler) http.H
 			next.ServeHTTP(w, r)
 			return
 		}
-		_, node, _, found := reg.Lookup(slug)
+		botID, node, port, found := reg.Lookup(slug)
 		if !found || CheckSlug(slug) != "" {
 			writePage(w, http.StatusNotFound, pageNotFound)
 			return
@@ -77,22 +124,34 @@ func Handler(domain string, reg *Registry, h *hub.Hub, next http.Handler) http.H
 			return
 		}
 		if g := reg.Gen(); g != p.lastGen() { // a site moved or changed: no conn to its old place
-			p.setGen(g)
+			p.newGen(g)
 			p.tr.CloseIdleConnections()
 		}
-		p.rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), siteKey{}, slug)))
+		release, ok := p.acquire(r.Context(), slug)
+		if !ok {
+			if r.Context().Err() == nil {
+				w.Header().Set("Retry-After", "5")
+				writePage(w, http.StatusServiceUnavailable, pageBusy)
+			}
+			return
+		}
+		defer release()
+		key := routeKey(slug, botID, node, port)
+		p.rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), siteKey{}, key)))
 	})
 }
 
 type proxy struct {
-	reg *Registry
-	hub *hub.Hub
-	tr  *http.Transport
-	rp  *httputil.ReverseProxy
+	reg  *Registry
+	hub  *hub.Hub
+	opts Options
+	tr   *http.Transport
+	rp   *httputil.ReverseProxy
 
 	mu    sync.Mutex
 	gen   uint64
-	slots map[string]chan struct{} // slug → MaxConnsPerSite tokens
+	slots map[string]chan struct{} // slug → the site's request slots (opts.MaxConns)
+	conns map[string]chan struct{} // route key → its tunnels (opts.MaxConns + maxIdlePerSite)
 }
 
 func (p *proxy) lastGen() uint64 {
@@ -101,38 +160,77 @@ func (p *proxy) lastGen() uint64 {
 	return p.gen
 }
 
-func (p *proxy) setGen(g uint64) {
-	p.mu.Lock()
-	p.gen = g
-	p.mu.Unlock()
-}
-
-func (p *proxy) sem(slug string) chan struct{} {
+// newGen records the registry's generation and forgets unused slot sets (sites gone).
+func (p *proxy) newGen(g uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	s := p.slots[slug]
+	p.gen = g
+	for _, m := range []map[string]chan struct{}{p.slots, p.conns} {
+		for k, c := range m {
+			if len(c) == 0 {
+				delete(m, k)
+			}
+		}
+	}
+}
+
+func (p *proxy) sem(m map[string]chan struct{}, key string, n int) chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := m[key]
 	if s == nil {
-		s = make(chan struct{}, MaxConnsPerSite)
-		p.slots[slug] = s
+		s = make(chan struct{}, n)
+		m[key] = s
 	}
 	return s
 }
 
-// rewrite builds the request the bot gets: the URL's host is the slug (the Transport's pool
-// and dial key), the Host header is the one the visitor used, X-Forwarded-* come from this
-// request only (whatever the client sent is dropped), and the panel's session cookie is
-// removed (it is host-only, so a browser never sends it here; this is defense in depth).
-func (p *proxy) rewrite(pr *httputil.ProxyRequest) {
-	slug, _ := pr.In.Context().Value(siteKey{}).(string)
-	pr.Out.URL.Scheme = "http"
-	pr.Out.URL.Host = slug
-	pr.Out.Host = pr.In.Host
-	pr.SetXForwarded()
-	stripCookie(pr.Out.Header, auth.SessionCookie)
+// acquire takes one of the site's request slots, waiting at most opts.SlotWait. It is held
+// for the whole request, an upgraded WebSocket's life included.
+func (p *proxy) acquire(ctx context.Context, slug string) (release func(), ok bool) {
+	s := p.sem(p.slots, slug, p.opts.MaxConns)
+	select {
+	case s <- struct{}{}:
+		return func() { <-s }, true
+	default:
+	}
+	t := time.NewTimer(p.opts.SlotWait)
+	defer t.Stop()
+	select {
+	case s <- struct{}{}:
+		return func() { <-s }, true
+	case <-t.C:
+		return nil, false
+	case <-ctx.Done():
+		return nil, false
+	}
 }
 
-// stripCookie removes the cookie name from every Cookie header of h.
-func stripCookie(h http.Header, name string) {
+// routeKey is the Transport's pool key for a site at one place: the slug plus a digest of
+// where it lives. A connection to a site's old place (bot, machine or port changed while it
+// was busy) goes back to an old key's pool, which no new request uses, so it is never reused.
+func routeKey(slug, botID, node string, port int) string {
+	h := fnv.New64a()
+	_, _ = io.WriteString(h, botID+"\x00"+node+"\x00"+strconv.Itoa(port))
+	return slug + "." + strconv.FormatUint(h.Sum64(), 36)
+}
+
+// rewrite builds the request the bot gets: the URL's host is the route key (the Transport's
+// pool and dial key), the Host header is the one the visitor used, X-Forwarded-* come from
+// this request only (whatever the client sent is dropped), and the panel's session cookie,
+// under both its names, is removed (it is host-only, so a browser never sends it here; this
+// is defense in depth).
+func (p *proxy) rewrite(pr *httputil.ProxyRequest) {
+	key, _ := pr.In.Context().Value(siteKey{}).(string)
+	pr.Out.URL.Scheme = "http"
+	pr.Out.URL.Host = key
+	pr.Out.Host = pr.In.Host
+	pr.SetXForwarded()
+	stripCookie(pr.Out.Header, auth.SessionCookie, auth.DevSessionCookie)
+}
+
+// stripCookie removes the cookies named names from every Cookie header of h.
+func stripCookie(h http.Header, names ...string) {
 	vals := h.Values("Cookie")
 	if len(vals) == 0 {
 		return
@@ -142,7 +240,7 @@ func stripCookie(h http.Header, name string) {
 		for part := range strings.SplitSeq(v, ";") {
 			part = strings.TrimSpace(part)
 			n, _, _ := strings.Cut(part, "=")
-			if part == "" || strings.TrimSpace(n) == name {
+			if part == "" || slices.Contains(names, strings.TrimSpace(n)) {
 				continue
 			}
 			kept = append(kept, part)
@@ -154,23 +252,27 @@ func stripCookie(h http.Header, name string) {
 	}
 }
 
-// dial opens one connection to a site: a tcp tunnel to the bot's machine (as the registry
-// says now, so a moved bot is reached where it lives), within the site's connection cap.
+// dial opens one connection to a site: a tcp tunnel to where its route key says it lives,
+// if that is still where the registry says it lives, within the route's tunnel cap.
 func (p *proxy) dial(ctx context.Context, _, addr string) (net.Conn, error) {
-	slug, _, err := net.SplitHostPort(addr)
+	key, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
+	slug, _, _ := strings.Cut(key, ".")
 	botID, node, port, ok := p.reg.Lookup(slug)
 	if !ok {
 		return nil, errNoSite
+	}
+	if routeKey(slug, botID, node, port) != key {
+		return nil, errRouteChanged
 	}
 	if !p.hub.Online(node) {
 		return nil, errOffline
 	}
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
-	sem := p.sem(slug)
+	sem := p.sem(p.conns, key, p.opts.MaxConns+maxIdlePerSite)
 	select {
 	case sem <- struct{}{}:
 	case <-ctx.Done():
@@ -206,8 +308,13 @@ func (p *proxy) fail(w http.ResponseWriter, r *http.Request, err error) {
 		writePage(w, http.StatusNotFound, pageNotFound)
 		return
 	}
-	if r.Context().Err() == nil {
-		slog.Debug("site do bot não respondeu", "host", r.Host, "error", err.Error())
+	if r.Context().Err() != nil {
+		return // the visitor left
+	}
+	slog.Debug("site do bot não respondeu", "host", r.Host, "error", err.Error())
+	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
+		writePage(w, http.StatusGatewayTimeout, pageGatewayTimeout)
+		return
 	}
 	writePage(w, http.StatusBadGateway, pageBadGateway)
 }

@@ -92,16 +92,30 @@ func (c *Client) runTunnel(ctx context.Context, req protocol.TunnelOpenReq, h Tu
 		return
 	}
 	if !acquired {
-		slog.Warn("túnel recusado: limite de conexões", "kind", req.Kind)
+		if ok, n := c.tunnelLogOK(req, "limite"); ok {
+			slog.Warn("túnel recusado: limite de conexões", "kind", req.Kind, "suprimidos", n)
+		}
 		_ = tunnel.CloseErr(conn, "A máquina está com muitas conexões abertas; tente de novo.")
 		return
 	}
 	if err := safeHandle(ctx, req, conn, h); err != nil {
-		slog.Warn("túnel terminou com erro", "kind", req.Kind, "bot", req.BotID, "error", err.Error())
+		if ok, n := c.tunnelLogOK(req, "erro"); ok {
+			slog.Warn("túnel terminou com erro", "kind", req.Kind, "bot", req.BotID, "error", err.Error(), "suprimidos", n)
+		}
 		_ = tunnel.CloseErr(conn, err.Error())
 		return
 	}
 	_ = tunnel.CloseOK(conn)
+}
+
+// tunnelLogOK says whether to log a tunnel failure: always, except for tcp tunnels (one per
+// site visitor connection), which log at most once a minute per bot and event; n is how many
+// were held back since.
+func (c *Client) tunnelLogOK(req protocol.TunnelOpenReq, event string) (ok bool, n int) {
+	if req.Kind != protocol.TunnelTCP {
+		return true, 0
+	}
+	return c.tcpLog.allow(req.BotID+"/"+event, time.Now(), time.Minute)
 }
 
 // safeHandle runs h, turning a panic into an error so one bad tunnel can't kill the agent.

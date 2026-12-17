@@ -97,6 +97,7 @@ type Client struct {
 	tunnels map[string]TunnelHandler // kind → handler (HandleTunnel)
 	tunSem  chan struct{}            // bounds concurrent tunnels
 	tcpSem  chan struct{}            // bounds concurrent tcp (bot site) tunnels
+	tcpLog  logLimiter               // tcp tunnel failures: at most one log line per bot a minute
 
 	restores restoreTracker // outcomes of restore tunnels, for restore.confirm
 	files    *Deployer      // serves bot.fs (ServeFiles); guarded by mu

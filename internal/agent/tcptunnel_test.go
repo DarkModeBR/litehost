@@ -8,6 +8,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,11 +35,12 @@ func openTCP(t *testing.T, pc *websocket.Conn, cmdID, botID string, args string)
 	}
 }
 
-func startTCPClient(t *testing.T) (*websocket.Conn, chan dialedTunnel) {
+// startTCPClient runs a client whose only bot, abcd1234, has PORT=<port>.
+func startTCPClient(t *testing.T, port int) (*websocket.Conn, chan dialedTunnel) {
 	t.Helper()
 	srv, conns, tuns := tunnelPanel(t)
 	startTunnelClient(t, srv.URL, func(c *Client) {
-		c.serveTCP(func(id string) bool { return id == "abcd1234" })
+		c.serveTCP(func(id string) (int, bool) { return port, id == "abcd1234" })
 	})
 	pc := nextConn(t, conns)
 	readEnv(t, pc) // hello
@@ -45,10 +48,14 @@ func startTCPClient(t *testing.T) (*websocket.Conn, chan dialedTunnel) {
 }
 
 func TestTCPTunnelRejectsBadPort(t *testing.T) {
-	pc, tuns := startTCPClient(t)
 	l, _ := net.Listen("tcp", "127.0.0.1:0")
 	closed := l.Addr().(*net.TCPAddr).Port
 	l.Close()
+	pc, tuns := startTCPClient(t, closed) // the bot's PORT: nobody listens there
+	other := 3000
+	if other == closed {
+		other = 3001
+	}
 	cases := []struct{ bot, args, want string }{
 		{"abcd1234", `{"port":80}`, "Porta inválida"},
 		{"abcd1234", `{"port":1023}`, "Porta inválida"},
@@ -58,6 +65,7 @@ func TestTCPTunnelRejectsBadPort(t *testing.T) {
 		{"abcd1234", `"x"`, "requisição inválida"},
 		{"zzzz9999", `{"port":3000}`, "Bot não encontrado."},
 		{"../etc", `{"port":3000}`, "Bot não encontrado."},
+		{"abcd1234", `{"port":` + strconv.Itoa(other) + `}`, "A porta " + strconv.Itoa(other) + " não é a do site deste bot."},
 		{"abcd1234", `{"port":` + strconv.Itoa(closed) + `}`, "não está aceitando conexões na porta " + strconv.Itoa(closed)},
 	}
 	for i, c := range cases {
@@ -76,13 +84,13 @@ func TestTCPTunnelRejectsBadPort(t *testing.T) {
 // TestTCPTunnelBridgesBothWays: bytes flow both ways at once, the bot closing its side ends
 // the tunnel normally, and the panel closing the tunnel closes the bot's connection.
 func TestTCPTunnelBridgesBothWays(t *testing.T) {
-	pc, tuns := startTCPClient(t)
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer l.Close()
 	port := l.Addr().(*net.TCPAddr).Port
+	pc, tuns := startTCPClient(t, port)
 	botSaw := make(chan string, 4)
 	go func() {
 		for {
@@ -198,5 +206,52 @@ func TestSetEnvNoRestartOnlyWritesTheFile(t *testing.T) {
 	defer ops.mu.Unlock()
 	if strings.Join(ops.calls, ",") != "write:abcd1234:3000,set:abcd1234:1" {
 		t.Fatalf("calls %v", ops.calls)
+	}
+}
+
+// TestSitePortFromEnvFile: the agent takes a bot's site port from the PORT in the env file it
+// wrote (the panel's set-env), and nothing else.
+func TestSitePortFromEnvFile(t *testing.T) {
+	dir := t.TempDir()
+	write := func(env map[string]string) string {
+		txt, err := RenderEnvFile(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, "x.env")
+		if err := os.WriteFile(p, []byte(txt), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	if p, ok := envFilePort(write(map[string]string{"A": "1", "PORT": "3000", "XPORT": "9"})); !ok || p != 3000 {
+		t.Fatalf("port %d %v", p, ok)
+	}
+	for _, env := range []map[string]string{{"A": "1"}, {"PORT": "80"}, {"PORT": "abc"}, {"PORT": "3000 "}, {"MYPORT": "3000"}} {
+		if p, ok := envFilePort(write(env)); ok {
+			t.Errorf("%v gave %d", env, p)
+		}
+	}
+	if _, ok := envFilePort(filepath.Join(dir, "missing.env")); ok {
+		t.Fatal("missing file")
+	}
+}
+
+func TestLogLimiter(t *testing.T) {
+	var l logLimiter
+	t0 := time.Unix(1000, 0)
+	if ok, n := l.allow("a", t0, time.Minute); !ok || n != 0 {
+		t.Fatal("first")
+	}
+	for i := 0; i < 5; i++ {
+		if ok, _ := l.allow("a", t0.Add(time.Duration(i)*time.Second), time.Minute); ok {
+			t.Fatal("within the minute")
+		}
+	}
+	if ok, _ := l.allow("b", t0, time.Minute); !ok {
+		t.Fatal("another bot is its own key")
+	}
+	if ok, n := l.allow("a", t0.Add(61*time.Second), time.Minute); !ok || n != 5 {
+		t.Fatalf("after the minute: %v %d", ok, n)
 	}
 }

@@ -59,6 +59,18 @@ func TestAppRouting(t *testing.T) {
 
 // TestRootRoutesSitesFirst: a bot site's host never reaches the panel's API or SPA (their
 // sessions and CSP), whatever the path; the panel's own host still does.
+// TestHTTPServerTimeouts: the visitor's side of panel and sites is bounded while it sends
+// headers and while idle, never overall (WebSockets, long downloads and uploads).
+func TestHTTPServerTimeouts(t *testing.T) {
+	s := newHTTPServer(":0", http.NotFoundHandler())
+	if s.ReadHeaderTimeout <= 0 || s.ReadHeaderTimeout > 30*time.Second || s.IdleTimeout <= 0 {
+		t.Fatalf("header %v idle %v", s.ReadHeaderTimeout, s.IdleTimeout)
+	}
+	if s.ReadTimeout != 0 || s.WriteTimeout != 0 {
+		t.Fatalf("read %v write %v would cut WebSockets and downloads", s.ReadTimeout, s.WriteTimeout)
+	}
+}
+
 func TestRootRoutesSitesFirst(t *testing.T) {
 	st := testStore(t, t.TempDir())
 	reg, err := sites.NewRegistry(st)

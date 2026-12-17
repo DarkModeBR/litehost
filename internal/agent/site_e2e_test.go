@@ -85,7 +85,7 @@ func TestSiteEndToEnd(t *testing.T) {
 
 	c := &Client{PanelURL: panel.URL, Token: tok, Version: "t1", Ops: &fakeOps{},
 		HelloInfo: func() protocol.Hello { return protocol.Hello{Hostname: "h"} }}
-	c.serveTCP(func(id string) bool { return id == "abcd1234" })
+	c.serveTCP(func(id string) (int, bool) { return port, id == "abcd1234" })
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { _ = c.Run(ctx); close(done) }()

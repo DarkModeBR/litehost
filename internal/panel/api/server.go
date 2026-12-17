@@ -80,7 +80,9 @@ func NewServer(cfg Config, st *store.Store, h *hub.Hub, up *uploads.Uploads, lim
 	s := &server{cfg: cfg, st: st, hub: h, up: up, lim: lim, job: cfg.Jobs, bk: cfg.Backups, verifySem: make(chan struct{}, 2)}
 	mux := http.NewServeMux()
 	open := func(pattern string, fn http.HandlerFunc) { mux.Handle(pattern, fn) }
-	priv := func(pattern string, fn http.HandlerFunc) { mux.Handle(pattern, auth.RequireSession(st, fn)) }
+	priv := func(pattern string, fn http.HandlerFunc) {
+		mux.Handle(pattern, auth.RequireSession(st, auth.CookieName(cfg.Dev), fn))
+	}
 
 	open("POST /api/login", s.login)
 	priv("POST /api/logout", s.logout)

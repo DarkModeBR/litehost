@@ -495,13 +495,13 @@ func TestLoginCookieAndSession(t *testing.T) {
 		t.Fatalf("%d %s", r.code, r.body)
 	}
 	sc := r.hdr.Get("Set-Cookie")
-	for _, want := range []string{auth.SessionCookie + "=", "HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=604800"} {
-		if !strings.Contains(sc, want) {
+	for _, want := range []string{auth.DevSessionCookie + "=", "HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=604800"} {
+		if !strings.HasPrefix(sc, auth.DevSessionCookie+"=") || !strings.Contains(sc, want) {
 			t.Fatalf("cookie %q missing %q", sc, want)
 		}
 	}
-	if strings.Contains(sc, "Secure") {
-		t.Fatal("Secure set in Dev")
+	if strings.Contains(sc, "Secure") || len(r.hdr.Values("Set-Cookie")) != 1 {
+		t.Fatalf("dev cookies %q", r.hdr.Values("Set-Cookie"))
 	}
 	r = f.do("GET", "/api/me", nil, nil)
 	if r.code != 200 || r.hdr.Get("Content-Type") != "application/json" || r.hdr.Get("Cache-Control") != "no-store" {
@@ -512,6 +512,63 @@ func TestLoginCookieAndSession(t *testing.T) {
 	}
 	if r := f.do("GET", "/api/me", nil, nil); r.code != http.StatusUnauthorized {
 		t.Fatalf("after logout %d", r.code)
+	}
+}
+
+// TestSessionCookieHostPrefix: over HTTPS the session cookie is __Host-lh_session and meets
+// the prefix's rules (Secure, Path=/, no Domain); only that name opens a session, logout
+// clears it, and the old lh_session is expired.
+func TestSessionCookieHostPrefix(t *testing.T) {
+	f := setupWith(t, 1<<20, func(c *api.Config) { c.Dev = false })
+	r := f.doJSON("POST", "/api/login", map[string]string{"password": password})
+	if r.code != 200 {
+		t.Fatalf("%d %s", r.code, r.body)
+	}
+	var session *http.Cookie
+	legacyDropped := false
+	for _, line := range r.hdr.Values("Set-Cookie") {
+		c, err := http.ParseSetCookie(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch c.Name {
+		case "__Host-lh_session":
+			session = c
+			if !c.Secure || c.Path != "/" || c.Domain != "" || !c.HttpOnly || c.SameSite != http.SameSiteStrictMode ||
+				c.MaxAge != 604800 || strings.Contains(strings.ToLower(line), "domain=") {
+				t.Fatalf("__Host- rules broken: %q", line)
+			}
+		case auth.DevSessionCookie:
+			legacyDropped = c.MaxAge < 0 && c.Value == "" && c.Secure
+		default:
+			t.Fatalf("unexpected cookie %q", line)
+		}
+	}
+	if session == nil || session.Value == "" || !legacyDropped {
+		t.Fatalf("cookies %q", r.hdr.Values("Set-Cookie"))
+	}
+	call := func(method, path, name string) int {
+		req, _ := http.NewRequest(method, f.srv.URL+path, nil)
+		req.Header.Set("Origin", origin)
+		req.AddCookie(&http.Cookie{Name: name, Value: session.Value})
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		return res.StatusCode
+	}
+	if code := call("GET", "/api/me", auth.DevSessionCookie); code != http.StatusUnauthorized {
+		t.Fatalf("the old name opened a session: %d", code)
+	}
+	if code := call("GET", "/api/me", "__Host-lh_session"); code != 200 {
+		t.Fatalf("me %d", code)
+	}
+	if code := call("POST", "/api/logout", "__Host-lh_session"); code != 200 {
+		t.Fatalf("logout %d", code)
+	}
+	if code := call("GET", "/api/me", "__Host-lh_session"); code != http.StatusUnauthorized {
+		t.Fatalf("after logout %d", code)
 	}
 }
 

@@ -21,8 +21,13 @@ import (
 )
 
 const (
-	SessionCookie = "lh_session"
-	SessionTTL    = 7 * 24 * time.Hour
+	// SessionCookie is the session cookie over HTTPS. The __Host- prefix makes the browser
+	// refuse it unless it is Secure, Path=/ and without Domain, so a bot site on a subdomain
+	// can never set (toss) a cookie of this name for the panel's host.
+	SessionCookie = "__Host-lh_session"
+	// DevSessionCookie is the name in --dev over plain HTTP, where __Host- cookies can't be set.
+	DevSessionCookie = "lh_session"
+	SessionTTL       = 7 * 24 * time.Hour
 
 	argonMemory  = 19456 // KiB
 	argonTime    = 2
@@ -213,10 +218,18 @@ func writeErr(w http.ResponseWriter, code int, body string) {
 	_, _ = w.Write([]byte(body + "\n"))
 }
 
-// RequireSession lets only requests with a valid session cookie through.
-func RequireSession(st SessionChecker, next http.Handler) http.Handler {
+// CookieName is the session cookie's name: SessionCookie, or DevSessionCookie in dev.
+func CookieName(dev bool) string {
+	if dev {
+		return DevSessionCookie
+	}
+	return SessionCookie
+}
+
+// RequireSession lets only requests with a valid session in the cookie named cookie through.
+func RequireSession(st SessionChecker, cookie string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		c, err := r.Cookie(SessionCookie)
+		c, err := r.Cookie(cookie)
 		if err != nil || c.Value == "" {
 			writeErr(w, http.StatusUnauthorized, `{"error":"Não autenticado."}`)
 			return

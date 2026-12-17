@@ -148,7 +148,7 @@ func TestRequireSession(t *testing.T) {
 			r.AddCookie(&http.Cookie{Name: SessionCookie, Value: cookie})
 		}
 		w := httptest.NewRecorder()
-		RequireSession(c, next).ServeHTTP(w, r)
+		RequireSession(c, SessionCookie, next).ServeHTTP(w, r)
 		return w
 	}
 	ok := fakeChecker{valid: map[string]bool{hash: true}}
@@ -162,9 +162,27 @@ func TestRequireSession(t *testing.T) {
 	if w := run(ok, tok); w.Code != 200 || !called {
 		t.Fatalf("válido: %d", w.Code)
 	}
+	// Only the configured name counts: a cookie under the other name is no session.
+	r := httptest.NewRequest("GET", "/", nil)
+	r.AddCookie(&http.Cookie{Name: DevSessionCookie, Value: tok})
+	called = false
+	w = httptest.NewRecorder()
+	RequireSession(ok, SessionCookie, next).ServeHTTP(w, r)
+	if w.Code != 401 || called {
+		t.Fatalf("other name: %d", w.Code)
+	}
 	w = run(fakeChecker{err: http.ErrAbortHandler}, tok)
 	if w.Code != 500 || called || strings.TrimSpace(w.Body.String()) != `{"error":"Erro interno."}` {
 		t.Fatalf("erro: %d %q", w.Code, w.Body.String())
+	}
+}
+
+func TestCookieName(t *testing.T) {
+	if CookieName(false) != "__Host-lh_session" || SessionCookie != "__Host-lh_session" {
+		t.Fatalf("prod name %q", CookieName(false))
+	}
+	if CookieName(true) != "lh_session" || DevSessionCookie != "lh_session" {
+		t.Fatalf("dev name %q", CookieName(true))
 	}
 }
 

@@ -3,6 +3,7 @@ package sites_test
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"litehost/internal/panel/secret"
@@ -137,5 +138,29 @@ func TestRegistryFollowsNodeSwitch(t *testing.T) {
 	}
 	if _, node, _, _ := reg.Lookup("site"); node != n2.ID {
 		t.Fatalf("after the move the site still points at %s", node)
+	}
+}
+
+func TestSlugOf(t *testing.T) {
+	cases := []struct {
+		host, slug string
+		ok         bool
+	}{
+		{"meubot." + domain, "meubot", true},
+		{"MeuBot." + strings.ToUpper(domain), "meubot", true},
+		{"meubot." + domain + ".", "meubot", true},
+		{"meubot." + domain + ".:443", "meubot", true},
+		{"meubot." + domain + ":8080", "meubot", true},
+		{"a.b." + domain, "a.b", true},
+		{domain, "", false},
+		{domain + ".", "", false},
+		{"." + domain, "", false},
+		{"meubot.outro.test", "", false},
+		{"meubot" + domain, "", false},
+	}
+	for _, c := range cases {
+		if slug, ok := sites.SlugOf(c.host, domain); slug != c.slug || ok != c.ok {
+			t.Errorf("%q: %q %v", c.host, slug, ok)
+		}
 	}
 }

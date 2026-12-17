@@ -44,14 +44,14 @@ func CheckSlug(slug string) string {
 	return ""
 }
 
-// SlugOf returns the site part of host when host (any :port dropped, case ignored) is a
-// subdomain of domain; ok is false for any other host, the domain itself included. The slug
-// is not checked: "a.b" comes back for a.b.<domain>.
+// SlugOf returns the site part of host when host (any :port and final dot dropped, case
+// ignored) is a subdomain of domain; ok is false for any other host, the domain itself
+// included. The slug is not checked: "a.b" comes back for a.b.<domain>.
 func SlugOf(host, domain string) (slug string, ok bool) {
 	if domain == "" {
 		return "", false
 	}
-	host = strings.ToLower(stripPort(host))
+	host = strings.TrimSuffix(strings.ToLower(stripPort(host)), ".") // "x.domain." is "x.domain"
 	sub, found := strings.CutSuffix(host, "."+strings.ToLower(domain))
 	if !found || sub == "" {
 		return "", false
