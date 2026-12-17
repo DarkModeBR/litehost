@@ -84,3 +84,36 @@ test('languageLabel', async () => {
   expect(languageLabel('python')).toBe('Python')
   expect(languageLabel('ruby')).toBe('ruby')
 })
+
+test('since: relative time in pt-BR', async () => {
+  const { since } = await import('./format.js')
+  const now = Date.parse('2026-12-17T12:00:00Z')
+  expect(since('2026-12-17T11:59:30Z', now)).toBe('há instantes')
+  expect(since('2026-12-17T12:00:30Z', now)).toBe('há instantes') // clock skew
+  expect(since('2026-12-17T11:55:00Z', now)).toBe('há 5 min')
+  expect(since('2026-12-17T11:00:01Z', now)).toBe('há 59 min')
+  expect(since('2026-12-17T09:00:00Z', now)).toBe('há 3 h')
+  expect(since('2026-12-16T11:00:00Z', now)).toBe('há 1 dia')
+  expect(since('2026-12-10T12:00:00Z', now)).toBe('há 7 dias')
+  expect(since('2026-10-01T12:00:00Z', now)).toMatch(/^em \d{2}\/10\/2026/)
+  expect(since(null, now)).toBe('')
+  expect(since('nope', now)).toBe('')
+})
+
+test('meterLevel: amber above 75 %, red above 90 %', async () => {
+  const { meterLevel } = await import('./format.js')
+  expect(meterLevel(0)).toBe('normal')
+  expect(meterLevel(0.75)).toBe('normal')
+  expect(meterLevel(0.76)).toBe('warn')
+  expect(meterLevel(0.9)).toBe('warn')
+  expect(meterLevel(0.91)).toBe('hot')
+  expect(meterLevel(NaN)).toBe('normal')
+})
+
+test('restarting is amber; languageIcon', async () => {
+  const { statusTone, languageIcon } = await import('./format.js')
+  expect(statusTone('restarting')).toBe('warn')
+  expect(languageIcon('node')).toBe('bi-filetype-js')
+  expect(languageIcon('python')).toBe('bi-filetype-py')
+  expect(languageIcon('ruby')).toBe('bi-file-earmark-code')
+})

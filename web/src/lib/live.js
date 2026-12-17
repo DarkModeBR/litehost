@@ -1,12 +1,14 @@
 // One shared WebSocket to /api/ws with auto-reconnect (1 s doubling to a 15 s cap; the delay
 // resets only after a connection stayed up for more than 5 s).
-// Events: bot.status, node.status, metrics, log. Log subscriptions survive reconnects.
+// Events: bot.status, node.status, node.updated, metrics, log. Log subscriptions survive
+// reconnects. Unknown or malformed events are ignored.
 import { writable } from 'svelte/store'
 import { api } from './api.js'
 
 export const botStatus = writable({}) // {[botId]: status}
 export const nodeOnline = writable({}) // {[nodeId]: bool}
 export const metrics = writable({}) // {[nodeId]: {node: NodeMetrics, bots: BotMetrics[]}}
+export const nodeRev = writable({}) // {[nodeId]: count of node.updated events seen}
 export const connected = writable(false)
 
 const MIN_DELAY = 1000
@@ -22,7 +24,10 @@ export function delayAfterClose(delay, upMs) {
   return upMs > STABLE_MS ? MIN_DELAY : delay
 }
 
-/** Applies a hub event to plain state; returns the changed key (botStatus|nodeOnline|metrics) or null. */
+/**
+ * Applies a hub event to plain state; returns the changed key (botStatus|nodeOnline|metrics|nodeRev)
+ * or null for anything unknown or malformed (the state is then left untouched).
+ */
 export function applyEvent(state, ev) {
   if (!ev || typeof ev !== 'object') return null
   switch (ev.type) {
@@ -38,16 +43,39 @@ export function applyEvent(state, ev) {
       if (!ev.nodeId || !ev.metrics) return null
       state.metrics[ev.nodeId] = ev.metrics
       return 'metrics'
+    case 'node.updated':
+      // A machine's name, description, icon, colour or IP changed: pages refetch GET /api/nodes.
+      if (typeof ev.nodeId !== 'string' || !ev.nodeId) return null
+      state.nodeRev[ev.nodeId] = (state.nodeRev[ev.nodeId] ?? 0) + 1
+      return 'nodeRev'
     default:
       return null
   }
 }
 
-const state = { botStatus: {}, nodeOnline: {}, metrics: {} }
-const stores = { botStatus, nodeOnline, metrics }
+const state = { botStatus: {}, nodeOnline: {}, metrics: {}, nodeRev: {} }
+const stores = { botStatus, nodeOnline, metrics, nodeRev }
 
 function publish(key) {
   stores[key].set({ ...state[key] })
+}
+
+/** bumpedNodes(prev, next) → ids whose node.updated count went up (a reset to {} bumps nothing). */
+export function bumpedNodes(prev, next) {
+  return Object.keys(next ?? {}).filter((id) => (next[id] ?? 0) > ((prev ?? {})[id] ?? 0))
+}
+
+/**
+ * onNodeUpdated(fn) calls fn(ids) whenever the hub reports that machines were edited (or their
+ * IP changed). Not called on subscribe nor when the live state is cleared. Returns the unsubscribe fn.
+ */
+export function onNodeUpdated(fn) {
+  let prev = null
+  return nodeRev.subscribe((next) => {
+    const ids = prev === null ? [] : bumpedNodes(prev, next)
+    prev = next
+    if (ids.length) fn(ids)
+  })
 }
 
 /** Seeds live state from GET /api/nodes (metrics only arrive every 5 s). */
@@ -95,6 +123,7 @@ function connect() {
     } catch {
       return
     }
+    if (!ev || typeof ev !== 'object') return // e.g. "null" or a bare number
     if (ev.type === 'log') {
       const fns = logSubs.get(ev.botId)
       if (fns && ev.log) for (const fn of fns) fn(ev.log)

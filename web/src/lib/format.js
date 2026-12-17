@@ -49,6 +49,32 @@ export function formatDate(value) {
   return Number.isNaN(d.getTime()) ? '—' : dateFmt.format(d)
 }
 
+/**
+ * since("2026-12-16T10:00:00Z", now) → "há 5 min" | "há 3 h" | "há 2 dias" | "há instantes", and
+ * "em 16/11/2026, 07:00" past 30 days. Reads after "Online" or "Visto por último". '' if unknown.
+ */
+export function since(value, now = Date.now()) {
+  if (!value) return ''
+  const t = new Date(value).getTime()
+  if (Number.isNaN(t)) return ''
+  const s = Math.max(0, Math.floor((Number(now) - t) / 1000)) // a skewed clock never says "in the future"
+  if (s < 60) return 'há instantes'
+  const m = Math.floor(s / 60)
+  if (m < 60) return `há ${m} min`
+  const h = Math.floor(m / 60)
+  if (h < 24) return `há ${h} h`
+  const d = Math.floor(h / 24)
+  if (d <= 30) return d === 1 ? 'há 1 dia' : `há ${d} dias`
+  return `em ${formatDate(t)}`
+}
+
+/** meterLevel(0.8) → 'warn'. Meters turn amber above 75 % and red above 90 %. */
+export function meterLevel(ratio) {
+  const r = Number(ratio)
+  if (!(r > 0.75)) return 'normal'
+  return r > 0.9 ? 'hot' : 'warn'
+}
+
 const LABELS = {
   running: 'Online',
   restarting: 'Reiniciando',
@@ -66,7 +92,7 @@ export function statusLabel(status) {
 
 const TONES = {
   running: 'ok',
-  restarting: 'busy',
+  restarting: 'warn',
   installing: 'busy',
   stopped: 'idle',
   failed: 'bad',
@@ -75,7 +101,7 @@ const TONES = {
   offline: 'off',
 }
 
-/** The colour family of a status: ok | busy | bad | idle | off. */
+/** The colour family of a status: ok | warn | busy | bad | idle | off. */
 export function statusTone(status) {
   return TONES[status] ?? 'idle'
 }
@@ -87,6 +113,11 @@ export function displayStatus(status, nodeOnline) {
 
 export function languageLabel(lang) {
   return { node: 'Node.js', python: 'Python' }[lang] ?? lang ?? '—'
+}
+
+/** Bootstrap icon for a bot's language. */
+export function languageIcon(lang) {
+  return { node: 'bi-filetype-js', python: 'bi-filetype-py' }[lang] ?? 'bi-file-earmark-code'
 }
 
 const KEY_RE =/^[A-Za-z_][A-Za-z0-9_]*$/

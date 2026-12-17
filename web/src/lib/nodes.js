@@ -1,0 +1,89 @@
+// Machine look (icon + colour) and the client-side mirror of PATCH /api/nodes/{id}'s rules.
+// The server stays the authority. icon and color end up in a class and a style attribute,
+// so anything that fails these patterns falls back to the defaults before it is rendered.
+
+export const DEFAULT_NODE_ICON = 'bi-hdd-rack'
+export const DEFAULT_NODE_COLOR = '#a3a3a3'
+export const NODE_NAME_MAX = 40
+export const NODE_DESC_MAX = 120
+
+export const NODE_ICONS = [
+  'bi-hdd-rack',
+  'bi-hdd-network',
+  'bi-server',
+  'bi-cpu',
+  'bi-memory',
+  'bi-cloud',
+  'bi-cloud-fill',
+  'bi-broadcast-pin',
+  'bi-router',
+  'bi-pc-display',
+  'bi-terminal',
+  'bi-lightning-charge',
+  'bi-rocket-takeoff',
+  'bi-shield-check',
+  'bi-globe2',
+  'bi-database',
+  'bi-box-seam',
+  'bi-gear-wide-connected',
+  'bi-stars',
+  'bi-fire',
+  'bi-gem',
+  'bi-heart-pulse',
+  'bi-diagram-3',
+  'bi-motherboard',
+]
+
+export const NODE_COLORS = [
+  { value: '#a3a3a3', label: 'Cinza' },
+  { value: '#fafafa', label: 'Branco' },
+  { value: '#3b82f6', label: 'Azul' },
+  { value: '#22c55e', label: 'Verde' },
+  { value: '#f59e0b', label: 'Âmbar' },
+  { value: '#ef4444', label: 'Vermelho' },
+  { value: '#8b5cf6', label: 'Violeta' },
+  { value: '#ec4899', label: 'Rosa' },
+  { value: '#14b8a6', label: 'Turquesa' },
+  { value: '#f97316', label: 'Laranja' },
+]
+
+const ICON_RE = /^bi-[a-z0-9-]{1,40}$/ // api.iconRe
+const COLOR_RE = /^#[0-9a-fA-F]{6}$/ // api.colorRe
+const CONTROL_RE = /\p{Cc}/u // Go's unicode.IsControl
+
+export const validIcon = (v) => typeof v === 'string' && ICON_RE.test(v)
+export const validColor = (v) => typeof v === 'string' && COLOR_RE.test(v)
+
+/** The icon class to render for a node (default when missing or invalid). */
+export function nodeIcon(node) {
+  return validIcon(node?.icon) ? node.icon : DEFAULT_NODE_ICON
+}
+
+/** The #rrggbb colour to render for a node (lower case; default when missing or invalid). */
+export function nodeColor(node) {
+  return validColor(node?.color) ? node.color.toLowerCase() : DEFAULT_NODE_COLOR
+}
+
+const runes = (s) => [...s].length
+
+/**
+ * checkNodeMeta({name, description, icon, color}) → {body, error}. body is what PATCH sends
+ * (trimmed, colour lower-cased); error is '' or the same pt-BR message the server would give.
+ */
+export function checkNodeMeta({ name, description, icon, color } = {}) {
+  const body = {
+    name: String(name ?? '').trim(),
+    description: String(description ?? '').trim(),
+    icon: String(icon ?? ''),
+    color: String(color ?? '').toLowerCase(),
+  }
+  let error = ''
+  if (!body.name) error = 'Informe um nome.'
+  else if (runes(body.name) > NODE_NAME_MAX) error = `O nome pode ter no máximo ${NODE_NAME_MAX} caracteres.`
+  else if (CONTROL_RE.test(body.name)) error = 'O nome não pode ter caracteres de controle.'
+  else if (runes(body.description) > NODE_DESC_MAX || CONTROL_RE.test(body.description)) {
+    error = `Descrição inválida (até ${NODE_DESC_MAX} caracteres).`
+  } else if (!validIcon(body.icon)) error = 'Ícone inválido.'
+  else if (!validColor(body.color)) error = 'Cor inválida.'
+  return { body, error }
+}

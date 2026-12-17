@@ -1,0 +1,81 @@
+import { describe, expect, test } from 'vitest'
+import {
+  NODE_ICONS,
+  NODE_COLORS,
+  DEFAULT_NODE_ICON,
+  DEFAULT_NODE_COLOR,
+  validIcon,
+  validColor,
+  nodeIcon,
+  nodeColor,
+  checkNodeMeta,
+} from './nodes.js'
+
+describe('icon and colour lists', () => {
+  test('24 icons and 10 colours, all valid and unique', () => {
+    expect(NODE_ICONS).toHaveLength(24)
+    expect(new Set(NODE_ICONS).size).toBe(24)
+    expect(NODE_ICONS.every(validIcon)).toBe(true)
+    expect(NODE_COLORS).toHaveLength(10)
+    expect(NODE_COLORS.every((c) => validColor(c.value) && c.label)).toBe(true)
+    expect(NODE_ICONS).toContain(DEFAULT_NODE_ICON)
+    expect(NODE_COLORS.map((c) => c.value)).toContain(DEFAULT_NODE_COLOR)
+  })
+})
+
+describe('validIcon / validColor (same patterns as the API)', () => {
+  test.each([
+    ['bi-hdd-rack', true],
+    ['bi-x', true],
+    ['bi-', false],
+    ['hdd-rack', false],
+    ['bi-HDD', false],
+    ['bi-a b', false],
+    ['bi-x" onclick="y', false],
+    ['bi-' + 'a'.repeat(41), false],
+    [null, false],
+  ])('icon %j → %s', (v, ok) => expect(validIcon(v)).toBe(ok))
+  test.each([
+    ['#a3a3a3', true],
+    ['#ABCDEF', true],
+    ['#abc', false],
+    ['a3a3a3', false],
+    ['#a3a3a3;background:url(x)', false],
+    ['red', false],
+    [undefined, false],
+  ])('color %j → %s', (v, ok) => expect(validColor(v)).toBe(ok))
+})
+
+test('nodeIcon / nodeColor fall back to the defaults', () => {
+  expect(nodeIcon({ icon: 'bi-cloud' })).toBe('bi-cloud')
+  expect(nodeIcon({ icon: 'x' })).toBe(DEFAULT_NODE_ICON)
+  expect(nodeIcon(null)).toBe(DEFAULT_NODE_ICON)
+  expect(nodeColor({ color: '#3B82F6' })).toBe('#3b82f6')
+  expect(nodeColor({ color: 'expression(1)' })).toBe(DEFAULT_NODE_COLOR)
+  expect(nodeColor(undefined)).toBe(DEFAULT_NODE_COLOR)
+})
+
+describe('checkNodeMeta', () => {
+  const ok = { name: ' vps-sp-1 ', description: '  Principal  ', icon: 'bi-cloud', color: '#3B82F6' }
+  test('trims and lower-cases what it sends', () => {
+    expect(checkNodeMeta(ok)).toEqual({
+      body: { name: 'vps-sp-1', description: 'Principal', icon: 'bi-cloud', color: '#3b82f6' },
+      error: '',
+    })
+  })
+  test('empty description is fine', () => {
+    expect(checkNodeMeta({ ...ok, description: '' }).error).toBe('')
+  })
+  test('rejects like the server, in pt-BR', () => {
+    expect(checkNodeMeta({ ...ok, name: '  ' }).error).toBe('Informe um nome.')
+    expect(checkNodeMeta({ ...ok, name: 'a'.repeat(41) }).error).toMatch(/40 caracteres/)
+    expect(checkNodeMeta({ ...ok, name: 'ç'.repeat(40) }).error).toBe('') // runes, not bytes
+    expect(checkNodeMeta({ ...ok, name: 'a\u0007b' }).error).toMatch(/controle/)
+    expect(checkNodeMeta({ ...ok, description: 'é'.repeat(121) }).error).toMatch(/120/)
+    expect(checkNodeMeta({ ...ok, description: 'é'.repeat(120) }).error).toBe('')
+    expect(checkNodeMeta({ ...ok, description: 'a\nb' }).error).toMatch(/Descrição/)
+    expect(checkNodeMeta({ ...ok, icon: 'cloud' }).error).toBe('Ícone inválido.')
+    expect(checkNodeMeta({ ...ok, color: '#fff' }).error).toBe('Cor inválida.')
+    expect(checkNodeMeta().error).toBe('Informe um nome.')
+  })
+})
