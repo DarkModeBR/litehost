@@ -1,0 +1,196 @@
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+
+	"github.com/coder/websocket"
+
+	"litehost/internal/protocol"
+)
+
+const (
+	browserReadLimit = 64 << 10
+	browserQueue     = 256
+)
+
+type browserConn struct {
+	conn   *websocket.Conn
+	ctx    context.Context
+	cancel context.CancelFunc
+	out    chan []byte         // pre-marshalled events; drained by the writer goroutine
+	subs   map[string]struct{} // bot IDs whose log this browser follows; guarded by Hub.mu
+}
+
+type logSub struct {
+	nodeID   string
+	browsers map[*browserConn]struct{}
+}
+
+// ServeBrowser serves the browser event stream. The caller has already checked the session;
+// the Origin header must equal the panel origin exactly (403 otherwise, no upgrade).
+// Browsers may send {"type":"logs.subscribe"|"logs.unsubscribe","botId":"…"}; anything else is ignored.
+func (h *Hub) ServeBrowser(w http.ResponseWriter, r *http.Request) {
+	if h.origin == "" || r.Header.Get("Origin") != h.origin {
+		writeJSONError(w, http.StatusForbidden, "Origem não permitida.")
+		return
+	}
+	// The Origin was verified above (exact match), stricter than the library's host check.
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	if err != nil {
+		return
+	}
+	conn.SetReadLimit(browserReadLimit)
+	ctx, cancel := context.WithCancel(context.Background())
+	b := &browserConn{conn: conn, ctx: ctx, cancel: cancel,
+		out: make(chan []byte, browserQueue), subs: map[string]struct{}{}}
+	h.addBrowser(b)
+	defer h.removeBrowser(b)
+	go b.writer()
+	go pinger(ctx, cancel, conn)
+
+	for {
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		var msg struct {
+			Type  string `json:"type"`
+			BotID string `json:"botId"`
+		}
+		if json.Unmarshal(data, &msg) != nil || !protocol.ValidBotID(msg.BotID) {
+			continue
+		}
+		switch msg.Type {
+		case protocol.TypeLogsSub:
+			h.subscribeLogs(b, msg.BotID)
+		case protocol.TypeLogsUnsub:
+			h.mu.Lock()
+			h.dropSubLocked(b, msg.BotID)
+			h.mu.Unlock()
+		}
+	}
+}
+
+func (b *browserConn) writer() {
+	for {
+		select {
+		case <-b.ctx.Done():
+			return
+		case data := <-b.out:
+			wctx, cancel := context.WithTimeout(b.ctx, writeTimeout)
+			err := b.conn.Write(wctx, websocket.MessageText, data)
+			cancel()
+			if err != nil {
+				b.cancel()
+				return
+			}
+		}
+	}
+}
+
+// addBrowser registers b; the first browser turns metrics on in every agent.
+func (h *Hub) addBrowser(b *browserConn) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.browsers[b] = struct{}{}
+	if len(h.browsers) == 1 {
+		for _, ac := range h.agents {
+			h.enqueueLocked(ac, protocol.TypeMetricsSub, nil)
+		}
+	}
+}
+
+// removeBrowser releases b's log subscriptions; the last browser turns metrics off.
+func (h *Hub) removeBrowser(b *browserConn) {
+	b.cancel()
+	_ = b.conn.CloseNow()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.browsers[b]; !ok {
+		return
+	}
+	delete(h.browsers, b)
+	for botID := range b.subs {
+		h.dropSubLocked(b, botID)
+	}
+	if len(h.browsers) == 0 {
+		for _, ac := range h.agents {
+			h.enqueueLocked(ac, protocol.TypeMetricsUnsub, nil)
+		}
+	}
+}
+
+// subscribeLogs adds b to botID's log followers; the first follower subscribes the agent.
+func (h *Hub) subscribeLogs(b *browserConn, botID string) {
+	bot, err := h.st.GetBot(botID) // outside the lock
+	if err != nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, live := h.browsers[b]; !live {
+		return
+	}
+	if _, dup := b.subs[botID]; dup {
+		return
+	}
+	b.subs[botID] = struct{}{}
+	ls := h.logSubs[botID]
+	if ls == nil {
+		ls = &logSub{nodeID: bot.NodeID, browsers: map[*browserConn]struct{}{}}
+		h.logSubs[botID] = ls
+	}
+	ls.browsers[b] = struct{}{}
+	if len(ls.browsers) == 1 {
+		if ac := h.agents[ls.nodeID]; ac != nil {
+			h.enqueueLocked(ac, protocol.TypeLogsSub, protocol.BotRef{BotID: botID})
+		}
+	}
+}
+
+// dropSubLocked removes b from botID's followers; the last one unsubscribes the agent.
+func (h *Hub) dropSubLocked(b *browserConn, botID string) {
+	if _, ok := b.subs[botID]; !ok {
+		return
+	}
+	delete(b.subs, botID)
+	ls := h.logSubs[botID]
+	if ls == nil {
+		return
+	}
+	delete(ls.browsers, b)
+	if len(ls.browsers) == 0 {
+		delete(h.logSubs, botID)
+		if ac := h.agents[ls.nodeID]; ac != nil {
+			h.enqueueLocked(ac, protocol.TypeLogsUnsub, protocol.BotRef{BotID: botID})
+		}
+	}
+}
+
+// sendBrowserLocked queues data for b without blocking; a browser that can't keep up is closed.
+func (h *Hub) sendBrowserLocked(b *browserConn, data []byte) {
+	select {
+	case b.out <- data:
+	default:
+		if b.ctx.Err() == nil {
+			slog.Warn("navegador lento; desconectando")
+			b.cancel()
+		}
+	}
+}
+
+// Broadcast sends ev to every connected browser. It never blocks on a slow browser.
+func (h *Hub) Broadcast(ev Event) {
+	data, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for b := range h.browsers {
+		h.sendBrowserLocked(b, data)
+	}
+}

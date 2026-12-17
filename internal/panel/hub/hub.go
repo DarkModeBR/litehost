@@ -1,0 +1,599 @@
+// Package hub keeps the agents' WebSocket connections: it authenticates agents, correlates
+// panel→agent requests with their replies, reconciles bot statuses from each agent's hello
+// and fans agent events out to the browsers (browser.go).
+//
+// Concurrency model: every map lives under Hub.mu. Each connection has exactly one reader
+// goroutine (the HTTP handler), one writer goroutine draining a buffered channel (so writes
+// to a websocket are never concurrent) and one pinger. Under Hub.mu the hub only does map
+// work and non-blocking channel sends; DB calls and network writes happen outside it.
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"litehost/internal/panel/auth"
+	"litehost/internal/panel/store"
+	"litehost/internal/protocol"
+)
+
+const (
+	agentReadLimit = 4 << 20
+	agentQueue     = 256
+	pingEvery      = 30 * time.Second
+	pingTimeout    = 10 * time.Second
+	writeTimeout   = 15 * time.Second
+	helloTimeout   = 15 * time.Second
+	callTimeout    = 30 * time.Second
+	installLogMax  = 500
+	maxLogLine     = 8 << 10 // same cap as the agent's; not trusted to it
+	ownCacheTTL    = 30 * time.Second
+	ownCacheMax    = 1024
+)
+
+// ErrNodeOffline is returned by Call when the node has no live connection (or loses it).
+var ErrNodeOffline = errors.New("A máquina está offline.")
+
+// ErrTimeout is returned by Call when the agent does not answer before the deadline.
+var ErrTimeout = errors.New("A máquina não respondeu a tempo.")
+
+// Event is what browsers receive. Types: "bot.status", "node.status", "metrics", "log".
+type Event struct {
+	Type    string             `json:"type"`
+	NodeID  string             `json:"nodeId,omitempty"`
+	BotID   string             `json:"botId,omitempty"`
+	Status  protocol.BotStatus `json:"status,omitempty"`
+	Online  *bool              `json:"online,omitempty"`
+	Metrics *protocol.Metrics  `json:"metrics,omitempty"`
+	Log     *protocol.LogLine  `json:"log,omitempty"`
+}
+
+type ownEntry struct {
+	ok bool
+	at time.Time
+}
+
+type agentConn struct {
+	nodeID string
+	gen    uint64 // accept order: a later connection for the node wins
+	conn   *websocket.Conn
+	ctx    context.Context // cancelled on teardown; Done() means "connection gone"
+	cancel context.CancelFunc
+	out    chan protocol.Envelope
+	owned  map[string]ownEntry // bot ownership cache; reader goroutine only
+}
+
+type pendingCall struct {
+	ac *agentConn
+	ch chan protocol.Envelope // buffered 1; only the goroutine that removed the entry sends
+}
+
+type ring struct {
+	buf   []protocol.LogLine
+	start int
+}
+
+func (r *ring) add(l protocol.LogLine) {
+	if len(r.buf) < installLogMax {
+		r.buf = append(r.buf, l)
+		return
+	}
+	r.buf[r.start] = l
+	r.start = (r.start + 1) % installLogMax
+}
+
+func (r *ring) lines() []protocol.LogLine {
+	out := make([]protocol.LogLine, 0, len(r.buf))
+	out = append(out, r.buf[r.start:]...)
+	return append(out, r.buf[:r.start]...)
+}
+
+// Hub is the panel side of the agent and browser WebSockets.
+type Hub struct {
+	st     *store.Store
+	origin string
+	seq    atomic.Uint64
+
+	mu          sync.Mutex
+	agents      map[string]*agentConn   // nodeID → live connection
+	pending     map[string]*pendingCall // request ID → waiting Call
+	browsers    map[*browserConn]struct{}
+	logSubs     map[string]*logSub // botID → browsers following its log
+	installLogs map[string]*ring   // botID → last install log lines
+	metrics     map[string]protocol.Metrics
+}
+
+// New returns a hub. browserOrigin is the exact Origin browsers must send to ServeBrowser.
+func New(st *store.Store, browserOrigin string) *Hub {
+	return &Hub{
+		st:          st,
+		origin:      browserOrigin,
+		agents:      map[string]*agentConn{},
+		pending:     map[string]*pendingCall{},
+		browsers:    map[*browserConn]struct{}{},
+		logSubs:     map[string]*logSub{},
+		installLogs: map[string]*ring{},
+		metrics:     map[string]protocol.Metrics{},
+	}
+}
+
+func writeJSONError(w http.ResponseWriter, code int, msg string) {
+	b, _ := json.Marshal(map[string]string{"error": msg})
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(append(b, '\n'))
+}
+
+// ServeAgent authenticates an agent by its bearer token and serves its connection.
+// A new connection for a node replaces (closes) the previous one.
+func (h *Hub) ServeAgent(w http.ResponseWriter, r *http.Request) {
+	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || tok == "" {
+		writeJSONError(w, http.StatusUnauthorized, "Não autenticado.")
+		return
+	}
+	node, err := h.st.NodeByTokenHash(auth.HashToken(tok))
+	if errors.Is(err, store.ErrNotFound) {
+		slog.Warn("agente com token inválido", "remote", auth.ClientIP(r))
+		writeJSONError(w, http.StatusUnauthorized, "Não autenticado.")
+		return
+	}
+	if err != nil {
+		slog.Error("falha ao consultar máquina", "error", err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "Erro interno.")
+		return
+	}
+	conn, err := websocket.Accept(w, r, nil) // agents send no Origin; a browser Origin is still checked
+	if err != nil {
+		return
+	}
+	conn.SetReadLimit(agentReadLimit)
+	ctx, cancel := context.WithCancel(context.Background())
+	ac := &agentConn{nodeID: node.ID, gen: h.seq.Add(1), conn: conn, ctx: ctx, cancel: cancel,
+		out: make(chan protocol.Envelope, agentQueue), owned: map[string]ownEntry{}}
+	defer h.agentGone(ac)
+
+	hello, err := readHello(ctx, conn)
+	if err != nil {
+		slog.Warn("agente não enviou hello", "node", node.ID, "error", err.Error())
+		_ = conn.Close(websocket.StatusPolicyViolation, "hello esperado")
+		return
+	}
+	go h.agentWriter(ac)
+	go pinger(ctx, cancel, conn)
+
+	statuses := h.reconcile(node.ID, hello)
+	if !h.register(ac) {
+		return // a newer connection for this node already registered
+	}
+	slog.Info("agente conectado", "node", node.ID, "version", hello.AgentVersion)
+	online := true
+	h.Broadcast(Event{Type: "node.status", NodeID: node.ID, Online: &online})
+	for _, ev := range statuses {
+		h.Broadcast(ev)
+	}
+	h.agentReader(ac)
+}
+
+func readHello(ctx context.Context, conn *websocket.Conn) (protocol.Hello, error) {
+	var hello protocol.Hello
+	rctx, cancel := context.WithTimeout(ctx, helloTimeout)
+	defer cancel()
+	_, data, err := conn.Read(rctx)
+	if err != nil {
+		return hello, err
+	}
+	var env protocol.Envelope
+	if err := json.Unmarshal(data, &env); err != nil {
+		return hello, err
+	}
+	if env.Type != protocol.TypeHello {
+		return hello, fmt.Errorf("primeira mensagem %q", env.Type)
+	}
+	return hello, env.Decode(&hello)
+}
+
+// validStatus reports whether st is a status an agent may report.
+func validStatus(st protocol.BotStatus) bool {
+	switch st {
+	case protocol.StatusRunning, protocol.StatusRestarting, protocol.StatusStopped, protocol.StatusFailed,
+		protocol.StatusInstalling, protocol.StatusInstallFailed, protocol.StatusMissing:
+		return true
+	}
+	return false
+}
+
+// reconcile stores the hello's node info and sets every DB bot of the node to the status the
+// agent reported (missing when absent). Bots of other nodes are never touched.
+func (h *Hub) reconcile(nodeID string, hello protocol.Hello) []Event {
+	if err := h.st.UpdateNodeInfo(nodeID, hello, time.Now()); err != nil {
+		slog.Warn("falha ao salvar dados da máquina", "node", nodeID, "error", err.Error())
+	}
+	reported := make(map[string]protocol.BotStatus, len(hello.Bots))
+	for _, b := range hello.Bots {
+		if validStatus(b.Status) {
+			reported[b.ID] = b.Status
+		}
+	}
+	bots, err := h.st.ListBots()
+	if err != nil {
+		slog.Error("falha ao listar bots", "error", err.Error())
+		return nil
+	}
+	var evs []Event
+	for _, b := range bots {
+		if b.NodeID != nodeID {
+			continue
+		}
+		st, ok := reported[b.ID]
+		if !ok {
+			st = protocol.StatusMissing
+		}
+		if st != b.Status {
+			if err := h.st.SetBotStatus(b.ID, st); err != nil {
+				slog.Warn("falha ao salvar status", "bot", b.ID, "error", err.Error())
+				continue
+			}
+		}
+		evs = append(evs, Event{Type: "bot.status", NodeID: nodeID, BotID: b.ID, Status: st})
+	}
+	return evs
+}
+
+// register makes ac the node's live connection, closing any previous one, and replays the
+// subscriptions the browsers currently need. It refuses ac (and closes it) if a connection
+// accepted after it is already live.
+func (h *Hub) register(ac *agentConn) bool {
+	h.mu.Lock()
+	old := h.agents[ac.nodeID]
+	if old != nil && old.gen > ac.gen {
+		h.mu.Unlock()
+		ac.cancel()
+		return false
+	}
+	h.agents[ac.nodeID] = ac
+	if len(h.browsers) > 0 {
+		h.enqueueLocked(ac, protocol.TypeMetricsSub, nil)
+	}
+	for botID, ls := range h.logSubs {
+		if ls.nodeID == ac.nodeID {
+			h.enqueueLocked(ac, protocol.TypeLogsSub, protocol.BotRef{BotID: botID})
+		}
+	}
+	h.mu.Unlock()
+	if old != nil {
+		slog.Info("nova conexão substitui a anterior", "node", ac.nodeID)
+		old.cancel()
+	}
+	return true
+}
+
+// agentGone tears down ac. Only the node's current connection marks the node offline.
+func (h *Hub) agentGone(ac *agentConn) {
+	ac.cancel()
+	_ = ac.conn.CloseNow()
+	h.mu.Lock()
+	current := h.agents[ac.nodeID] == ac
+	if current {
+		delete(h.agents, ac.nodeID)
+		delete(h.metrics, ac.nodeID)
+	}
+	h.mu.Unlock()
+	if current {
+		slog.Info("agente desconectado", "node", ac.nodeID)
+		offline := false
+		h.Broadcast(Event{Type: "node.status", NodeID: ac.nodeID, Online: &offline})
+	}
+}
+
+// enqueueLocked queues a fire-and-forget request (its reply is ignored). Called with h.mu held,
+// which keeps subscribe/unsubscribe ordered. A full queue means the agent is stuck: the
+// connection is dropped, the agent clears its subscriptions and they are replayed on reconnect.
+func (h *Hub) enqueueLocked(ac *agentConn, typ string, payload any) {
+	env, err := protocol.NewEnvelope("", typ, payload)
+	if err != nil {
+		return
+	}
+	select {
+	case ac.out <- env:
+	default:
+		slog.Warn("fila do agente cheia; desconectando", "node", ac.nodeID)
+		ac.cancel()
+	}
+}
+
+func (h *Hub) agentWriter(ac *agentConn) {
+	for {
+		select {
+		case <-ac.ctx.Done():
+			return
+		case env := <-ac.out:
+			b, err := json.Marshal(env)
+			if err != nil {
+				continue
+			}
+			wctx, cancel := context.WithTimeout(ac.ctx, writeTimeout)
+			err = ac.conn.Write(wctx, websocket.MessageText, b)
+			cancel()
+			if err != nil {
+				slog.Warn("falha ao enviar ao agente", "node", ac.nodeID, "error", err.Error())
+				ac.cancel()
+				return
+			}
+		}
+	}
+}
+
+// pinger pings every 30 s; a failed ping closes the connection.
+func pinger(ctx context.Context, cancel context.CancelFunc, conn *websocket.Conn) {
+	t := time.NewTicker(pingEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			pctx, pcancel := context.WithTimeout(ctx, pingTimeout)
+			err := conn.Ping(pctx)
+			pcancel()
+			if err != nil {
+				cancel()
+				_ = conn.CloseNow()
+				return
+			}
+		}
+	}
+}
+
+func (h *Hub) agentReader(ac *agentConn) {
+	for {
+		_, data, err := ac.conn.Read(ac.ctx)
+		if err != nil {
+			return
+		}
+		var env protocol.Envelope
+		if err := json.Unmarshal(data, &env); err != nil {
+			slog.Warn("mensagem inválida do agente", "node", ac.nodeID)
+			continue
+		}
+		switch env.Type {
+		case protocol.TypeReply:
+			h.deliver(ac, env)
+		case protocol.TypeBotStatus:
+			h.onBotStatus(ac, env)
+		case protocol.TypeLog:
+			h.onLog(ac, env)
+		case protocol.TypeMetrics:
+			h.onMetrics(ac, env)
+		default:
+			slog.Debug("evento desconhecido do agente ignorado", "node", ac.nodeID, "type", env.Type)
+		}
+	}
+}
+
+// deliver hands a reply to its Call, but only if that Call was sent over this connection.
+func (h *Hub) deliver(ac *agentConn, env protocol.Envelope) {
+	if env.ID == "" {
+		return
+	}
+	h.mu.Lock()
+	p := h.pending[env.ID]
+	if p != nil && p.ac == ac {
+		delete(h.pending, env.ID)
+	} else {
+		p = nil
+	}
+	h.mu.Unlock()
+	if p != nil {
+		p.ch <- env
+	}
+}
+
+// owns reports whether botID belongs to ac's node (R16), caching answers for 30 s.
+func (h *Hub) owns(ac *agentConn, botID string) bool {
+	if !protocol.ValidBotID(botID) {
+		return false
+	}
+	now := time.Now()
+	if e, ok := ac.owned[botID]; ok && now.Sub(e.at) < ownCacheTTL {
+		return e.ok
+	}
+	b, err := h.st.GetBot(botID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return false // transient DB error: don't cache
+	}
+	ok := err == nil && b.NodeID == ac.nodeID
+	if err == nil && !ok {
+		slog.Warn("evento para bot de outra máquina ignorado", "node", ac.nodeID, "bot", botID)
+	}
+	if len(ac.owned) >= ownCacheMax {
+		clear(ac.owned)
+	}
+	ac.owned[botID] = ownEntry{ok: ok, at: now}
+	return ok
+}
+
+func (h *Hub) onBotStatus(ac *agentConn, env protocol.Envelope) {
+	var s protocol.BotState
+	if env.Decode(&s) != nil || !validStatus(s.Status) {
+		return
+	}
+	delete(ac.owned, s.ID) // status changes are rare: always check the DB
+	if !h.owns(ac, s.ID) {
+		return
+	}
+	if err := h.st.SetBotStatus(s.ID, s.Status); err != nil {
+		slog.Warn("falha ao salvar status", "bot", s.ID, "error", err.Error())
+		return
+	}
+	h.Broadcast(Event{Type: "bot.status", NodeID: ac.nodeID, BotID: s.ID, Status: s.Status})
+}
+
+func (h *Hub) onLog(ac *agentConn, env protocol.Envelope) {
+	var l protocol.LogLine
+	if env.Decode(&l) != nil || !h.owns(ac, l.BotID) {
+		return
+	}
+	if len(l.Line) > maxLogLine {
+		l.Line = strings.ToValidUTF8(l.Line[:maxLogLine], "")
+	}
+	data, err := json.Marshal(Event{Type: "log", NodeID: ac.nodeID, BotID: l.BotID, Log: &l})
+	if err != nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if l.Source == "install" {
+		r := h.installLogs[l.BotID]
+		if r == nil {
+			r = &ring{}
+			h.installLogs[l.BotID] = r
+		}
+		r.add(l)
+	}
+	if ls := h.logSubs[l.BotID]; ls != nil {
+		for b := range ls.browsers {
+			h.sendBrowserLocked(b, data)
+		}
+	}
+}
+
+func (h *Hub) onMetrics(ac *agentConn, env protocol.Envelope) {
+	var m protocol.Metrics
+	if env.Decode(&m) != nil {
+		return
+	}
+	bots := m.Bots[:0:0]
+	for _, b := range m.Bots {
+		if h.owns(ac, b.BotID) {
+			bots = append(bots, b)
+		}
+	}
+	m.Bots = bots
+	h.mu.Lock()
+	current := h.agents[ac.nodeID] == ac
+	if current {
+		h.metrics[ac.nodeID] = m
+	}
+	h.mu.Unlock()
+	if current {
+		h.Broadcast(Event{Type: "metrics", NodeID: ac.nodeID, Metrics: &m})
+	}
+}
+
+// Call sends a command to the node's agent and waits for the reply, decoding its payload into
+// out (if non-nil). Without a ctx deadline it times out after 30 s. A reply error becomes the
+// returned error; a lost connection yields ErrNodeOffline.
+func (h *Hub) Call(ctx context.Context, nodeID, typ string, payload any, out any) error {
+	if !protocol.IsAgentCommand(typ) {
+		return fmt.Errorf("comando desconhecido: %q", typ)
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, callTimeout)
+		defer cancel()
+	}
+	id := strconv.FormatUint(h.seq.Add(1), 36)
+	env, err := protocol.NewEnvelope(id, typ, payload)
+	if err != nil {
+		return err
+	}
+	p := &pendingCall{ch: make(chan protocol.Envelope, 1)}
+	h.mu.Lock()
+	ac := h.agents[nodeID]
+	if ac == nil {
+		h.mu.Unlock()
+		return ErrNodeOffline
+	}
+	p.ac = ac
+	h.pending[id] = p
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		delete(h.pending, id)
+		h.mu.Unlock()
+	}()
+
+	select {
+	case ac.out <- env:
+	case <-ac.ctx.Done():
+		return ErrNodeOffline
+	case <-ctx.Done():
+		return ctxErr(ctx)
+	}
+	select {
+	case rep := <-p.ch:
+		return decodeReply(rep, out)
+	case <-ac.ctx.Done():
+		select { // a reply that raced the disconnect still counts
+		case rep := <-p.ch:
+			return decodeReply(rep, out)
+		default:
+			return ErrNodeOffline
+		}
+	case <-ctx.Done():
+		return ctxErr(ctx)
+	}
+}
+
+func ctxErr(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return ErrTimeout
+	}
+	return ctx.Err()
+}
+
+func decodeReply(rep protocol.Envelope, out any) error {
+	if rep.Error != "" {
+		return errors.New(rep.Error)
+	}
+	if out != nil && len(rep.Payload) > 0 {
+		if err := json.Unmarshal(rep.Payload, out); err != nil {
+			return fmt.Errorf("resposta inválida da máquina: %w", err)
+		}
+	}
+	return nil
+}
+
+// Online reports whether the node has a live agent connection.
+func (h *Hub) Online(nodeID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.agents[nodeID] != nil
+}
+
+// LatestMetrics returns the last metrics sample of a connected node.
+func (h *Hub) LatestMetrics(nodeID string) (protocol.Metrics, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	m, ok := h.metrics[nodeID]
+	return m, ok
+}
+
+// InstallLog returns (a copy of) the last 500 install log lines of a bot.
+func (h *Hub) InstallLog(botID string) []protocol.LogLine {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if r := h.installLogs[botID]; r != nil {
+		return r.lines()
+	}
+	return []protocol.LogLine{}
+}
+
+// ClearInstallLog forgets a bot's install log (called before a new deploy).
+func (h *Hub) ClearInstallLog(botID string) {
+	h.mu.Lock()
+	delete(h.installLogs, botID)
+	h.mu.Unlock()
+}
