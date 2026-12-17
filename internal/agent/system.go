@@ -83,10 +83,22 @@ func (s *System) StartUnit(id string) error {
 		return err
 	}
 	unit := s.Lay.UnitName(id)
-	for _, a := range []string{"reset-failed", "enable", "start"} {
+	if err := s.resetFailed(unit); err != nil {
+		return err
+	}
+	for _, a := range []string{"enable", "start"} {
 		if err := s.run("systemctl", a, unit); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// resetFailed clears a unit's failed/start-limit state. A unit systemd has not loaded yet
+// (a bot's first start) has no such state, and systemctl reports it as an error: ignore that.
+func (s *System) resetFailed(unit string) error {
+	if err := s.run("systemctl", "reset-failed", unit); err != nil && !isUnitMissing(err) {
+		return err
 	}
 	return nil
 }
@@ -126,7 +138,7 @@ func (s *System) RestartUnit(id string) error {
 		return err
 	}
 	unit := s.Lay.UnitName(id)
-	if err := s.run("systemctl", "reset-failed", unit); err != nil {
+	if err := s.resetFailed(unit); err != nil {
 		return err
 	}
 	return s.run("systemctl", "restart", unit)

@@ -256,3 +256,24 @@ func TestSystemCommandsHaveDeadline(t *testing.T) {
 		t.Fatalf("commands without a timeout (a hung systemctl would hold the bot's lock forever): %v", f.Unbounded)
 	}
 }
+
+// A unit systemd has never loaded (a bot's first start) makes reset-failed exit 1 with
+// "not loaded"; that is not a failure to start.
+func TestStartAndRestartIgnoreResetFailedOnUnloadedUnit(t *testing.T) {
+	notLoaded := errors.New("exit status 1: Failed to reset failed state of unit " + testUnit + ": Unit " + testUnit + " not loaded.")
+	f := (&FakeRunner{}).On("systemctl reset-failed", "", notLoaded)
+	if err := newSys(f).StartUnit(testID); err != nil {
+		t.Fatalf("StartUnit: %v", err)
+	}
+	if want := []string{"systemctl reset-failed " + testUnit, "systemctl enable " + testUnit, "systemctl start " + testUnit}; !reflect.DeepEqual(f.Calls, want) {
+		t.Fatalf("calls = %v", f.Calls)
+	}
+	f = (&FakeRunner{}).On("systemctl reset-failed", "", notLoaded)
+	if err := newSys(f).RestartUnit(testID); err != nil {
+		t.Fatalf("RestartUnit: %v", err)
+	}
+	f = (&FakeRunner{}).On("systemctl reset-failed", "", errors.New("exit status 1: Access denied"))
+	if err := newSys(f).StartUnit(testID); err == nil {
+		t.Fatal("a real reset-failed error must still fail StartUnit")
+	}
+}
