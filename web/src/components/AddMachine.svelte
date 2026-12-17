@@ -38,7 +38,7 @@
   }
 </script>
 
-<Modal bind:open title="Adicionar máquina" locked={!!result}>
+<Modal bind:open title={result ? 'Instale o agente' : 'Adicionar máquina'} icon={result ? 'bi-terminal' : 'bi-hdd-rack'} locked={!!result}>
   {#if !result}
     <form class="form" onsubmit={create} novalidate>
       <p class="muted">Dê um nome para reconhecer esta VPS no painel.</p>
@@ -60,7 +60,7 @@
       <div class="buttons">
         <button class="btn btn-ghost" type="button" onclick={() => (open = false)}>Cancelar</button>
         <button class="btn btn-primary" type="submit" disabled={busy}>
-          {busy ? 'Gerando…' : 'Gerar comando de instalação'}
+          <i class="bi bi-terminal" aria-hidden="true"></i>{busy ? 'Gerando…' : 'Gerar comando de instalação'}
         </button>
       </div>
     </form>
@@ -71,12 +71,16 @@
         agente e conecta a máquina ao painel.
       </p>
       <CopyField text={result.installCommand} />
-      <div class="warning" role="note">
-        <strong>Este comando só aparece uma vez</strong>
-        <p>Ele contém a chave da máquina. Se perder, remova a máquina e adicione de novo.</p>
+      <div class="note-warn" role="note">
+        <div>
+          <strong>Este comando só aparece uma vez</strong>
+          <p>Ele contém a chave da máquina. Se perder, remova a máquina e adicione de novo.</p>
+        </div>
       </div>
       <div class="buttons">
-        <button class="btn btn-primary" type="button" onclick={() => (open = false)}>Concluir</button>
+        <button class="btn btn-primary" type="button" onclick={() => (open = false)}>
+          <i class="bi bi-check2" aria-hidden="true"></i>Concluir
+        </button>
       </div>
     </div>
   {/if}
@@ -92,16 +96,5 @@
     justify-content: flex-end;
     gap: 8px;
     flex-wrap: wrap;
-  }
-  .warning {
-    display: grid;
-    gap: 2px;
-    padding: 12px 14px;
-    border: 1px solid #6b5420;
-    border-left: 3px solid var(--accent);
-    border-radius: var(--r-sm);
-    background: #2a2414;
-    color: #fbe7b5;
-    font-size: 0.9rem;
   }
 </style>

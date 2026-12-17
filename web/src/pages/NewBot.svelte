@@ -2,12 +2,14 @@
   // Novo bot: drop the zip → form pre-filled from the server's detection → POST /api/bots.
   import { onMount, tick } from 'svelte'
   import { api } from '../lib/api.js'
+  import { onNodeUpdated } from '../lib/live.js'
   import { navigate } from '../lib/router.js'
   import { rowsToEnv } from '../lib/checks.js'
-  import { languageLabel, formatMB } from '../lib/format.js'
+  import { languageLabel, languageIcon, formatMB } from '../lib/format.js'
   import { toast } from '../lib/toast.js'
   import ZipDrop from '../components/ZipDrop.svelte'
   import EnvEditor from '../components/EnvEditor.svelte'
+  import NodeMark from '../components/NodeMark.svelte'
 
   let upload = $state(null) // {uploadId, fileCount, fileName, detection}
   let nodes = $state([])
@@ -23,7 +25,7 @@
   let sending = $state(false)
   let error = $state('')
   let nodeError = $state('')
-  let machineSelect = $state(null)
+  let machinePicker = $state(null)
 
   const det = $derived(upload?.detection)
   const heavy = $derived((det?.heavyDeps?.length ?? 0) > 0)
@@ -37,7 +39,11 @@
     }
   }
 
-  onMount(loadNodes)
+  // Machines renamed or restyled meanwhile show up with their new look.
+  onMount(() => {
+    loadNodes()
+    return onNodeUpdated(loadNodes)
+  })
 
   function nameFrom(fileName) {
     const base = fileName.replace(/\.zip$/i, '').replace(/[\s_]+/g, ' ').trim()
@@ -93,8 +99,9 @@
       if (err.status === 401) return
       if (err.status === 409 && err.data?.needsChoice) {
         nodeError = err.message
-        await tick() // the fieldset must be enabled again before the select can take focus
-        machineSelect?.focus()
+        await tick() // the fieldset must be enabled again before a radio can take focus
+        const radios = machinePicker?.querySelectorAll('input:not(:disabled)') ?? []
+        ;([...radios].find((r) => r.checked) ?? radios[0])?.focus()
       } else {
         error = err.message
       }
@@ -103,7 +110,7 @@
 </script>
 
 <section class="page narrow">
-  <a class="crumb" href="#/bots">Bots</a>
+  <a class="crumb" href="#/bots"><i class="bi bi-chevron-left" aria-hidden="true"></i>Bots</a>
   <div class="page-head">
     <div>
       <h1>Novo bot</h1>
@@ -116,24 +123,31 @@
   {:else}
     <form class="form" onsubmit={submit} novalidate>
       <div class="file panel">
-        <div>
+        <span class="file-icon" aria-hidden="true">
+          <i class="bi {det.ambiguous ? 'bi-file-earmark-zip' : languageIcon(det.language)}"></i>
+        </span>
+        <div class="file-text">
           <p class="fname">{upload.fileName}</p>
           <p class="muted small">
             {upload.fileCount === 1 ? '1 arquivo' : `${upload.fileCount} arquivos`}.
             {det.ambiguous ? 'Tem package.json e requirements.txt.' : `${languageLabel(det.language)} detectado.`}
           </p>
         </div>
-        <button class="btn btn-sm btn-ghost" type="button" onclick={restart} disabled={sending}>Trocar arquivo</button>
+        <button class="btn btn-sm btn-ghost" type="button" onclick={restart} disabled={sending}>
+          <i class="bi bi-arrow-repeat" aria-hidden="true"></i>Trocar arquivo
+        </button>
       </div>
 
       {#if det.warnings?.length}
-        <ul class="warnings">
-          {#each det.warnings as w, i (i)}<li>{w}</li>{/each}
-        </ul>
+        <div class="note-warn">
+          <ul class="warnings">
+            {#each det.warnings as w, i (i)}<li>{w}</li>{/each}
+          </ul>
+        </div>
       {/if}
 
       <fieldset class="panel group" disabled={sending}>
-        <legend>Bot</legend>
+        <legend><i class="bi bi-robot" aria-hidden="true"></i>Bot</legend>
         <div class="field">
           <label for="nb-name">Nome</label>
           <input id="nb-name" class="input" maxlength="40" required bind:value={name} />
@@ -157,46 +171,59 @@
       </fieldset>
 
       <fieldset class="panel group" disabled={sending}>
-        <legend>Onde roda</legend>
-        <div class="two">
-          <div class="field">
-            <label for="nb-mem">Limite de RAM (MB)</label>
-            <input id="nb-mem" class="input num" type="number" min="32" max="900" step="16" required bind:value={memoryMb} />
-            {#if heavy}
-              <p class="hint suggest">Sugestão: 256 MB (usa voz/imagens)</p>
-            {:else}
-              <p class="hint">Entre 32 e 900 MB. 128 MB servem para a maioria dos bots.</p>
-            {/if}
-          </div>
-          <div class="field">
-            <label for="nb-node">Máquina</label>
-            <select
-              id="nb-node"
-              class="input"
-              bind:this={machineSelect}
-              bind:value={nodeId}
-              aria-invalid={nodeError ? 'true' : undefined}
-              aria-describedby={nodeError ? 'nb-node-err' : 'nb-node-hint'}
-            >
-              <option value="auto">Automático</option>
-              {#each nodes as n (n.id)}
-                <option value={n.id} disabled={!n.online}>
-                  {n.name}{n.online ? ` (${formatMB(n.reservedMb)} reservados de ${formatMB(n.totalMb)})` : ' (offline)'}
-                </option>
-              {/each}
-            </select>
-            {#if nodeError}
-              <p class="form-error" id="nb-node-err" role="alert">{nodeError} Escolha uma máquina.</p>
-            {:else}
-              <p class="hint" id="nb-node-hint">Automático escolhe a máquina online com mais RAM livre.</p>
-            {/if}
-            {#if nodesError}<p class="hint">{nodesError}</p>{/if}
-          </div>
+        <legend><i class="bi bi-hdd-rack" aria-hidden="true"></i>Onde roda</legend>
+        <div class="field mem">
+          <label for="nb-mem">Limite de RAM (MB)</label>
+          <input id="nb-mem" class="input num" type="number" min="32" max="900" step="16" required bind:value={memoryMb} />
+          {#if heavy}
+            <p class="hint suggest">Sugestão: 256 MB (usa voz/imagens)</p>
+          {:else}
+            <p class="hint">Entre 32 e 900 MB. 128 MB servem para a maioria dos bots.</p>
+          {/if}
         </div>
+
+        <fieldset
+          class="machines"
+          bind:this={machinePicker}
+          class:invalid={!!nodeError}
+          aria-describedby={nodeError ? 'nb-node-err' : 'nb-node-hint'}
+        >
+          <legend class="label">Máquina</legend>
+          <div class="opts">
+            <label class="opt">
+              <input class="sr-only" type="radio" name="nb-node" value="auto" bind:group={nodeId} />
+              <span class="auto-mark" aria-hidden="true"><i class="bi bi-stars"></i></span>
+              <span class="opt-text">
+                <strong>Automático</strong>
+                <span>Mais RAM livre</span>
+              </span>
+              <i class="bi bi-check-circle-fill tick" aria-hidden="true"></i>
+            </label>
+            {#each nodes as n (n.id)}
+              <label class="opt" class:off={!n.online}>
+                <input class="sr-only" type="radio" name="nb-node" value={n.id} disabled={!n.online} bind:group={nodeId} />
+                <NodeMark node={n} size="sm" />
+                <span class="opt-text">
+                  <strong>{n.name}</strong>
+                  <span class="num">
+                    {n.online ? `${formatMB(n.reservedMb)} reservados de ${formatMB(n.totalMb)}` : 'offline'}
+                  </span>
+                </span>
+                <i class="bi bi-check-circle-fill tick" aria-hidden="true"></i>
+              </label>
+            {/each}
+          </div>
+        </fieldset>
+        {#if nodeError}
+          <p class="form-error" id="nb-node-err" role="alert">{nodeError} Escolha uma máquina.</p>
+        {:else}
+          <p class="hint" id="nb-node-hint">Automático escolhe a máquina online com mais RAM livre.</p>
+        {/if}
+        {#if nodesError}<p class="hint">{nodesError}</p>{/if}
       </fieldset>
 
       <fieldset class="panel group" disabled={sending}>
-        <legend>Variáveis de ambiente</legend>
+        <legend><i class="bi bi-key" aria-hidden="true"></i>Variáveis de ambiente</legend>
         <EnvEditor bind:rows={envRows} disabled={sending} />
       </fieldset>
 
@@ -205,7 +232,7 @@
       <div class="actions">
         <a class="btn btn-ghost" href="#/bots">Cancelar</a>
         <button class="btn btn-primary" type="submit" disabled={sending}>
-          {sending ? 'Criando…' : 'Criar bot'}
+          <i class="bi bi-rocket-takeoff" aria-hidden="true"></i>{sending ? 'Criando…' : 'Criar bot'}
         </button>
       </div>
     </form>
@@ -222,60 +249,160 @@
   }
   .file {
     display: flex;
-    justify-content: space-between;
     align-items: center;
-    gap: 12px;
+    gap: 14px;
     padding: 14px 16px;
-    box-shadow: inset 3px 0 0 var(--meter);
+  }
+  .file-icon {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 40px;
+    height: 40px;
+    border: 1px solid var(--border-strong);
+    border-radius: 11px;
+    background: var(--raised);
+    font-size: 1.15rem;
+  }
+  .file-text {
+    flex: 1;
+    min-width: 0;
   }
   .fname {
     font-weight: 600;
     overflow-wrap: anywhere;
   }
   .small {
-    font-size: 0.86rem;
+    font-size: 0.85rem;
   }
   .warnings {
     margin: 0;
-    padding: 10px 12px 10px 30px;
-    border: 1px solid #6a5420;
-    border-radius: var(--r-sm);
-    background: #2a2414;
-    color: #fde68a;
-    font-size: 0.88rem;
+    padding-left: 18px;
   }
   .group {
     display: grid;
-    gap: 14px;
+    gap: 16px;
     margin: 0;
-    padding: 18px 20px 20px;
+    padding: 20px;
     min-width: 0;
   }
-  .group legend {
+  .group > legend {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     float: left;
     margin-bottom: 2px;
     font-weight: 650;
   }
-  .two {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr);
-    gap: 14px;
+  .group > legend .bi {
+    color: var(--muted);
+  }
+  .mem {
+    max-width: 280px;
   }
   .mono {
     font-family: var(--mono);
-    font-size: 0.9rem;
+    font-size: 0.85rem;
   }
   .suggest {
-    color: #fde68a;
+    color: var(--warn-ink);
+  }
+  .machines {
+    display: grid;
+    gap: 8px;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+  .machines legend {
+    float: left;
+    margin-bottom: 8px;
+  }
+  .opts {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 8px;
+    clear: both;
+  }
+  .opt {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    background: var(--bg);
+    cursor: pointer;
+    transition:
+      border-color var(--t-fast),
+      background var(--t-fast);
+  }
+  .opt:hover {
+    border-color: var(--border-strong);
+  }
+  .opt:has(input:checked) {
+    border-color: var(--text);
+    background: var(--raised);
+  }
+  .opt:has(input:focus-visible) {
+    outline: 2px solid var(--text);
+    outline-offset: 2px;
+  }
+  .opt.off {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  .machines.invalid .opt {
+    border-color: rgb(239 68 68 / 0.45);
+  }
+  .auto-mark {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 28px;
+    height: 28px;
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    background: var(--raised);
+    font-size: 0.85rem;
+  }
+  .opt-text {
+    display: grid;
+    flex: 1;
+    min-width: 0;
+    line-height: 1.35;
+  }
+  .opt-text strong,
+  .opt-text span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .opt-text strong {
+    font-size: 0.9rem;
+    font-weight: 600;
+  }
+  .opt-text span {
+    color: var(--muted);
+    font-size: 0.78rem;
+  }
+  .tick {
+    color: var(--text);
+    opacity: 0;
+    transform: scale(0.6);
+    transition:
+      opacity var(--t-fast),
+      transform var(--t) var(--ease);
+  }
+  .opt:has(input:checked) .tick {
+    opacity: 1;
+    transform: none;
   }
   .actions {
     display: flex;
     justify-content: flex-end;
     gap: 8px;
-  }
-  @media (max-width: 640px) {
-    .two {
-      grid-template-columns: minmax(0, 1fr);
-    }
   }
 </style>

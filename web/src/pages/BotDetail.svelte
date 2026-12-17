@@ -1,8 +1,8 @@
 <script>
   import { onMount, untrack } from 'svelte'
   import { api } from '../lib/api.js'
-  import { botStatus, nodeOnline, metrics, connected, primeBots, primeNodes } from '../lib/live.js'
-  import { displayStatus, formatMB, formatPercent, languageLabel, statusTone } from '../lib/format.js'
+  import { botStatus, nodeOnline, metrics, connected, primeBots, primeNodes, onNodeUpdated } from '../lib/live.js'
+  import { displayStatus, formatMB, formatPercent, languageIcon, languageLabel, statusTone } from '../lib/format.js'
   import { toast } from '../lib/toast.js'
   import StatusBadge from '../components/StatusBadge.svelte'
   import UsageBar from '../components/UsageBar.svelte'
@@ -10,10 +10,12 @@
   import BotEnv from '../components/BotEnv.svelte'
   import BotSettings from '../components/BotSettings.svelte'
   import UpdateDialog from '../components/UpdateDialog.svelte'
+  import NodeMark from '../components/NodeMark.svelte'
 
   let { id } = $props()
 
   let bot = $state(null)
+  let node = $state(null) // the bot's machine, for its name, icon and colour
   let notFound = $state(false)
   let loadError = $state('')
   let tab = $state('console')
@@ -22,9 +24,9 @@
   let settingsKey = $state(0) // remount the settings form after an outside change
 
   const TABS = [
-    { id: 'console', label: 'Console' },
-    { id: 'env', label: 'Variáveis' },
-    { id: 'settings', label: 'Configurações' },
+    { id: 'console', label: 'Console', icon: 'bi-terminal' },
+    { id: 'env', label: 'Variáveis', icon: 'bi-key' },
+    { id: 'settings', label: 'Configurações', icon: 'bi-sliders' },
   ]
 
   async function load() {
@@ -33,6 +35,7 @@
       primeNodes(nodes)
       primeBots([b])
       bot = b
+      node = nodes.find((n) => n.id === b.nodeId) ?? null
       loadError = ''
     } catch (e) {
       if (e.status === 404) notFound = true
@@ -40,7 +43,21 @@
     }
   }
 
-  onMount(load)
+  async function loadNode() {
+    try {
+      const nodes = await api('GET', '/api/nodes')
+      if (bot) node = nodes.find((n) => n.id === bot.nodeId) ?? null
+    } catch {
+      // The machine's look is decorative; the next full load retries.
+    }
+  }
+
+  onMount(() => {
+    load()
+    return onNodeUpdated((ids) => {
+      if (bot && ids.includes(bot.nodeId)) loadNode()
+    })
+  })
 
   let wasConnected = false
   $effect(() => {
@@ -104,46 +121,68 @@
 </script>
 
 <section class="page">
-  <a class="crumb" href="#/bots">Bots</a>
+  <a class="crumb" href="#/bots"><i class="bi bi-chevron-left" aria-hidden="true"></i>Bots</a>
 
   {#if notFound}
     <div class="empty">
+      <span class="icon" aria-hidden="true"><i class="bi bi-question-circle"></i></span>
       <h2>Bot não encontrado</h2>
       <p>Ele pode ter sido apagado.</p>
-      <a class="btn" href="#/bots">Ir para os bots</a>
+      <a class="btn" href="#/bots"><i class="bi bi-robot" aria-hidden="true"></i>Ir para os bots</a>
     </div>
   {:else if loadError}
-    <div class="empty">
+    <div class="empty failed">
+      <span class="icon" aria-hidden="true"><i class="bi bi-exclamation-triangle"></i></span>
       <h2>Não foi possível carregar o bot</h2>
       <p>{loadError}</p>
-      <button class="btn" type="button" onclick={load}>Tentar de novo</button>
+      <button class="btn" type="button" onclick={load}><i class="bi bi-arrow-clockwise" aria-hidden="true"></i>Tentar de novo</button>
     </div>
   {:else if !bot}
-    <p class="loading" role="status">Carregando bot…</p>
-  {:else}
-    <header class="head {statusTone(status)}">
-      <div class="title">
-        <div class="name-line">
-          <h1>{bot.name}</h1>
-          <StatusBadge {status} />
+    <div class="head panel" role="status" aria-label="Carregando bot…">
+      <div class="skeleton-row">
+        <span class="skeleton" style="width: 48px; height: 48px; border-radius: 13px"></span>
+        <div style="display: grid; gap: 10px; flex: 1">
+          <span class="skeleton" style="width: 40%; height: 20px"></span>
+          <span class="skeleton" style="width: 60%; height: 12px"></span>
         </div>
-        <dl class="facts">
-          <div><dt>Máquina</dt><dd>{bot.nodeName || '—'}</dd></div>
-          <div><dt>Linguagem</dt><dd>{languageLabel(bot.language)}</dd></div>
-          <div><dt>Entrada</dt><dd class="mono">{bot.entry}</dd></div>
-        </dl>
+      </div>
+      <span class="skeleton" style="height: 6px"></span>
+      <span class="sr-only">Carregando bot…</span>
+    </div>
+  {:else}
+    <header class="head panel {statusTone(status)}">
+      <div class="title">
+        <span class="lang" aria-hidden="true"><i class="bi {languageIcon(bot.language)}"></i></span>
+        <div class="title-text">
+          <div class="name-line">
+            <h1>{bot.name}</h1>
+            <StatusBadge {status} />
+          </div>
+          <dl class="facts">
+            <div>
+              <dt>Máquina</dt>
+              <dd class="machine">
+                {#if node}<NodeMark {node} size="xs" />{/if}
+                <a href="#/machines">{node?.name || bot.nodeName || '—'}</a>
+              </dd>
+            </div>
+            <div><dt>Linguagem</dt><dd>{languageLabel(bot.language)}</dd></div>
+            <div><dt>Entrada</dt><dd class="mono">{bot.entry}</dd></div>
+          </dl>
+        </div>
       </div>
 
       <div class="gauges">
         <UsageBar
           label="RAM"
+          icon="bi-memory"
           value={usedMB}
           max={bot.memoryMb}
           detail="{formatMB(Math.round(usedMB ?? 0))} de {formatMB(bot.memoryMb)}"
           emptyText="limite de {formatMB(bot.memoryMb)}"
         />
         <div class="cpu">
-          <span class="k">CPU</span>
+          <span class="k"><i class="bi bi-cpu" aria-hidden="true"></i>CPU</span>
           <span class="v num">{live && metric ? formatPercent(metric.cpuPercent) : '—'}</span>
         </div>
       </div>
@@ -151,18 +190,18 @@
       <div class="controls" title={offline ? 'A máquina está offline' : undefined}>
         {#if live}
           <button class="btn" type="button" disabled={!!pending || offline} onclick={() => act('stop')}>
-            {pending === 'stop' ? VERB.stop : 'Desligar'}
+            <i class="bi bi-stop-fill" aria-hidden="true"></i>{pending === 'stop' ? VERB.stop : 'Desligar'}
           </button>
         {:else}
-          <button class="btn" type="button" disabled={!!pending || offline || installing} onclick={() => act('start')}>
-            {pending === 'start' ? VERB.start : 'Ligar'}
+          <button class="btn btn-primary" type="button" disabled={!!pending || offline || installing} onclick={() => act('start')}>
+            <i class="bi bi-play-fill" aria-hidden="true"></i>{pending === 'start' ? VERB.start : 'Ligar'}
           </button>
         {/if}
         <button class="btn" type="button" disabled={!!pending || offline || installing} onclick={() => act('restart')}>
-          {pending === 'restart' ? VERB.restart : 'Reiniciar'}
+          <i class="bi bi-arrow-clockwise" class:spin={pending === 'restart'} aria-hidden="true"></i>{pending === 'restart' ? VERB.restart : 'Reiniciar'}
         </button>
         <button class="btn" type="button" disabled={offline || installing} onclick={() => (updateOpen = true)}>
-          Atualizar (novo zip)
+          <i class="bi bi-cloud-arrow-up" aria-hidden="true"></i>Atualizar (novo zip)
         </button>
       </div>
     </header>
@@ -178,21 +217,21 @@
           tabindex={tab === t.id ? 0 : -1}
           onclick={() => (tab = t.id)}
         >
-          {t.label}
+          <i class="bi {t.icon}" aria-hidden="true"></i>{t.label}
         </button>
       {/each}
     </div>
 
     <!-- The console stays mounted so switching tabs keeps its lines and subscription. -->
-    <div id="panel-console" role="tabpanel" aria-labelledby="tab-console" hidden={tab !== 'console'}>
+    <div id="panel-console" class="tabpanel" role="tabpanel" aria-labelledby="tab-console" hidden={tab !== 'console'}>
       <Console botId={id} nodeId={bot.nodeId} status={raw} />
     </div>
     {#if tab === 'env'}
-      <div id="panel-env" role="tabpanel" aria-labelledby="tab-env">
+      <div id="panel-env" class="tabpanel" role="tabpanel" aria-labelledby="tab-env">
         <BotEnv botId={id} />
       </div>
     {:else if tab === 'settings'}
-      <div id="panel-settings" role="tabpanel" aria-labelledby="tab-settings">
+      <div id="panel-settings" class="tabpanel" role="tabpanel" aria-labelledby="tab-settings">
         {#key settingsKey}
           <BotSettings {bot} {offline} busy={offline || installing} onchange={onSettingsChange} />
         {/key}
@@ -205,23 +244,37 @@
 
 <style>
   .head {
-    --edge: var(--idle);
     display: grid;
     grid-template-columns: minmax(0, 1.4fr) minmax(220px, 1fr);
-    gap: 18px 32px;
+    gap: 20px 32px;
     margin-bottom: 24px;
-    padding: 20px 22px 20px 24px;
-    border: 1px solid var(--line);
-    border-radius: var(--r-md);
-    background: var(--surface);
-    box-shadow: inset 3px 0 0 var(--edge);
+    padding: 22px 24px;
+    border-radius: var(--r-lg);
+    background:
+      radial-gradient(120% 120% at 0% 0%, rgb(255 255 255 / 0.03), transparent 55%),
+      var(--surface);
   }
-  .head.ok { --edge: var(--ok); }
-  .head.busy { --edge: var(--busy); }
-  .head.bad { --edge: var(--bad); }
-  .head.off { --edge: var(--off); }
-
+  .head[role='status'] {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .title {
+    display: flex;
+    align-items: flex-start;
+    gap: 16px;
+    min-width: 0;
+  }
+  .lang {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 48px;
+    height: 48px;
+    border: 1px solid var(--border-strong);
+    border-radius: 13px;
+    background: var(--raised);
+    font-size: 1.35rem;
+  }
+  .title-text {
     display: grid;
     gap: 12px;
     min-width: 0;
@@ -229,7 +282,7 @@
   .name-line {
     display: flex;
     align-items: center;
-    gap: 14px;
+    gap: 12px;
     flex-wrap: wrap;
   }
   h1 {
@@ -246,70 +299,120 @@
     min-width: 0;
   }
   dt {
-    font-size: 0.8rem;
+    font-size: 0.75rem;
     color: var(--muted);
   }
   dd {
     margin: 0;
+    font-size: 0.9rem;
     overflow-wrap: anywhere;
   }
+  .machine {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .machine a {
+    text-decoration: none;
+  }
+  .machine a:hover {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
   .mono {
-    font-family: var(--mono);
-    font-size: 0.9rem;
+    font-size: 0.84rem;
   }
   .gauges {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: end;
-    gap: 20px;
+    gap: 24px;
   }
   .cpu {
     display: grid;
     text-align: right;
   }
   .k {
-    font-size: 0.8rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    font-size: 0.8125rem;
     color: var(--muted);
   }
   .v {
-    font-size: 1.15rem;
+    font-size: 1.2rem;
     font-weight: 600;
+    letter-spacing: -0.02em;
   }
   .controls {
     grid-column: 1 / -1;
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
-    padding-top: 16px;
-    border-top: 1px solid var(--line);
+    padding-top: 18px;
+    border-top: 1px solid var(--border);
+  }
+  .spin {
+    animation: spin 0.9s linear infinite;
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
   .tabs {
     display: flex;
     gap: 4px;
-    margin-bottom: 18px;
-    border-bottom: 1px solid var(--line);
+    margin-bottom: 20px;
+    padding: 4px;
+    width: fit-content;
+    max-width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    background: var(--surface);
   }
   .tabs button {
-    margin-bottom: -1px;
-    padding: 10px 14px;
-    border: 0;
-    border-bottom: 2px solid transparent;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 14px;
+    border: 1px solid transparent;
+    border-radius: var(--r-sm);
     background: none;
     color: var(--muted);
     font: inherit;
+    font-size: 0.875rem;
     font-weight: 550;
+    white-space: nowrap;
     cursor: pointer;
+    transition:
+      background var(--t-fast),
+      color var(--t-fast);
   }
   .tabs button:hover {
     color: var(--text);
   }
   .tabs button[aria-selected='true'] {
-    border-bottom-color: var(--text);
+    border-color: var(--border-strong);
+    background: var(--raised);
     color: var(--text);
+  }
+  .tabpanel {
+    animation: rise var(--t) var(--ease);
   }
   @media (max-width: 960px) {
     .head {
       grid-template-columns: minmax(0, 1fr);
+    }
+  }
+  @media (max-width: 560px) {
+    .head {
+      padding: 18px 16px;
+    }
+    .lang {
+      display: none;
     }
   }
 </style>

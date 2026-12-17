@@ -59,21 +59,24 @@
 
 <form class="panel block" onsubmit={save} novalidate>
   <div class="head">
-    <h2>Variáveis de ambiente</h2>
+    <h2><i class="bi bi-key" aria-hidden="true"></i>Variáveis de ambiente</h2>
     <p class="muted">O bot reinicia ao salvar (se estiver ligado). Os valores ficam ocultos por padrão.</p>
   </div>
   {#if loadError}
     <p class="form-error" role="alert">{loadError}</p>
-    <div><button class="btn" type="button" onclick={load}>Tentar de novo</button></div>
+    <div><button class="btn" type="button" onclick={load}><i class="bi bi-arrow-clockwise" aria-hidden="true"></i>Tentar de novo</button></div>
   {:else if rows === null}
-    <p class="loading" role="status">Carregando variáveis…</p>
+    <div class="loading" role="status">
+      <span class="sr-only">Carregando variáveis…</span>
+      {#each { length: 3 } as _, i (i)}<span class="skeleton" style="height: 40px" aria-hidden="true"></span>{/each}
+    </div>
   {:else}
     <EnvEditor bind:rows disabled={saving} />
     {#if error}<p class="form-error" role="alert">{error}</p>{/if}
     {#if ok && !dirty}<p class="form-ok" role="status">{ok}</p>{/if}
     <div>
       <button class="btn btn-primary" type="submit" disabled={saving || !dirty}>
-        {saving ? 'Salvando…' : 'Salvar variáveis'}
+        <i class="bi bi-check2" aria-hidden="true"></i>{saving ? 'Salvando…' : 'Salvar variáveis'}
       </button>
     </div>
   {/if}
@@ -83,16 +86,26 @@
   .block {
     display: grid;
     gap: 16px;
-    padding: 20px;
+    padding: 22px;
   }
   .head {
     display: grid;
     gap: 4px;
   }
   .head h2 {
+    display: flex;
+    align-items: center;
+    gap: 10px;
     font-size: 1.02rem;
   }
+  .head h2 .bi {
+    color: var(--muted);
+  }
   .head p {
-    font-size: 0.88rem;
+    font-size: 0.875rem;
+  }
+  .loading {
+    display: grid;
+    gap: 8px;
   }
 </style>

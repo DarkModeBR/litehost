@@ -63,8 +63,12 @@
 >
   {#if busy}
     <div class="sending" role="status">
+      <div class="file">
+        <i class="bi bi-file-earmark-zip" aria-hidden="true"></i>
+        <span>{fileName}</span>
+      </div>
       <UsageBar
-        label="Enviando {fileName}"
+        label="Enviando"
         value={Math.round(progress * 100)}
         max={100}
         detail="{Math.round(progress * 100)}%"
@@ -74,12 +78,14 @@
       {/if}
     </div>
   {:else}
-    <div class="slot" aria-hidden="true">
-      <span></span><span></span><span></span>
-    </div>
-    <p class="title">{title}</p>
-    <p class="muted">ou</p>
-    <button class="btn" type="button" {disabled} onclick={() => input.click()}>Escolher arquivo</button>
+    <span class="badge-icon" aria-hidden="true">
+      <i class="bi {dragging ? 'bi-box-arrow-in-down' : 'bi-cloud-arrow-up'}"></i>
+    </span>
+    <p class="title">{dragging ? 'Pode soltar' : title}</p>
+    <p class="muted or">ou</p>
+    <button class="btn" type="button" {disabled} onclick={() => input.click()}>
+      <i class="bi bi-folder2-open" aria-hidden="true"></i>Escolher arquivo
+    </button>
     <p class="hint">Somente .zip, até {formatBytes(MAX_UPLOAD_BYTES)}. Pastas como node_modules e .venv são ignoradas.</p>
   {/if}
   <input
@@ -100,18 +106,26 @@
   .drop {
     display: grid;
     justify-items: center;
-    gap: 8px;
-    padding: 40px 24px;
-    border: 1.5px dashed var(--line-strong);
-    border-radius: var(--r-md);
-    background: var(--surface);
+    gap: 6px;
+    padding: 44px 24px;
+    border: 1.5px dashed var(--border-strong);
+    border-radius: var(--r-lg);
+    background:
+      radial-gradient(70% 90% at 50% 0%, rgb(255 255 255 / 0.035), transparent 70%),
+      var(--surface);
     text-align: center;
-    transition: border-color 0.12s, background 0.12s;
+    transition:
+      border-color var(--t),
+      background var(--t),
+      transform var(--t) var(--ease);
   }
   .drop.dragging {
-    border-color: var(--accent);
+    border-color: var(--text);
     border-style: solid;
-    background: var(--raised);
+    background:
+      radial-gradient(70% 90% at 50% 0%, rgb(255 255 255 / 0.07), transparent 70%),
+      var(--raised);
+    transform: scale(1.01);
   }
   .drop.busy {
     justify-items: stretch;
@@ -120,43 +134,47 @@
   }
   .sending {
     display: grid;
-    gap: 10px;
+    gap: 12px;
     width: min(460px, 100%);
     justify-self: center;
   }
-  /* A drive bay: three slots that light up while a file is dragged over. */
-  .slot {
+  .file {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+  .badge-icon {
     display: grid;
-    gap: 3px;
-    width: 64px;
-    margin-bottom: 8px;
+    place-items: center;
+    width: 56px;
+    height: 56px;
+    margin-bottom: 10px;
+    border: 1px solid var(--border-strong);
+    border-radius: 16px;
+    background: var(--raised);
+    font-size: 1.5rem;
+    transition: transform var(--t) var(--ease);
   }
-  .slot span {
-    height: 5px;
-    border-radius: 1px;
-    background: var(--line-strong);
-    transition: background 0.12s;
-  }
-  .dragging .slot span {
-    background: var(--accent);
+  .dragging .badge-icon {
+    transform: translateY(-3px);
   }
   .title {
     font-size: 1.05rem;
     font-weight: 600;
   }
+  .or {
+    font-size: 0.85rem;
+  }
+  .btn {
+    margin-top: 4px;
+  }
   .hint {
     max-width: 48ch;
-    margin-top: 8px;
-    font-size: 0.82rem;
-    color: var(--muted);
+    margin-top: 10px;
   }
   .form-error {
     margin-top: 12px;
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .drop,
-    .slot span {
-      transition: none;
-    }
   }
 </style>

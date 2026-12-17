@@ -5,8 +5,21 @@ import { svelte } from '@sveltejs/vite-plugin-svelte'
 // this exact origin, so the proxy rewrites Origin on HTTP and WebSocket requests (R22).
 const PANEL = 'http://127.0.0.1:8080'
 
+// bootstrap-icons' stylesheet lists a .woff fallback after the .woff2. Every browser the panel
+// targets reads woff2, so the fallback is dropped to keep ~180 KB out of the embedded bundle.
+function woff2Only() {
+  return {
+    name: 'litehost-woff2-only',
+    enforce: 'pre',
+    transform(code, id) {
+      if (!/bootstrap-icons[\\/]font[\\/]bootstrap-icons(\.min)?\.css/.test(id)) return null
+      return code.replace(/,\s*url\("?fonts\/bootstrap-icons\.woff\?[^)]*\)\s*format\("woff"\)/, '')
+    },
+  }
+}
+
 export default defineConfig({
-  plugins: [svelte()],
+  plugins: [woff2Only(), svelte()],
   server: {
     proxy: {
       '/api': {

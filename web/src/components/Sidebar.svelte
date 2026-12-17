@@ -2,136 +2,113 @@
   import { connected } from '../lib/live.js'
 
   let { current, onlogout } = $props()
-  let menuOpen = $state(false)
 
   const items = [
-    { href: '#/bots', label: 'Bots', match: ['bots', 'newBot', 'bot'], icon: 'bots' },
-    { href: '#/machines', label: 'Máquinas', match: ['machines'], icon: 'machines' },
-    { href: '#/settings', label: 'Configurações', match: ['settings'], icon: 'settings' },
+    { href: '#/bots', label: 'Bots', match: ['bots', 'newBot', 'bot'], icon: 'bi-robot' },
+    { href: '#/machines', label: 'Máquinas', match: ['machines'], icon: 'bi-hdd-rack' },
+    { href: '#/settings', label: 'Configurações', match: ['settings'], icon: 'bi-gear' },
   ]
-
-  // Close the mobile menu whenever the page changes.
-  $effect(() => {
-    current
-    menuOpen = false
-  })
 </script>
 
-{#snippet icon(name)}
-  <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-    {#if name === 'bots'}
-      <rect x="3.5" y="6" width="13" height="10" rx="2.5" /><path d="M10 6V3.5M7.5 11h.01M12.5 11h.01" />
-    {:else if name === 'machines'}
-      <rect x="3" y="3.5" width="14" height="5.5" rx="1.5" /><rect x="3" y="11" width="14" height="5.5" rx="1.5" /><path d="M6 6.25h.01M6 13.75h.01" />
-    {:else if name === 'settings'}
-      <path d="M4 6h7M15 6h1M4 14h1M9 14h7" /><circle cx="13" cy="6" r="2" /><circle cx="7" cy="14" r="2" />
-    {:else}
-      <path d="M8 4H5a1.5 1.5 0 0 0-1.5 1.5v9A1.5 1.5 0 0 0 5 16h3M12.5 13.5 16 10l-3.5-3.5M16 10H8" />
-    {/if}
-  </svg>
-{/snippet}
-
+<!-- A left rail on desktop; under 768px a sticky top bar with the three sections below the brand. -->
 <aside class="sidebar">
   <div class="top">
     <a class="brand" href="#/bots">
-      <span class="mark" aria-hidden="true"><span></span><span></span></span>
-      LiteHost
+      <span class="mark" aria-hidden="true"><i class="bi bi-hdd-stack-fill"></i></span>
+      <span class="word">LiteHost</span>
     </a>
-    <button
-      class="menu btn btn-ghost btn-sm"
-      type="button"
-      aria-expanded={menuOpen}
-      aria-controls="main-nav"
-      onclick={() => (menuOpen = !menuOpen)}
+    <span
+      class="live compact"
+      role="status"
+      title={$connected ? 'Recebendo status e métricas em tempo real' : 'Tentando reconectar ao painel'}
     >
-      {menuOpen ? 'Fechar' : 'Menu'}
+      <span class="dot {$connected ? 'ok pulse' : 'warn blink'}" aria-hidden="true"></span>
+      <span class="sr-only">{$connected ? 'Ao vivo' : 'Reconectando…'}</span>
+    </span>
+    <button class="btn btn-ghost btn-icon compact" type="button" onclick={onlogout} aria-label="Sair" title="Sair">
+      <i class="bi bi-box-arrow-right" aria-hidden="true"></i>
     </button>
   </div>
 
-  <nav id="main-nav" class:open={menuOpen} aria-label="Principal">
+  <nav aria-label="Principal">
     <ul>
-      {#each items as item}
+      {#each items as item (item.href)}
         {@const active = item.match.includes(current)}
         <li>
           <a href={item.href} class:active aria-current={active ? 'page' : undefined}>
-            {@render icon(item.icon)}
-            {item.label}
+            <i class="bi {item.icon}" aria-hidden="true"></i>
+            <span>{item.label}</span>
           </a>
         </li>
       {/each}
     </ul>
-    <div class="foot">
-      <p class="live" title={$connected ? 'Recebendo status e métricas em tempo real' : 'Tentando reconectar ao painel'}>
-        <span class="led {$connected ? 'ok' : 'busy'}" aria-hidden="true"></span>
-        {$connected ? 'Ao vivo' : 'Reconectando…'}
-      </p>
-      <button class="logout" type="button" onclick={onlogout}>
-        {@render icon('logout')}
-        Sair
-      </button>
-    </div>
   </nav>
+
+  <div class="foot">
+    <p class="live" title={$connected ? 'Recebendo status e métricas em tempo real' : 'Tentando reconectar ao painel'}>
+      <span class="dot {$connected ? 'ok pulse' : 'warn blink'}" aria-hidden="true"></span>
+      {$connected ? 'Ao vivo' : 'Reconectando…'}
+    </p>
+    <button class="logout" type="button" onclick={onlogout}>
+      <i class="bi bi-box-arrow-right" aria-hidden="true"></i>
+      Sair
+    </button>
+  </div>
 </aside>
 
 <style>
   .sidebar {
     position: sticky;
     top: 0;
+    z-index: 20;
     display: flex;
     flex-direction: column;
+    gap: 24px;
     height: 100vh;
-    padding: 20px 14px;
-    border-right: 1px solid var(--line);
-    background: #10161f;
+    padding: 20px 14px 16px;
+    border-right: 1px solid var(--border);
+    background: var(--bg);
   }
   .top {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    padding: 0 8px 22px;
+    gap: 10px;
+    padding: 0 6px;
   }
   .brand {
     display: inline-flex;
+    flex: 1;
     align-items: center;
     gap: 10px;
-    font-size: 1.12rem;
-    font-weight: 700;
-    letter-spacing: -0.01em;
+    min-width: 0;
     text-decoration: none;
+    border-radius: var(--r-sm);
   }
   .mark {
     display: grid;
-    gap: 3px;
-    width: 22px;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    background: var(--primary);
+    color: var(--primary-ink);
+    font-size: 0.95rem;
+    box-shadow: 0 0 0 1px rgb(255 255 255 / 0.08), 0 6px 18px rgb(255 255 255 / 0.06);
+    transition: transform var(--t) var(--ease);
   }
-  .mark span {
-    position: relative;
-    height: 8px;
-    border: 1.5px solid var(--line-strong);
-    border-radius: 2px;
-    background: var(--surface);
+  .brand:hover .mark {
+    transform: rotate(-6deg) scale(1.04);
   }
-  .mark span::after {
-    content: '';
-    position: absolute;
-    top: 1.5px;
-    left: 2.5px;
-    width: 3px;
-    height: 3px;
-    border-radius: 50%;
-    background: var(--ok);
+  .word {
+    font-size: 1.06rem;
+    font-weight: 700;
+    letter-spacing: -0.03em;
   }
-  .mark span + span::after {
-    background: var(--accent);
-  }
-  .menu {
+  .top .compact {
     display: none;
   }
   nav {
-    display: flex;
     flex: 1;
-    flex-direction: column;
-    justify-content: space-between;
   }
   ul {
     display: grid;
@@ -144,64 +121,93 @@
   .logout {
     display: flex;
     align-items: center;
-    gap: 11px;
+    gap: 12px;
     width: 100%;
-    padding: 9px 10px;
-    border: 0;
+    padding: 9px 12px;
+    border: 1px solid transparent;
     border-radius: var(--r-sm);
     background: none;
     color: var(--muted);
     font: inherit;
+    font-size: 0.9rem;
     font-weight: 550;
     text-align: left;
     text-decoration: none;
     cursor: pointer;
+    transition:
+      background var(--t-fast),
+      color var(--t-fast),
+      border-color var(--t-fast);
+  }
+  nav a .bi,
+  .logout .bi {
+    font-size: 1.05rem;
+    transition: transform var(--t) var(--ease);
   }
   nav a:hover,
   .logout:hover {
     background: var(--surface);
     color: var(--text);
   }
+  nav a:hover .bi {
+    transform: translateX(1px) scale(1.06);
+  }
   nav a.active {
+    border-color: var(--border);
     background: var(--raised);
     color: var(--text);
-    box-shadow: inset 3px 0 0 var(--accent);
   }
   .foot {
     display: grid;
-    gap: 6px;
-    padding-top: 16px;
-    border-top: 1px solid var(--line);
+    gap: 4px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
   }
   .live {
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 4px 10px 6px 14px;
-    font-size: 0.8rem;
+    padding: 4px 12px 6px 14px;
+    font-size: 0.8125rem;
     color: var(--muted);
   }
 
-  @media (max-width: 760px) {
+  @media (max-width: 767px) {
     .sidebar {
-      z-index: 20;
       height: auto;
-      padding: 10px 12px;
+      gap: 10px;
+      padding: 10px 12px 8px;
       border-right: 0;
-      border-bottom: 1px solid var(--line);
+      border-bottom: 1px solid var(--border);
+      background: rgb(10 10 10 / 0.86);
+      backdrop-filter: blur(12px);
     }
     .top {
       padding: 0;
     }
-    .menu {
+    .top .compact {
       display: inline-flex;
     }
-    nav {
-      display: none;
-      padding-top: 12px;
+    .live.compact {
+      padding: 8px;
     }
-    nav.open {
-      display: flex;
+    .foot {
+      display: none;
+    }
+    ul {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 4px;
+    }
+    nav a {
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 4px;
+      font-size: 0.78rem;
+    }
+    nav a span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
   }
 </style>

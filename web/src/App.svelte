@@ -1,8 +1,11 @@
 <script>
   import { onMount } from 'svelte'
+  import { fly } from 'svelte/transition'
+  import { cubicOut } from 'svelte/easing'
   import { route, navigate } from './lib/router.js'
   import { api, onUnauthorized } from './lib/api.js'
   import { startLive, stopLive } from './lib/live.js'
+  import { motion } from './lib/motion.js'
   import Sidebar from './components/Sidebar.svelte'
   import Toasts from './components/Toasts.svelte'
   import Login from './pages/Login.svelte'
@@ -65,11 +68,15 @@
 </script>
 
 {#if auth === 'checking'}
-  <p class="boot" role="status">Carregando o painel…</p>
+  <div class="boot" role="status">
+    <span class="spinner" aria-hidden="true"></span>
+    <p>Carregando o painel…</p>
+  </div>
 {:else if auth === 'error'}
   <div class="boot">
+    <span class="boot-icon" aria-hidden="true"><i class="bi bi-wifi-off"></i></span>
     <p>{bootError}</p>
-    <button class="btn" type="button" onclick={check}>Tentar de novo</button>
+    <button class="btn" type="button" onclick={check}><i class="bi bi-arrow-clockwise" aria-hidden="true"></i>Tentar de novo</button>
   </div>
 {:else if auth === 'out'}
   {#if $route.name === 'login'}
@@ -82,25 +89,31 @@
   <div class="shell">
     <Sidebar current={$route.name} onlogout={logout} />
     <main id="main" tabindex="-1">
-      {#if $route.name === 'bots'}
-        <Bots />
-      {:else if $route.name === 'newBot'}
-        <NewBot />
-      {:else if $route.name === 'bot'}
-        {#key $route.params.id}
-          <BotDetail id={$route.params.id} />
-        {/key}
-      {:else if $route.name === 'machines'}
-        <Machines />
-      {:else if $route.name === 'settings'}
-        <Settings />
-      {:else}
-        <section class="page">
-          <h1>Página não encontrada</h1>
-          <p class="muted" style="margin-top: 8px">Este endereço não existe no painel.</p>
-          <p style="margin-top: 20px"><a class="btn" href="#/bots">Ir para os bots</a></p>
-        </section>
-      {/if}
+      <!-- Each route fades and rises in; BotDetail is also keyed by id so switching bots remounts it. -->
+      {#key $route.name === 'bot' ? `bot:${$route.params.id}` : $route.name}
+        <div class="view" in:fly={{ y: 8, duration: motion(180), easing: cubicOut }}>
+          {#if $route.name === 'bots'}
+            <Bots />
+          {:else if $route.name === 'newBot'}
+            <NewBot />
+          {:else if $route.name === 'bot'}
+            <BotDetail id={$route.params.id} />
+          {:else if $route.name === 'machines'}
+            <Machines />
+          {:else if $route.name === 'settings'}
+            <Settings />
+          {:else}
+            <section class="page">
+              <div class="empty">
+                <span class="icon" aria-hidden="true"><i class="bi bi-signpost-split"></i></span>
+                <h1>Página não encontrada</h1>
+                <p>Este endereço não existe no painel.</p>
+                <a class="btn" href="#/bots"><i class="bi bi-robot" aria-hidden="true"></i>Ir para os bots</a>
+              </div>
+            </section>
+          {/if}
+        </div>
+      {/key}
     </main>
   </div>
 {/if}
@@ -116,28 +129,58 @@
     color: var(--muted);
     text-align: center;
   }
+  .spinner {
+    width: 22px;
+    height: 22px;
+    border: 2px solid var(--border-strong);
+    border-top-color: var(--text);
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  .boot-icon {
+    display: grid;
+    place-items: center;
+    width: 48px;
+    height: 48px;
+    border: 1px solid var(--border-strong);
+    border-radius: 14px;
+    background: var(--surface);
+    font-size: 1.3rem;
+  }
   .shell {
     display: grid;
     grid-template-columns: var(--sidebar) minmax(0, 1fr);
     min-height: 100vh;
+  }
+  main {
+    min-width: 0;
   }
   main:focus {
     outline: none;
   }
   .skip {
     position: absolute;
-    top: -40px;
+    top: -48px;
     left: 12px;
-    z-index: 30;
+    z-index: 60;
     padding: 8px 12px;
     border-radius: var(--r-sm);
-    background: var(--accent);
-    color: var(--accent-ink);
+    background: var(--primary);
+    color: var(--primary-ink);
+    font-weight: 600;
   }
   .skip:focus {
     top: 12px;
   }
-  @media (max-width: 760px) {
+  .empty h1 {
+    font-size: 1.25rem;
+  }
+  @media (max-width: 767px) {
     .shell {
       grid-template-columns: minmax(0, 1fr);
       grid-template-rows: auto 1fr;

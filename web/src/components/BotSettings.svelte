@@ -85,7 +85,7 @@
 
 <div class="settings">
   <form class="panel block" onsubmit={save} novalidate>
-    <h2>Configurações</h2>
+    <h2><i class="bi bi-sliders" aria-hidden="true"></i>Configurações</h2>
     <div class="field">
       <label for="{uid}-name">Nome</label>
       <input id="{uid}-name" class="input" maxlength="40" required bind:value={name} disabled={saving} />
@@ -118,13 +118,13 @@
     {#if saveOk && !dirty}<p class="form-ok" role="status">{saveOk}</p>{/if}
     <div>
       <button class="btn btn-primary" type="submit" disabled={saving || !dirty}>
-        {saving ? 'Salvando…' : 'Salvar configurações'}
+        <i class="bi bi-check2" aria-hidden="true"></i>{saving ? 'Salvando…' : 'Salvar configurações'}
       </button>
     </div>
   </form>
 
   <section class="panel block" aria-labelledby="{uid}-restore">
-    <h2 id="{uid}-restore">Restaurar versão anterior</h2>
+    <h2 id="{uid}-restore"><i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>Restaurar versão anterior</h2>
     <p class="muted">
       Volta o código para o que estava antes da última atualização e reinstala as dependências.
       Os dados atuais do bot são mantidos.
@@ -139,7 +139,7 @@
         <div class="row">
           <button class="btn" type="button" disabled={restoring} onclick={() => { restoreAsk = false; restoreError = '' }}>Cancelar</button>
           <button class="btn" type="button" disabled={restoring || busy} onclick={restore}>
-            {restoring ? 'Restaurando…' : 'Restaurar código anterior'}
+            <i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>{restoring ? 'Restaurando…' : 'Restaurar código anterior'}
           </button>
         </div>
       </div>
@@ -151,7 +151,7 @@
   </section>
 
   <form class="panel block danger" aria-labelledby="{uid}-del" onsubmit={remove}>
-    <h2 id="{uid}-del">Apagar bot</h2>
+    <h2 id="{uid}-del"><i class="bi bi-trash3" aria-hidden="true"></i>Apagar bot</h2>
     {#if offline}
       <p class="muted">
         A máquina deste bot está offline, então ele só pode ser apagado do painel: somem daqui o registro, as
@@ -170,7 +170,7 @@
     {#if deleteError}<p class="form-error" role="alert">{deleteError}</p>{/if}
     <div>
       <button class="btn btn-danger" type="submit" disabled={typed !== bot.name || deleting}>
-        {deleting ? 'Apagando…' : offline ? 'Apagar mesmo assim (máquina offline)' : 'Apagar bot'}
+        <i class="bi bi-trash3" aria-hidden="true"></i>{deleting ? 'Apagando…' : offline ? 'Apagar mesmo assim (máquina offline)' : 'Apagar bot'}
       </button>
     </div>
   </form>
@@ -184,10 +184,16 @@
   .block {
     display: grid;
     gap: 14px;
-    padding: 20px;
+    padding: 22px;
   }
   .block h2 {
+    display: flex;
+    align-items: center;
+    gap: 10px;
     font-size: 1.02rem;
+  }
+  .block h2 .bi {
+    color: var(--muted);
   }
   .two {
     display: grid;
@@ -195,27 +201,27 @@
     gap: 14px;
   }
   .mono {
-    font-family: var(--mono);
-    font-size: 0.9rem;
-  }
-  .hint {
-    font-size: 0.82rem;
-    color: var(--muted);
+    font-size: 0.84rem;
   }
   .confirm {
     display: grid;
     gap: 10px;
     padding: 14px;
-    border: 1px solid var(--line-strong);
+    border: 1px solid var(--border-strong);
     border-radius: var(--r-sm);
-    background: var(--ground);
+    background: var(--bg);
+    animation: rise var(--t) var(--ease);
   }
   .row {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
   }
   .danger {
-    border-color: #4a2a31;
+    border-color: rgb(239 68 68 / 0.28);
+  }
+  .danger h2 .bi {
+    color: var(--bad-ink);
   }
   .exact {
     font-family: var(--mono);

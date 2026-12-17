@@ -52,10 +52,11 @@
   <div class="bar">
     <label class="toggle">
       <input type="checkbox" bind:checked={reveal} />
+      <i class="bi {reveal ? 'bi-eye' : 'bi-eye-slash'}" aria-hidden="true"></i>
       Mostrar valores
     </label>
     <button class="btn btn-sm btn-ghost" type="button" {disabled} aria-expanded={pasteOpen} onclick={() => (pasteOpen = !pasteOpen)}>
-      Colar .env
+      <i class="bi bi-clipboard" aria-hidden="true"></i>Colar .env
     </button>
   </div>
 
@@ -78,16 +79,20 @@
       <div id="{uid}-paste-err">
         {#if pasteErrors.length}
           <div class="form-error" role="alert">
-            <p>Corrija estas linhas; nada foi adicionado.</p>
-            <ul>
-              {#each pasteErrors.slice(0, 8) as e (e.line)}<li>{e.message}</li>{/each}
-              {#if pasteErrors.length > 8}<li>e mais {pasteErrors.length - 8}.</li>{/if}
-            </ul>
+            <div>
+              <p>Corrija estas linhas; nada foi adicionado.</p>
+              <ul>
+                {#each pasteErrors.slice(0, 8) as e (e.line)}<li>{e.message}</li>{/each}
+                {#if pasteErrors.length > 8}<li>e mais {pasteErrors.length - 8}.</li>{/if}
+              </ul>
+            </div>
           </div>
         {/if}
       </div>
       <div class="paste-actions">
-        <button class="btn btn-sm" type="button" disabled={disabled || !pasteText.trim()} onclick={importEnv}>Adicionar variáveis</button>
+        <button class="btn btn-sm" type="button" disabled={disabled || !pasteText.trim()} onclick={importEnv}>
+          <i class="bi bi-plus-lg" aria-hidden="true"></i>Adicionar variáveis
+        </button>
         <button class="btn btn-sm btn-ghost" type="button" onclick={() => { pasteOpen = false; pasteText = ''; pasteErrors = [] }}>Cancelar</button>
       </div>
     </div>
@@ -126,8 +131,8 @@
             bind:value={row.value}
             {disabled}
           />
-          <button class="btn btn-sm btn-ghost" type="button" {disabled} onclick={() => removeRow(i)} aria-label="Remover {row.key.trim() || `variável ${i + 1}`}">
-            Remover
+          <button class="btn btn-sm btn-ghost remove" type="button" {disabled} onclick={() => removeRow(i)} aria-label="Remover {row.key.trim() || `variável ${i + 1}`}">
+            <i class="bi bi-trash3" aria-hidden="true"></i><span class="rm-label">Remover</span>
           </button>
           {#if errorByRow[i]}
             <p class="row-error" id="{uid}-e-{i}">{errorByRow[i]}</p>
@@ -136,11 +141,13 @@
       {/each}
     </div>
   {:else}
-    <p class="muted none">Nenhuma variável. Bots do Discord costumam precisar do token, por exemplo DISCORD_TOKEN.</p>
+    <p class="muted none"><i class="bi bi-key" aria-hidden="true"></i>Nenhuma variável. Bots do Discord costumam precisar do token, por exemplo <code>DISCORD_TOKEN</code>.</p>
   {/if}
 
   <div>
-    <button class="btn btn-sm" type="button" {disabled} onclick={addRow}>Adicionar variável</button>
+    <button class="btn btn-sm" type="button" {disabled} onclick={addRow}>
+      <i class="bi bi-plus-lg" aria-hidden="true"></i>Adicionar variável
+    </button>
   </div>
 </div>
 
@@ -159,7 +166,7 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    font-size: 0.88rem;
+    font-size: 0.875rem;
     color: var(--muted);
     cursor: pointer;
   }
@@ -167,12 +174,13 @@
     display: grid;
     gap: 8px;
     padding: 14px;
-    border: 1px solid var(--line);
+    border: 1px solid var(--border);
     border-radius: var(--r-sm);
-    background: var(--ground);
+    background: var(--bg);
+    animation: rise var(--t) var(--ease);
   }
   .paste label {
-    font-size: 0.88rem;
+    font-size: 0.875rem;
     font-weight: 550;
   }
   .paste ul {
@@ -184,12 +192,11 @@
     gap: 8px;
   }
   .note {
-    font-size: 0.86rem;
-    color: #b9f2d8;
+    font-size: 0.85rem;
+    color: var(--ok-ink);
   }
   .mono {
-    font-family: var(--mono);
-    font-size: 0.86rem;
+    font-size: 0.84rem;
   }
   textarea.input {
     resize: vertical;
@@ -201,32 +208,44 @@
   }
   .row {
     display: grid;
-    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) 84px;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) 96px;
     gap: 6px 8px;
     align-items: center;
   }
   .head {
-    font-size: 0.8rem;
+    font-size: 0.75rem;
     color: var(--muted);
+  }
+  .remove:hover:not(:disabled) {
+    color: var(--bad-ink);
   }
   .row-error {
     grid-column: 1 / -1;
     margin: 0 0 4px;
-    font-size: 0.82rem;
-    color: #ffc9c9;
+    font-size: 0.8125rem;
+    color: var(--bad-ink);
+  }
+  .none .bi {
+    margin-right: 10px;
   }
   .none {
-    font-size: 0.9rem;
+    padding: 14px;
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--r-sm);
+    font-size: 0.875rem;
   }
   @media (max-width: 560px) {
     .row {
-      grid-template-columns: minmax(0, 1fr) 84px;
+      grid-template-columns: minmax(0, 1fr) 40px;
       padding-bottom: 8px;
-      border-bottom: 1px solid var(--line);
+      border-bottom: 1px solid var(--border);
     }
     .row > :nth-child(2) {
       grid-row: 2;
       grid-column: 1 / -1;
+    }
+    .rm-label {
+      display: none;
     }
     .head {
       display: none;

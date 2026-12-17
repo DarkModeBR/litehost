@@ -78,7 +78,7 @@
   const n = (k, one, many) => (k === 1 ? `1 ${one}` : `${k} ${many}`)
 </script>
 
-<Modal bind:open title="Atualizar {bot.name}" locked={step === 'sending'} onclose={reset}>
+<Modal bind:open title="Atualizar {bot.name}" icon="bi-cloud-arrow-up" locked={step === 'sending'} onclose={reset}>
   <ol class="steps" aria-label="Etapas">
     <li class:on={step === 'upload' || step === 'loading'}>Enviar zip</li>
     <li class:on={step === 'preview'}>Revisar</li>
@@ -96,10 +96,10 @@
       <button class="btn" type="button" onclick={() => (open = false)}>Cancelar</button>
     </div>
   {:else if step === 'loading'}
-    <p class="muted" role="status">Comparando o zip com os arquivos do bot…</p>
+    <p class="muted loading" role="status"><span class="spinner" aria-hidden="true"></span>Comparando o zip com os arquivos do bot…</p>
   {:else if step === 'preview'}
     <div class="summary">
-      <p><strong>{upload.fileName}</strong></p>
+      <p class="fname"><i class="bi bi-file-earmark-zip" aria-hidden="true"></i><strong>{upload.fileName}</strong></p>
       <p class="muted">
         {n(upload.fileCount, 'arquivo', 'arquivos')}. {languageLabel(preview.detection?.language)}, entrada
         <code>{preview.detection?.entry || bot.entry}</code>.
@@ -120,7 +120,7 @@
             Por padrão os dados atuais ficam. Marque o que deve ser sobrescrito.
           </legend>
           <button class="btn btn-sm btn-ghost" type="button" onclick={toggleAll}>
-            {allChecked ? 'Desmarcar todos' : 'Marcar todos'}
+            <i class="bi {allChecked ? 'bi-square' : 'bi-check2-square'}" aria-hidden="true"></i>{allChecked ? 'Desmarcar todos' : 'Marcar todos'}
           </button>
           <ul>
             {#each preview.conflicts as path (path)}
@@ -155,7 +155,7 @@
     </label>
 
     <div class="actions">
-      <button class="btn" type="button" onclick={reset}>Trocar zip</button>
+      <button class="btn" type="button" onclick={reset}><i class="bi bi-arrow-repeat" aria-hidden="true"></i>Trocar zip</button>
       <button class="btn btn-primary" type="button" onclick={() => (step = 'confirm')}>Continuar</button>
     </div>
   {:else}
@@ -193,11 +193,11 @@
       <button class="btn" type="button" disabled={step === 'sending'} onclick={() => (step = 'preview')}>Voltar</button>
       {#if replaceAll}
         <button class="btn btn-danger" type="button" disabled={!wipeOk || step === 'sending'} onclick={send}>
-          {step === 'sending' ? 'Atualizando…' : 'Apagar dados e atualizar'}
+          <i class="bi bi-trash3" aria-hidden="true"></i>{step === 'sending' ? 'Atualizando…' : 'Apagar dados e atualizar'}
         </button>
       {:else}
         <button class="btn btn-primary" type="button" disabled={step === 'sending'} onclick={send}>
-          {step === 'sending' ? 'Atualizando…' : 'Atualizar bot'}
+          <i class="bi bi-cloud-arrow-up" aria-hidden="true"></i>{step === 'sending' ? 'Atualizando…' : 'Atualizar bot'}
         </button>
       {/if}
     </div>
@@ -208,49 +208,91 @@
   .steps {
     display: flex;
     gap: 6px;
-    margin: -6px 0 0;
+    margin: -4px 0 0;
     padding: 0;
     list-style: none;
     counter-reset: step;
-    font-size: 0.82rem;
-    color: var(--faint);
+    font-size: 0.8rem;
+    color: var(--muted);
   }
   .steps li {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     counter-increment: step;
-    padding: 2px 10px 2px 0;
+    padding: 3px 10px 3px 4px;
+    border-radius: var(--r-pill);
   }
   .steps li::before {
-    content: counter(step) '. ';
+    content: counter(step);
+    display: grid;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    border: 1px solid var(--border-strong);
+    border-radius: 50%;
+    font-size: 0.7rem;
+    font-weight: 600;
   }
   .steps li.on {
+    background: var(--raised);
     color: var(--text);
     font-weight: 600;
+  }
+  .steps li.on::before {
+    border-color: var(--text);
+    background: var(--text);
+    color: var(--primary-ink);
   }
   .summary {
     display: grid;
     gap: 4px;
   }
+  .fname {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    overflow-wrap: anywhere;
+  }
+  .loading {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .spinner {
+    width: 16px;
+    height: 16px;
+    border: 2px solid var(--border-strong);
+    border-top-color: var(--text);
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
   code {
-    font-family: var(--mono);
     font-size: 0.85em;
     overflow-wrap: anywhere;
   }
   .warn {
     margin-top: 6px;
-    font-size: 0.88rem;
-    color: #fde68a;
+    font-size: 0.875rem;
+    color: var(--warn-ink);
   }
   .conflicts {
     display: grid;
     gap: 8px;
     margin: 0;
     padding: 12px;
-    border: 1px solid var(--line);
+    border: 1px solid var(--border);
     border-radius: var(--r-sm);
+    background: var(--bg);
   }
   .conflicts legend {
     float: left;
-    font-size: 0.9rem;
+    font-size: 0.875rem;
   }
   .conflicts .btn {
     justify-self: start;
@@ -281,9 +323,13 @@
     align-items: flex-start;
     gap: 10px;
     padding: 12px;
-    border: 1px solid #6b3036;
+    border: 1px solid rgb(239 68 68 / 0.35);
     border-radius: var(--r-sm);
     cursor: pointer;
+    transition: background var(--t-fast);
+  }
+  .wipe:hover {
+    background: rgb(239 68 68 / 0.05);
   }
   .wipe input {
     margin-top: 4px;
@@ -291,16 +337,16 @@
   .wipe > span {
     display: grid;
     gap: 2px;
-    font-size: 0.9rem;
+    font-size: 0.875rem;
   }
   .danger {
     display: grid;
     gap: 8px;
     padding: 14px;
-    border: 1px solid #6b3036;
+    border: 1px solid rgb(239 68 68 / 0.35);
     border-radius: var(--r-sm);
-    background: #2a1a20;
-    color: #ffd6d6;
+    background: var(--bad-bg);
+    color: var(--bad-text);
   }
   .wipe-ok {
     display: flex;
@@ -312,6 +358,7 @@
   .actions {
     display: flex;
     justify-content: flex-end;
+    flex-wrap: wrap;
     gap: 8px;
   }
 </style>
