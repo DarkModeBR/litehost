@@ -3,6 +3,7 @@ package backups
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -47,12 +48,20 @@ func (sc *Scheduler) hour() int {
 	return sc.Hour
 }
 
-func (sc *Scheduler) runOne(ctx context.Context, botID string) error {
+// runOne backs up one bot. A panic is recovered and logged, so one bad bot can't take the
+// panel down (and crash-loop it through the catch-up at every start).
+func (sc *Scheduler) runOne(ctx context.Context, botID string) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("pânico no backup automático", "bot", botID, "panic", fmt.Sprint(r))
+			err = fmt.Errorf("erro interno: %v", r)
+		}
+	}()
 	if sc.run != nil {
-		_, err := sc.run(ctx, botID, store.BackupAuto)
+		_, err = sc.run(ctx, botID, store.BackupAuto)
 		return err
 	}
-	_, err := sc.Svc.Run(ctx, botID, store.BackupAuto)
+	_, err = sc.Svc.Run(ctx, botID, store.BackupAuto)
 	return err
 }
 

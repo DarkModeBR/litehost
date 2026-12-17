@@ -625,7 +625,8 @@ func TestPruneKeepsSevenAuto(t *testing.T) {
 		ids = append(ids, d.BackupIDs...)
 	}
 	sort.Strings(ids)
-	if strings.Join(ids, ",") != "00000000000000a7,00000000000000a8,00000000000000c1" {
+	// The two oldest failed attempts go through the holder too (a put may have left a file).
+	if strings.Join(ids, ",") != "00000000000000a7,00000000000000a8,00000000000000c1,00000000000000d3,00000000000000d4" {
 		t.Fatalf("deleted on holder: %v", ids)
 	}
 }
@@ -817,5 +818,193 @@ func TestSchedulerRoundRetriesBusyOnce(t *testing.T) {
 	sc.Round(context.Background(), nil)
 	if strings.Join(order, ",") != "aaaa1111,bbbb2222,cccc3333,aaaa1111" || calls["aaaa1111"] != 2 {
 		t.Fatalf("%v", order)
+	}
+}
+
+// ---- fix round 1 ----
+
+type events struct {
+	mu  sync.Mutex
+	evs []hub.Event
+}
+
+func (e *env) captureEvents() *events {
+	ev := &events{}
+	e.svc.emit = func(x hub.Event) { ev.mu.Lock(); ev.evs = append(ev.evs, x); ev.mu.Unlock() }
+	return ev
+}
+
+func (ev *events) last() hub.Event {
+	ev.mu.Lock()
+	defer ev.mu.Unlock()
+	if len(ev.evs) == 0 {
+		return hub.Event{}
+	}
+	return ev.evs[len(ev.evs)-1]
+}
+
+func TestRestoreProtectsSafetyBackup(t *testing.T) {
+	e := newEnv(t)
+	src, hold := e.machine("origem", "c1"), e.machine("guarda", "c2")
+	b := e.bot("abcd1234", src.node.ID)
+	fs := e.agent(src, 50)
+	fs.archive = sendArchive([]byte("estado atual"))
+	fh := e.agent(hold, 50)
+	const old = "00000000000000e1"
+	e.okBackup(old, b.ID, hold.node.ID, store.BackupSafety, time.Hour)
+	ctx := context.Background()
+
+	// A restore of the existing safety backup: it is protected while the new safety backup is taken.
+	release := e.svc.Protect(old)
+	rec, err := e.svc.RunLocked(ctx, b.ID, store.BackupSafety, old)
+	if err != nil || rec.Status != store.BackupOK {
+		t.Fatalf("%v %+v", err, rec)
+	}
+	list, _ := e.st.ListBackups(b.ID)
+	if len(list) != 2 || list[1].ID != old || list[1].Status != store.BackupOK {
+		t.Fatalf("protected backup pruned: %+v", list)
+	}
+	if _, deletes, _ := fh.snapshot(); len(deletes) != 0 {
+		t.Fatalf("delete sent for a protected backup: %+v", deletes)
+	}
+	if _, err := e.svc.Delete(ctx, b.ID, old); !errors.Is(err, ErrInUse) {
+		t.Fatalf("delete while in use: %v", err)
+	}
+	if err := e.svc.Prune(ctx, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := e.st.ListBackups(b.ID); len(list) != 2 {
+		t.Fatalf("pruned while still protected: %+v", list)
+	}
+
+	// Protection ends: the next prune trims back to one safety backup.
+	release()
+	if err := e.svc.Prune(ctx, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	list, _ = e.st.ListBackups(b.ID)
+	if len(list) != 1 || list[0].ID != rec.ID {
+		t.Fatalf("%+v", list)
+	}
+	_, deletes, _ := fh.snapshot()
+	if len(deletes) != 1 || len(deletes[0].BackupIDs) != 1 || deletes[0].BackupIDs[0] != old {
+		t.Fatalf("%+v", deletes)
+	}
+}
+
+func TestPruneFailedGoesThroughHolder(t *testing.T) {
+	e := newEnv(t)
+	src, off := e.machine("origem", "c1"), e.machine("desligada", "c2")
+	b := e.bot("abcd1234", src.node.ID)
+	for i := 0; i < 5; i++ {
+		if err := e.st.CreateBackup(store.Backup{ID: fmt.Sprintf("00000000000000d%d", i), BotID: b.ID, NodeID: off.node.ID,
+			Kind: store.BackupAuto, Status: store.BackupFailed, Error: "x", CreatedAt: time.Now().Add(-time.Duration(i) * time.Minute)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.st.CreateBackup(store.Backup{ID: "00000000000000f0", BotID: b.ID, Kind: store.BackupAuto,
+		Status: store.BackupFailed, Error: "sem máquina", CreatedAt: time.Now().Add(-time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.Prune(context.Background(), b.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"00000000000000d3", "00000000000000d4"} {
+		if g, _ := e.st.GetBackup(id); g.Status != store.BackupDeleting {
+			t.Fatalf("%s: %+v", id, g)
+		}
+	}
+	if _, err := e.st.GetBackup("00000000000000f0"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatal("failed record without a holder kept")
+	}
+	// The holder connects: the leftovers are removed there and the records forgotten.
+	fo := e.agent(off, 50)
+	waitFor(t, "flush", func() bool {
+		_, err := e.st.GetBackup("00000000000000d4")
+		return errors.Is(err, store.ErrNotFound)
+	})
+	_, deletes, _ := fo.snapshot()
+	if len(deletes) != 1 || len(deletes[0].BackupIDs) != 2 {
+		t.Fatalf("%+v", deletes)
+	}
+}
+
+func TestPanicInTransferIsRecordedFailed(t *testing.T) {
+	e := newEnv(t)
+	src, hold := e.machine("origem", "c1"), e.machine("guarda", "c2")
+	b := e.bot("abcd1234", src.node.ID)
+	fs := e.agent(src, 50)
+	fs.archive = sendArchive([]byte("dados"))
+	e.agent(hold, 50)
+	ev := e.captureEvents()
+	e.svc.stage = func(stage string) {
+		if stage == "pipe" {
+			panic("falha simulada")
+		}
+	}
+	rec, err := e.svc.Run(context.Background(), b.ID, store.BackupAuto)
+	if err == nil || err.Error() != "Erro interno durante o backup." {
+		t.Fatalf("%v", err)
+	}
+	if g, _ := e.st.GetBackup(rec.ID); g.Status != store.BackupFailed || g.Error != err.Error() {
+		t.Fatalf("%+v", g)
+	}
+	if l := ev.last(); l.Phase != "failed" || l.Job != "backup" || l.Message != err.Error() {
+		t.Fatalf("%+v", l)
+	}
+	if e.svc.Jobs.Busy(b.ID) {
+		t.Fatal("lock leaked")
+	}
+	// The async path (API) too.
+	rec, err = e.svc.Start(b.ID, store.BackupManual)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "async failure", func() bool {
+		g, _ := e.st.GetBackup(rec.ID)
+		return g.Status == store.BackupFailed && !e.svc.Jobs.Busy(b.ID)
+	})
+}
+
+func TestSchedulerRecoversPanic(t *testing.T) {
+	e := newEnv(t)
+	n := e.machine("origem", "c1")
+	e.bot("aaaa1111", n.node.ID)
+	e.bot("bbbb2222", n.node.ID)
+	var ran []string
+	sc := &Scheduler{Svc: e.svc, Hour: 4, run: func(_ context.Context, botID, _ string) (store.Backup, error) {
+		ran = append(ran, botID)
+		if botID == "aaaa1111" {
+			panic("bot ruim")
+		}
+		return store.Backup{}, nil
+	}}
+	sc.Round(context.Background(), nil)
+	if strings.Join(ran, ",") != "aaaa1111,bbbb2222" {
+		t.Fatalf("%v", ran)
+	}
+}
+
+func TestFinishFailureEmitsFailed(t *testing.T) {
+	e := newEnv(t)
+	src, hold := e.machine("origem", "c1"), e.machine("guarda", "c2")
+	b := e.bot("abcd1234", src.node.ID)
+	fs := e.agent(src, 50)
+	fs.archive = sendArchive([]byte("dados"))
+	e.agent(hold, 50)
+	ev := e.captureEvents()
+	e.svc.stage = func(stage string) {
+		if stage == "confirmed" { // the record vanished meanwhile (e.g. its holder was removed)
+			list, _ := e.st.ListBackups(b.ID)
+			for _, x := range list {
+				_ = e.st.DeleteBackupRecord(x.ID)
+			}
+		}
+	}
+	if _, err := e.svc.Run(context.Background(), b.ID, store.BackupManual); err == nil {
+		t.Fatal("expected an error")
+	}
+	if l := ev.last(); l.Phase != "failed" || l.Message != "Não foi possível registrar o backup no painel." {
+		t.Fatalf("%+v", l)
 	}
 }

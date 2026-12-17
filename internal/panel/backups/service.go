@@ -10,8 +10,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -47,6 +49,8 @@ var (
 	ErrNotReady = errors.New("Este backup não terminou com sucesso.")
 	// ErrUnavailable: the machine that holds the backup is offline.
 	ErrUnavailable = errors.New("A máquina que guarda este backup está offline.")
+	// ErrInUse: the backup is being restored or downloaded right now.
+	ErrInUse = errors.New("Este backup está em uso agora (sendo restaurado ou baixado); tente de novo depois.")
 
 	errStalled = errors.New("A transferência parou de responder.")
 )
@@ -58,11 +62,53 @@ type Service struct {
 	Jobs *jobs.Jobs
 	Now  func() time.Time // nil → time.Now
 
+	mu        sync.Mutex
+	protected map[string]int // backup id → how many users hold it (restore, download)
+
 	// test hooks
 	online      func(nodeID string) bool
 	free        func(nodeID string) (int64, bool)
 	stall       time.Duration
 	confirmWait time.Duration
+	emit        func(hub.Event)    // nil → Hub.Broadcast
+	stage       func(stage string) // called at points of transfer ("pipe", "confirmed")
+}
+
+// Protect keeps the given backups from being removed (by retention or Delete) until release
+// is called. A restore protects the backup it reads for its whole duration; a download does too.
+func (s *Service) Protect(ids ...string) (release func()) {
+	s.mu.Lock()
+	if s.protected == nil {
+		s.protected = map[string]int{}
+	}
+	for _, id := range ids {
+		s.protected[id]++
+	}
+	s.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			for _, id := range ids {
+				if s.protected[id]--; s.protected[id] <= 0 {
+					delete(s.protected, id)
+				}
+			}
+			s.mu.Unlock()
+		})
+	}
+}
+
+func (s *Service) isProtected(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.protected[id] > 0
+}
+
+func (s *Service) hook(stage string) {
+	if s.stage != nil {
+		s.stage(stage)
+	}
 }
 
 func (s *Service) now() time.Time {
@@ -126,7 +172,12 @@ func (s *Service) event(bot store.Bot, kind, phase, msg string, n int64) {
 		}
 		job, msg = "restore", "Backup de segurança: "+msg
 	}
-	s.Hub.Broadcast(hub.Event{Type: "bot.job", NodeID: bot.NodeID, BotID: bot.ID, Job: job, Phase: phase, Message: msg, Bytes: n})
+	ev := hub.Event{Type: "bot.job", NodeID: bot.NodeID, BotID: bot.ID, Job: job, Phase: phase, Message: msg, Bytes: n}
+	if s.emit != nil {
+		s.emit(ev)
+		return
+	}
+	s.Hub.Broadcast(ev)
 }
 
 // Run makes a backup of the bot now, holding the bot's job lock for the whole transfer
@@ -145,8 +196,13 @@ func (s *Service) Run(ctx context.Context, botID, kind string) (store.Backup, er
 }
 
 // RunLocked is Run for a caller that already holds the bot's job lock (a restore taking its
-// safety backup).
-func (s *Service) RunLocked(ctx context.Context, botID, kind string) (store.Backup, error) {
+// safety backup). The backups in protect are kept by the retention that runs at the end (a
+// restore passes the backup it is about to read; it should hold Protect for the whole restore).
+func (s *Service) RunLocked(ctx context.Context, botID, kind string, protect ...string) (store.Backup, error) {
+	if len(protect) > 0 {
+		release := s.Protect(protect...)
+		defer release()
+	}
 	bot, rec, err := s.prepare(botID, kind)
 	if errors.Is(err, ErrBotOffline) || errors.Is(err, ErrNoTarget) {
 		rec = store.Backup{ID: protocol.NewBackupID(), BotID: botID, Kind: kind, Status: store.BackupFailed,
@@ -182,6 +238,11 @@ func (s *Service) Start(botID, kind string) (store.Backup, error) {
 	s.event(bot, kind, "running", "Preparando o backup…", 0)
 	go func() {
 		defer unlock()
+		defer func() { // transfer recovers its own panics; this is the last line of defence
+			if r := recover(); r != nil {
+				slog.Error("pânico no backup", "bot", bot.ID, "backup", rec.ID, "panic", fmt.Sprint(r))
+			}
+		}()
 		_, _ = s.transfer(context.Background(), bot, rec)
 	}()
 	return rec, nil
@@ -233,10 +294,18 @@ func (s *Service) prepare(botID, kind string) (store.Bot, store.Backup, error) {
 	return bot, rec, nil
 }
 
-// transfer streams the archive of bot into rec's holder and records the outcome.
-func (s *Service) transfer(ctx context.Context, bot store.Bot, rec store.Backup) (store.Backup, error) {
+// transfer streams the archive of bot into rec's holder and records the outcome. A panic
+// inside it is recovered: the backup is recorded failed and a failed event is sent.
+func (s *Service) transfer(ctx context.Context, bot store.Bot, rec store.Backup) (out store.Backup, outErr error) {
 	cleanup := false
-	fail := func(err error) (store.Backup, error) {
+	var fail func(err error) (store.Backup, error)
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("pânico no backup", "bot", bot.ID, "backup", rec.ID, "panic", fmt.Sprint(r))
+			out, outErr = fail(errors.New("Erro interno durante o backup."))
+		}
+	}()
+	fail = func(err error) (store.Backup, error) {
 		msg := message(err)
 		if cleanup { // drop whatever the holder may have kept of this attempt
 			s.deleteOnHolder(rec.NodeID, protocol.BackupDeleteReq{BotID: bot.ID, BackupIDs: []string{rec.ID}})
@@ -288,6 +357,7 @@ func (s *Service) transfer(ctx context.Context, bot store.Bot, rec store.Backup)
 	}
 	stop := make(chan struct{})
 	go s.watch(tctx, cancel, &last, stop)
+	s.hook("pipe")
 	n, err := tunnel.PipeProgress(tctx, src, dst, progress)
 	close(stop)
 	if err != nil {
@@ -305,9 +375,13 @@ func (s *Service) transfer(ctx context.Context, bot store.Bot, rec store.Backup)
 	if err != nil {
 		return fail(holderErr(err))
 	}
+	s.hook("confirmed")
 	if err := s.St.FinishBackup(rec.ID, n, ""); err != nil {
 		slog.Error("falha ao registrar backup", "bot", bot.ID, "backup", rec.ID, "error", err.Error())
-		return rec, err
+		msg := "Não foi possível registrar o backup no painel."
+		s.event(bot, rec.Kind, "failed", msg, 0)
+		rec.Status, rec.Error, rec.Size = store.BackupFailed, msg, 0
+		return rec, errors.New(msg)
 	}
 	rec.Status, rec.Size, rec.Error = store.BackupOK, n, ""
 	s.event(bot, rec.Kind, "done", "Backup concluído.", n)
@@ -383,7 +457,9 @@ func (s *Service) deleteOnHolder(nodeID string, req protocol.BackupDeleteReq) {
 
 // Prune applies the retention of a bot's backups: the newest 7 auto, 5 manual and 1
 // seguranca successful backups stay; older ones are removed from their holders (or marked
-// deleting while the holder is offline). Only the newest 3 failed attempts stay listed.
+// deleting while the holder is offline). Only the newest 3 failed attempts stay listed; older
+// ones go through the holder too (a put that ended but was never confirmed leaves a file).
+// Protected backups (being restored or downloaded) are never removed.
 func (s *Service) Prune(ctx context.Context, botID string) error {
 	list, err := s.St.ListBackups(botID)
 	if err != nil {
@@ -400,15 +476,13 @@ func (s *Service) Prune(ctx context.Context, botID string) error {
 			if !ok {
 				limit = keep[store.BackupManual]
 			}
-			if count[b.Kind] > limit {
+			if count[b.Kind] > limit && !s.isProtected(b.ID) {
 				drop = append(drop, b)
 			}
 		case store.BackupFailed:
 			failed++
-			if failed > keepFailed {
-				if err := s.St.DeleteBackupRecord(b.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
-					return err
-				}
+			if failed > keepFailed && !s.isProtected(b.ID) {
+				drop = append(drop, b)
 			}
 		}
 	}
@@ -482,6 +556,9 @@ func (s *Service) Delete(ctx context.Context, botID, backupID string) (pending b
 	if b.Status == store.BackupRunning {
 		return false, ErrRunning
 	}
+	if s.isProtected(b.ID) {
+		return false, ErrInUse
+	}
 	unlock, ok := s.Jobs.TryLock(botID, "backup")
 	if !ok {
 		return false, ErrBusy
@@ -543,6 +620,8 @@ func (s *Service) Download(ctx context.Context, botID, backupID string, w io.Wri
 	if !s.isOnline(b.NodeID) {
 		return ErrUnavailable
 	}
+	release := s.Protect(b.ID) // retention must not delete it while it streams
+	defer release()
 	args, _ := json.Marshal(protocol.StoreArgs{BackupID: b.ID})
 	c, err := s.Hub.OpenTunnel(ctx, b.NodeID, protocol.TunnelOpenReq{Kind: protocol.TunnelStoreGet, BotID: botID, Args: args})
 	if errors.Is(err, hub.ErrNodeOffline) {

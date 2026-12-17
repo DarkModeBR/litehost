@@ -117,7 +117,7 @@ func backupError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, backups.ErrNotFound), errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, backups.ErrNotFound.Error())
-	case errors.Is(err, backups.ErrRunning), errors.Is(err, backups.ErrNotReady):
+	case errors.Is(err, backups.ErrRunning), errors.Is(err, backups.ErrNotReady), errors.Is(err, backups.ErrInUse):
 		writeError(w, http.StatusConflict, err.Error())
 	default:
 		callError(w, r, err)

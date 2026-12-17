@@ -118,7 +118,7 @@
     <div class="intro-text">
       <h2><i class="bi bi-shield-check" aria-hidden="true"></i>Backups</h2>
       <p class="muted">
-        Todo dia às 04:00 o painel copia o código e os dados do bot para outra máquina, de preferência de outra
+        Todo dia às 04:00 (horário do painel) o painel copia o código e os dados do bot para outra máquina, de preferência de outra
         conta. Ficam os 7 últimos automáticos, 5 manuais e 1 de segurança (feito antes de restaurar).
       </p>
     </div>
@@ -189,7 +189,7 @@
     <div class="empty">
       <span class="icon" aria-hidden="true"><i class="bi bi-shield-check"></i></span>
       <h2>Nenhum backup ainda</h2>
-      <p>O primeiro backup automático é feito na próxima madrugada, às 04:00. Para ter uma cópia já, use “Fazer backup agora”.</p>
+      <p>O primeiro backup automático é feito na próxima madrugada, às 04:00 (horário do painel). Para ter uma cópia já, use “Fazer backup agora”.</p>
     </div>
   {:else}
     {#each groups as g (g.key)}
