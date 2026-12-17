@@ -471,9 +471,35 @@ func (s *server) botAction(typ string) http.HandlerFunc {
 	}
 }
 
+// forgetBot removes everything the panel keeps for a bot: row (env cascades), zip, install log.
+func (s *server) forgetBot(id string) error {
+	if err := s.st.DeleteBot(id); err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	if err := os.Remove(s.up.BotZip(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Warn("falha ao remover zip do bot", "bot", id, "error", err.Error())
+	}
+	s.hub.ClearInstallLog(id)
+	return nil
+}
+
 func (s *server) deleteBot(w http.ResponseWriter, r *http.Request) {
 	b, ok := s.loadBot(w, r)
 	if !ok {
+		return
+	}
+	if r.URL.Query().Get("force") == "1" { // R28: only for a machine that is gone
+		if s.hub.Online(b.NodeID) {
+			writeError(w, http.StatusConflict, "A máquina está online; apague o bot normalmente.")
+			return
+		}
+		if err := s.forgetBot(b.ID); err != nil {
+			internalError(w, r, err)
+			return
+		}
+		slog.Warn("bot removido do painel com a máquina offline; os arquivos podem continuar na VPS",
+			"bot", b.ID, "node", b.NodeID)
+		writeOK(w)
 		return
 	}
 	ctx, cancel := context.WithTimeout(callCtx(r), slowCallTimeout) // RemoveAll can be slow (R30)
@@ -482,14 +508,10 @@ func (s *server) deleteBot(w http.ResponseWriter, r *http.Request) {
 		callError(w, r, err)
 		return
 	}
-	if err := s.st.DeleteBot(b.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
+	if err := s.forgetBot(b.ID); err != nil {
 		internalError(w, r, err)
 		return
 	}
-	if err := os.Remove(s.up.BotZip(b.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		slog.Warn("falha ao remover zip do bot", "bot", b.ID, "error", err.Error())
-	}
-	s.hub.ClearInstallLog(b.ID)
 	writeOK(w)
 }
 

@@ -566,6 +566,18 @@ func decodeReply(rep protocol.Envelope, out any) error {
 	return nil
 }
 
+// Disconnect drops the node's live agent connection, if any (used when the node is removed:
+// its token is already revoked, so the agent cannot come back).
+func (h *Hub) Disconnect(nodeID string) {
+	h.mu.Lock()
+	ac := h.agents[nodeID]
+	h.mu.Unlock()
+	if ac != nil {
+		ac.cancel()
+		_ = ac.conn.CloseNow()
+	}
+}
+
 // Online reports whether the node has a live agent connection.
 func (h *Hub) Online(nodeID string) bool {
 	h.mu.Lock()

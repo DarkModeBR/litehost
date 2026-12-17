@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -105,16 +106,33 @@ func (s *server) deleteNode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "Máquina não encontrada.")
 		return
 	}
+	withBots := r.URL.Query().Get("withBots") == "1"
+	if withBots && s.hub.Online(id) { // R28: only for a machine that is gone
+		writeError(w, http.StatusConflict, "A máquina está online; apague os bots dela normalmente.")
+		return
+	}
 	bots, err := s.st.ListBots()
 	if err != nil {
 		internalError(w, r, err)
 		return
 	}
+	var mine []store.Bot
 	for _, b := range bots {
 		if b.NodeID == id {
-			writeError(w, http.StatusConflict, "Remova os bots desta máquina primeiro.")
+			mine = append(mine, b)
+		}
+	}
+	if len(mine) > 0 && !withBots {
+		writeError(w, http.StatusConflict, "Remova os bots desta máquina primeiro.")
+		return
+	}
+	for _, b := range mine {
+		if err := s.forgetBot(b.ID); err != nil {
+			internalError(w, r, err)
 			return
 		}
+		slog.Warn("bot removido do painel com a máquina offline; os arquivos podem continuar na VPS",
+			"bot", b.ID, "node", id)
 	}
 	err = s.st.DeleteNode(id)
 	if errors.Is(err, store.ErrNotFound) {
@@ -125,6 +143,7 @@ func (s *server) deleteNode(w http.ResponseWriter, r *http.Request) {
 		internalError(w, r, err)
 		return
 	}
+	s.hub.Disconnect(id) // the token is revoked; drop a connection that is still live
 	writeOK(w)
 }
 

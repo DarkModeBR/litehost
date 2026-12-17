@@ -727,3 +727,100 @@ func TestRestoreClearsInstallLog(t *testing.T) {
 		t.Fatalf("old install lines kept: %+v", lines)
 	}
 }
+
+// promoteZip gives bot id a stored zip, as a real creation would.
+func (f *fixture) promoteZip(id string) string {
+	f.t.Helper()
+	up := f.uploadID(nodeZip)
+	if err := f.up.Promote(up, id); err != nil {
+		f.t.Fatal(err)
+	}
+	return f.up.BotZip(id)
+}
+
+func TestForceDeleteBotOnlyWhenNodeOffline(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.addBot("abcd1234", f.node.ID)
+	f.login()
+	zip := f.promoteZip("abcd1234")
+	if err := f.st.SetEnv("abcd1234", map[string]string{"TOKEN": "x"}); err != nil {
+		t.Fatal(err)
+	}
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004,
+		Bots: []protocol.BotState{{ID: "abcd1234", Status: protocol.StatusRunning}}})
+	okAgent(a)
+	if r := f.do("DELETE", "/api/bots/abcd1234?force=1", nil, nil); r.code != http.StatusConflict || r.errMsg(t) == "" {
+		t.Fatalf("online force delete: %d %s", r.code, r.body)
+	}
+	if _, err := f.st.GetBot("abcd1234"); err != nil {
+		t.Fatal("row deleted while the node is online")
+	}
+	a.Close()
+	waitFor(t, func() bool { return !f.h.Online(f.node.ID) })
+	if r := f.do("DELETE", "/api/bots/abcd1234", nil, nil); r.code != http.StatusServiceUnavailable {
+		t.Fatalf("plain delete while offline: %d %s", r.code, r.body)
+	}
+	if r := f.do("DELETE", "/api/bots/abcd1234?force=1", nil, nil); r.code != 200 {
+		t.Fatalf("offline force delete: %d %s", r.code, r.body)
+	}
+	if _, err := f.st.GetBot("abcd1234"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatal("row kept")
+	}
+	if env, err := f.st.GetEnv("abcd1234"); err != nil || len(env) != 0 {
+		t.Fatalf("env kept: %v %v", env, err)
+	}
+	if _, err := os.Stat(zip); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("zip kept")
+	}
+}
+
+func TestDeleteNodeWithBotsOnlyWhenOffline(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.addBot("abcd1234", f.node.ID)
+	f.addBot("efgh5678", f.node.ID)
+	f.login()
+	zip := f.promoteZip("abcd1234")
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004})
+	okAgent(a)
+	path := "/api/nodes/" + f.node.ID
+	if r := f.do("DELETE", path, nil, nil); r.code != http.StatusConflict {
+		t.Fatalf("with bots: %d %s", r.code, r.body)
+	}
+	if r := f.do("DELETE", path+"?withBots=1", nil, nil); r.code != http.StatusConflict || r.errMsg(t) == "" {
+		t.Fatalf("online withBots: %d %s", r.code, r.body)
+	}
+	if bots, _ := f.st.ListBots(); len(bots) != 2 {
+		t.Fatal("bots deleted while the node is online")
+	}
+	a.Close()
+	waitFor(t, func() bool { return !f.h.Online(f.node.ID) })
+	if r := f.do("DELETE", path+"?withBots=1", nil, nil); r.code != 200 {
+		t.Fatalf("offline withBots: %d %s", r.code, r.body)
+	}
+	if bots, _ := f.st.ListBots(); len(bots) != 0 {
+		t.Fatalf("bots kept: %+v", bots)
+	}
+	if nodes, _ := f.st.ListNodes(); len(nodes) != 0 {
+		t.Fatal("node kept")
+	}
+	if _, err := os.Stat(zip); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("zip kept")
+	}
+	// The token is revoked: the agent can no longer connect.
+	if _, resp, err := hubtest.Dial(f.srv.URL+"/api/agent/ws", f.token); err == nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("revoked token accepted: %v", err)
+	}
+}
+
+func TestDeleteNodeDropsLiveAgent(t *testing.T) {
+	f := setup(t, 1<<20)
+	f.login()
+	a := f.agent(f.node.ID, f.token, protocol.Hello{TotalMB: 1004})
+	if r := f.do("DELETE", "/api/nodes/"+f.node.ID, nil, nil); r.code != 200 {
+		t.Fatalf("%d %s", r.code, r.body)
+	}
+	waitFor(t, func() bool { return !f.h.Online(f.node.ID) })
+	if _, err := a.Expect("never", 3*time.Second); !errors.Is(err, hubtest.ErrClosed) {
+		t.Fatalf("agent connection still open: %v", err)
+	}
+}
