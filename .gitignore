@@ -1,0 +1,8 @@
+/dist/
+web/node_modules/
+web/dist/
+internal/panel/webdist/dist/*
+!internal/panel/webdist/dist/.gitkeep
+internal/panel/assets/agentbin/litehost-agent
+*.db
+.devdata/
